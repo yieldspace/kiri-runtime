@@ -2,6 +2,7 @@
 
 **English** | [日本語](README_JA.md)
 
+[![Live Demo: GitHub Pages](https://img.shields.io/badge/Live%20Demo-WebGPU%20Playground-6366f1.svg)](https://yieldspace.github.io/kiri-runtime/#demo)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
 [![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
@@ -9,7 +10,7 @@
 
 **KIRI** (**K**eep **I**nvariant **R**otated **I**ntervention) — the standalone, zero-allocation inference runtime for **KIRI-family quantized models**, running seamlessly across **C/C++20**, **Rust**, **Python**, and **Web browsers (Core WebGPU & 526 KB zero-import WASM32+SIMD128)**.
 
-> **Live Browser Playground (GitHub Pages)**: Try **Qwen3-0.6B** (Thinking Mode `/think` ↔ `/no_think`, live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support) 100% locally in your browser from [`site/`](site/index.html) (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)).
+> **Live Browser Playground**: Try **Qwen3-0.6B** (Thinking Mode `/think` ↔ `/no_think`, live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support) 100% locally in your browser at **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** (auto-deployed from [`site/`](site/index.html) via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)). To preview locally:
 > ```bash
 > python3 -m http.server 8000
 > # Open http://127.0.0.1:8000/site/
@@ -208,7 +209,7 @@ python3 examples/qwen3/run_qwen3.py --prompt "Write a concise Rust dot product f
 python3 examples/qwen3/run_qwen3.py --interactive
 ```
 
-Or run the exact same Hugging Face bundle in your **Web browser (Core WebGPU / 526 KB WASM)** from [`site/`](site/index.html):
+Or run the exact same Hugging Face bundle in your **Web browser (Core WebGPU / 526 KB WASM)** at **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)** (or preview locally from [`site/`](site/index.html)):
 
 ```bash
 python3 -m http.server 8000

@@ -22,7 +22,7 @@ python3 examples/qwen3/run_qwen3.py --model-dir /path/to/qwen3_0.6b_bundle --no-
 
 ## 2. Browser (Core WebGPU / 526 KB WASM)
 
-Open the built-in interactive site locally:
+Try it directly on GitHub Pages at **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)**, or open the built-in interactive site locally:
 
 ```bash
 python3 -m http.server 8000

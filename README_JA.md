@@ -2,6 +2,7 @@
 
 [English](README.md) | **日本語**
 
+[![Live Demo: GitHub Pages](https://img.shields.io/badge/Live%20Demo-WebGPU%20Playground-6366f1.svg)](https://yieldspace.github.io/kiri-runtime/#demo)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
 [![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
@@ -9,7 +10,7 @@
 
 **KIRI**（**K**eep **I**nvariant **R**otated **I**ntervention）— **KIRI ファミリー量子化モデル** 向けの軽量・ゼロアロケーション推論ランタイムです。**C/C++20**・**Rust**・**Python**・**Web ブラウザ（Core WebGPU / 526 KB 0-import WASM32+SIMD128）** で一貫して動作します。
 
-> **ライブブラウザプレイグラウンド（GitHub Pages）**: [`site/`](site/index.html)（[`.github/workflows/pages.yml`](.github/workflows/pages.yml) で自動デプロイ）から、**Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで体験できます。
+> **ライブブラウザプレイグラウンド**: **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** から、**Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで今すぐ体験できます（[`site/`](site/index.html) を [`.github/workflows/pages.yml`](.github/workflows/pages.yml) で自動デプロイ）。ローカルでプレビューする場合：
 > ```bash
 > python3 -m http.server 8000
 > # http://127.0.0.1:8000/site/ をブラウザで開く
@@ -208,7 +209,7 @@ python3 examples/qwen3/run_qwen3.py --prompt "Write a concise Rust dot product f
 python3 examples/qwen3/run_qwen3.py --interactive
 ```
 
-同じ Hugging Face バンドルを **Web ブラウザ（Core WebGPU / 526 KB WASM）** から直接動かすこともできます：
+同じ Hugging Face バンドルを **Web ブラウザ（Core WebGPU / 526 KB WASM）** から **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)** で直接動かすこともできます（ローカルプレビューの場合）：
 
 ```bash
 python3 -m http.server 8000
