@@ -79,12 +79,12 @@ inline void write_linear_out(
     uint fused_act, uint fused_res, float res_alpha,
     float v
 ) {
-    if (fused_res != 0u) {
-        uint64_t ridx = uint64_t(m) * uint64_t(N_tot) + uint64_t(n);
-        v = fma(res_alpha, load_f32(res_ptr, ridx, res_dt), v);
-    }
     if (fused_act != 0u) {
         v = apply_act(v, fused_act);
+    }
+    if (fused_res != 0u) {
+        uint64_t ridx = uint64_t(m) * uint64_t(N_tot) + uint64_t(n);
+        v = fma(res_alpha, v, load_f32(res_ptr, ridx, res_dt));
     }
     if (n < N0) {
         store_f32(y0, uint64_t(m) * uint64_t(N0) + uint64_t(n), out_dt, v);
@@ -612,8 +612,8 @@ kernel void kiri_dense_gemv_m1(
     acc = simd_sum(acc);
     if (lane == 0u) {
         float v = acc + (p.has_bias ? load_f32(bias, n, p.b_dt) : 0.0f);
-        if (p.fused_res != 0u) v = fma(p.res_alpha, load_f32(res_ptr, n, p.res_dt), v);
         if (p.fused_act != 0u) v = apply_act(v, p.fused_act);
+        if (p.fused_res != 0u) v = fma(p.res_alpha, v, load_f32(res_ptr, n, p.res_dt));
         store_f32(y, n, p.out_dt, v);
     }
 }
@@ -669,8 +669,8 @@ kernel void kiri_dense_gemm_tiled(
         if (gm < p.M && gn < p.N) {
             float v = As[idx] + (p.has_bias ? load_f32(bias, gn, p.b_dt) : 0.0f);
             uint64_t oidx = uint64_t(gm) * p.N + gn;
-            if (p.fused_res != 0u) v = fma(p.res_alpha, load_f32(res_ptr, oidx, p.res_dt), v);
             if (p.fused_act != 0u) v = apply_act(v, p.fused_act);
+            if (p.fused_res != 0u) v = fma(p.res_alpha, v, load_f32(res_ptr, oidx, p.res_dt));
             store_f32(y, oidx, p.out_dt, v);
         }
     }
@@ -745,8 +745,8 @@ kernel void kiri_e8_gemv_m1(
     acc = simd_sum(acc);
     if (lane == 0u) {
         float v = acc + (p.has_bias ? load_f32(bias, n, p.b_dt) : 0.0f);
-        if (p.fused_res != 0u) v = fma(p.res_alpha, load_f32(res_ptr, n, p.res_dt), v);
         if (p.fused_act != 0u) v = apply_act(v, p.fused_act);
+        if (p.fused_res != 0u) v = fma(p.res_alpha, v, load_f32(res_ptr, n, p.res_dt));
         store_f32(y, n, p.out_dt, v);
     }
 }
@@ -818,8 +818,8 @@ kernel void kiri_e8_gemm_tiled(
         if (gm < p.M && gn < p.N) {
             float v = As[idx] + (p.has_bias ? load_f32(bias, gn, p.b_dt) : 0.0f);
             uint64_t oidx = uint64_t(gm) * p.N + gn;
-            if (p.fused_res != 0u) v = fma(p.res_alpha, load_f32(res_ptr, oidx, p.res_dt), v);
             if (p.fused_act != 0u) v = apply_act(v, p.fused_act);
+            if (p.fused_res != 0u) v = fma(p.res_alpha, v, load_f32(res_ptr, oidx, p.res_dt));
             store_f32(y, oidx, p.out_dt, v);
         }
     }

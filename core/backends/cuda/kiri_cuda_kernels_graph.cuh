@@ -216,11 +216,11 @@ __device__ __forceinline__ void write_linear_out_d(
     uint32_t fused_act, uint32_t fused_res, float res_alpha,
     float v
 ) {
+    if (fused_act != 0u) v = apply_act_d(v, fused_act);
     if (fused_res != 0u) {
         uint64_t ridx = uint64_t(m) * uint64_t(N_tot) + uint64_t(n);
-        v = fmaf(res_alpha, load_f32_d(res_ptr, ridx, res_dt), v);
+        v = fmaf(res_alpha, v, load_f32_d(res_ptr, ridx, res_dt));
     }
-    if (fused_act != 0u) v = apply_act_d(v, fused_act);
     if (n < N0) {
         store_f32_d(y0, uint64_t(m) * uint64_t(N0) + uint64_t(n), out_dt, v);
     } else if (n < N0 + N1) {
@@ -799,8 +799,8 @@ __global__ void kiri_cuda_dense_gemv_m1(
     acc = warp_sum_d(acc);
     if (lane == 0u) {
         float v = acc + (p.has_bias ? load_f32_d(bias, n, p.b_dt) : 0.0f);
-        if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, n, p.res_dt), v);
         if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+        if (p.fused_res != 0u) v = fmaf(p.res_alpha, v, load_f32_d(res_ptr, n, p.res_dt));
         store_f32_d(y, n, p.out_dt, v);
     }
 }
@@ -851,8 +851,8 @@ __global__ void kiri_cuda_dense_wmma_gemm(
         if (gm < p.M && gn < p.N) {
             float v = Cs[idx] + (p.has_bias ? load_f32_d(bias, gn, p.b_dt) : 0.0f);
             uint64_t oidx = uint64_t(gm) * p.N + gn;
-            if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), v);
             if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+            if (p.fused_res != 0u) v = fmaf(p.res_alpha, v, load_f32_d(res_ptr, oidx, p.res_dt));
             store_f32_d(y, oidx, p.out_dt, v);
         }
     }
@@ -865,8 +865,8 @@ __global__ void kiri_cuda_dense_wmma_gemm(
                 acc = fmaf(load_f32_d(x, uint64_t(gm) * p.K + k, p.x_dt), load_f32_d(w, uint64_t(gn) * p.K + k, p.s_dt), acc);
             }
             uint64_t oidx = uint64_t(gm) * p.N + gn;
-            if (p.fused_res != 0u) acc = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), acc);
             if (p.fused_act != 0u) acc = apply_act_d(acc, p.fused_act);
+            if (p.fused_res != 0u) acc = fmaf(p.res_alpha, acc, load_f32_d(res_ptr, oidx, p.res_dt));
             store_f32_d(y, oidx, p.out_dt, acc);
         }
     }
@@ -912,8 +912,8 @@ __global__ void kiri_cuda_e8_gemv_m1(
     acc = warp_sum_d(acc);
     if (lane == 0u) {
         float v = acc + (p.has_bias ? load_f32_d(bias, n, p.b_dt) : 0.0f);
-        if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, n, p.res_dt), v);
         if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+        if (p.fused_res != 0u) v = fmaf(p.res_alpha, v, load_f32_d(res_ptr, n, p.res_dt));
         store_f32_d(y, n, p.out_dt, v);
     }
 }
@@ -985,8 +985,8 @@ __global__ void kiri_cuda_e8_wmma_gemm(
         if (gm < p.M && gn < p.N) {
             float v = Cs[idx] + (p.has_bias ? load_f32_d(bias, gn, p.b_dt) : 0.0f);
             uint64_t oidx = uint64_t(gm) * p.N + gn;
-            if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), v);
             if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+            if (p.fused_res != 0u) v = fmaf(p.res_alpha, v, load_f32_d(res_ptr, oidx, p.res_dt));
             store_f32_d(y, oidx, p.out_dt, v);
         }
     }
@@ -1013,8 +1013,8 @@ __global__ void kiri_cuda_e8_wmma_gemm(
                 acc = fmaf(sc, d, acc);
             }
             uint64_t oidx = uint64_t(gm) * p.N + gn;
-            if (p.fused_res != 0u) acc = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), acc);
             if (p.fused_act != 0u) acc = apply_act_d(acc, p.fused_act);
+            if (p.fused_res != 0u) acc = fmaf(p.res_alpha, acc, load_f32_d(res_ptr, oidx, p.res_dt));
             store_f32_d(y, oidx, p.out_dt, acc);
         }
     }
@@ -1053,8 +1053,8 @@ __global__ void kiri_cuda_dense_gemm_f32(
     if (gm < p.M && gn < p.N) {
         float v = acc + (p.has_bias ? load_f32_d(bias, gn, p.b_dt) : 0.0f);
         uint64_t oidx = uint64_t(gm) * p.N + gn;
-        if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), v);
         if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+        if (p.fused_res != 0u) v = fmaf(p.res_alpha, v, load_f32_d(res_ptr, oidx, p.res_dt));
         store_f32_d(y, oidx, p.out_dt, v);
     }
 }
@@ -1115,8 +1115,8 @@ __global__ void kiri_cuda_e8_gemm_f32(
     if (gm < p.M && gn < p.N) {
         float v = acc + (p.has_bias ? load_f32_d(bias, gn, p.b_dt) : 0.0f);
         uint64_t oidx = uint64_t(gm) * p.N + gn;
-        if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), v);
         if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+        if (p.fused_res != 0u) v = fmaf(p.res_alpha, v, load_f32_d(res_ptr, oidx, p.res_dt));
         store_f32_d(y, oidx, p.out_dt, v);
     }
 }
