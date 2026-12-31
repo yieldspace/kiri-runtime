@@ -10,7 +10,7 @@
 
 **KIRI**（**K**eep **I**nvariant **R**otated **I**ntervention）— **KIRI ファミリー量子化モデル** 向けの軽量・ゼロアロケーション推論ランタイムです。**C/C++20**・**Rust**・**Python**・**Web ブラウザ（Core WebGPU / 526 KB 0-import WASM32+SIMD128）** で一貫して動作します。
 
-> **ライブブラウザプレイグラウンド**: **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** から、**Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで今すぐ体験できます。ローカルでプレビューする場合：
+> **ライブブラウザプレイグラウンド**: **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** から、**FP16 1.2 GB → 309 MB（約 3.9× 軽量化）** まで圧縮した **Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで今すぐ体験できます。ローカルでプレビューする場合：
 > ```bash
 > python3 -m http.server 8000
 > # http://127.0.0.1:8000/site/ をブラウザで開く
@@ -36,7 +36,7 @@ Chrome 実機（Apple Silicon M4、Core WebGPU + 0-import WASM、サーバー通
 
 | ワークロード | モデルバンドル | バックエンド構成 | 実行速度 | Static Arena | `run()` ヒープ確保 |
 |---|---|---|---|---:|---:|
-| **自己回帰 LLM** | **Qwen3-0.6B**（151,936 語彙・Thinking モード・[HF バンドル](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)） | Core WebGPU（`878 ops`） | **~12 tok/s**（309 MB バンドル） | `28.0 MB` | **`0`** |
+| **自己回帰 LLM** | **Qwen3-0.6B**（`1.2 GB FP16 → 309 MB`, **3.9× 圧縮**・151,936 語彙・[HF バンドル](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)） | Core WebGPU（`878 ops`） | **~12 tok/s** | `28.0 MB` | **`0`** |
 | **ストリーミング音声認識** | **Haas-ja v1.5**（日本語＆日英コードスイッチング） | ハイブリッド WebGPU Encoder + WASM Decoder | **RTF 0.360×**（2.78× リアルタイム超え・415 ms/チャンク） | `47.1 MB` | **`0`** |
 
 ---
@@ -196,7 +196,7 @@ python3 -m http.server 8080
 
 ### Qwen3-0.6B ローカルチャット（`yieldspace/qwen3-0.6b-kiri`）
 
-28 層・151,936 語彙の **Qwen3-0.6B** バンドル（309 MB・**PyTorch 不要**）をトークン逐次ストリーミング・推論中ヒープ確保 0 で実行できます（詳細: [`examples/qwen3/`](examples/qwen3/)）。
+28 層・151,936 語彙の **Qwen3-0.6B**（**1.2 GB FP16 → 309 MB・3.9× 圧縮 / PyTorch 不要**）をトークン逐次ストリーミング・推論中ヒープ確保 0 で実行できます（詳細: [`examples/qwen3/`](examples/qwen3/)）。
 
 ```bash
 pip install ./bindings/python   # NumPy のみで動作（任意で `pip install tokenizers` を入れるとトークン化が高速化）

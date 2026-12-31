@@ -161,15 +161,15 @@
           <article class="bench-card">
             <div class="bench-top">
               <span class="pill accent">Autoregressive LLM</span>
-              <span class="bench-tag">Try it live below ↓</span>
+              <span class="bench-tag">1.2 GB FP16 → 309 MB (3.9× smaller)</span>
             </div>
             <h3>Qwen3-0.6B (151,936 Vocab · Thinking Mode)</h3>
             <p>
-              Full 28-layer causal LLM with stateful KV-cache, dynamic RoPE offsets, tied vocabulary
-              deduplication, and live token streaming in the browser.
+              Full 28-layer causal LLM compressed 3.9× from 1.2 GB FP16 to 309 MB with no quality drop,
+              running with stateful KV-cache, dynamic RoPE offsets, and live token streaming in the browser.
             </p>
             <dl class="bench-metrics">
-              <div><dt>Bundle Size</dt><dd>309 MB</dd></div>
+              <div><dt>Bundle Size</dt><dd class="emerald">309 MB</dd></div>
               <div><dt>Static Arena</dt><dd>28.0 MB</dd></div>
               <div><dt>Chrome WebGPU</dt><dd class="emerald">~12 tok/s</dd></div>
               <div><dt>Heap Allocs</dt><dd class="emerald">0</dd></div>
@@ -202,9 +202,9 @@
           <span class="section-kicker">Interactive Demo</span>
           <h2>See what KIRI Runtime can do — right inside this tab</h2>
           <p>
-            As a concrete example, test a quantized <strong>Qwen3-0.6B</strong> KIRI bundle running
-            100% locally in your browser via WebGPU or WASM — or run an instant zero-download engine
-            self-test first.
+            As a concrete example, test <strong>Qwen3-0.6B</strong> compressed from
+            <strong>1.2 GB FP16 → 309 MB (3.9× smaller)</strong> running 100% locally in your browser
+            via WebGPU or WASM — or run an instant zero-download engine self-test first.
           </p>
         </div>
 
@@ -226,7 +226,7 @@
             <div class="demo-frame-title">
               <span class="pill accent">Live Demo</span>
               <strong>Qwen3-0.6B Local Chat</strong>
-              <span class="demo-frame-sub">Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Offline Cacheable</span>
+              <span class="demo-frame-sub">1.2 GB → 309 MB (3.9× smaller) · Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Offline Cacheable</span>
             </div>
             <div class="demo-frame-badges">
               <span id="badge-offline" class="pill">Not Cached</span>

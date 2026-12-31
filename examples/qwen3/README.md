@@ -1,6 +1,6 @@
 # Qwen3-0.6B Example (`yieldspace/qwen3-0.6b-kiri`)
 
-Run the quantized **Qwen3-0.6B** KIRI Runtime bundle (309 MB, 151,936 vocabulary, Thinking Mode) locally with **zero PyTorch dependency** and **zero runtime heap allocations**.
+Run **Qwen3-0.6B** compressed from **1.2 GB FP16 → 309 MB (3.9× smaller)** (151,936 vocabulary, Thinking Mode) locally with **zero PyTorch dependency** and **zero runtime heap allocations**.
 
 ## 1. Python (NumPy only — zero PyTorch required)
 

@@ -10,7 +10,7 @@
 
 **KIRI** (**K**eep **I**nvariant **R**otated **I**ntervention) — the standalone, zero-allocation inference runtime for **KIRI-family quantized models**, running seamlessly across **C/C++20**, **Rust**, **Python**, and **Web browsers (Core WebGPU & 526 KB zero-import WASM32+SIMD128)**.
 
-> **Live Browser Playground**: Try **Qwen3-0.6B** (Thinking Mode `/think` ↔ `/no_think`, live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support) 100% locally in your browser at **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)**. To preview locally:
+> **Live Browser Playground**: Try **Qwen3-0.6B** shrunk from **1.2 GB FP16 → 309 MB (3.9× smaller)** with Thinking Mode (`/think` ↔ `/no_think`), live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support — 100% locally in your browser at **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)**. To preview locally:
 > ```bash
 > python3 -m http.server 8000
 > # Open http://127.0.0.1:8000/site/
@@ -36,7 +36,7 @@ Measured live in Chrome (Apple Silicon M4, Core WebGPU + 0-import WASM, zero ser
 
 | Workload | Model Bundle | Backends | Speed | Static Arena | `run()` Heap Allocs |
 |---|---|---|---|---:|---:|
-| **Autoregressive LLM** | **Qwen3-0.6B** (151,936 vocab · Thinking Mode · [HF Bundle](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)) | Core WebGPU (`878 ops`) | **~12 tok/s** (309 MB bundle) | `28.0 MB` | **`0`** |
+| **Autoregressive LLM** | **Qwen3-0.6B** (`1.2 GB FP16 → 309 MB`, **3.9× smaller** · 151,936 vocab · [HF Bundle](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)) | Core WebGPU (`878 ops`) | **~12 tok/s** | `28.0 MB` | **`0`** |
 | **Streaming Speech ASR** | **Haas-ja v1.5** (Japanese & JA/EN code-switching) | Hybrid WebGPU Encoder + WASM Decoder | **RTF 0.360×** (2.78× real-time · 415 ms/chunk) | `47.1 MB` | **`0`** |
 
 ---
@@ -196,7 +196,7 @@ python3 -m http.server 8080
 
 ### Qwen3-0.6B Local Chat (`yieldspace/qwen3-0.6b-kiri`)
 
-Run a real 28-layer, 151,936-vocab **Qwen3-0.6B** bundle (309 MB, **no PyTorch required**) with token-by-token streaming and zero runtime heap allocations — see [`examples/qwen3/`](examples/qwen3/):
+Run a real 28-layer, 151,936-vocab **Qwen3-0.6B** bundle shrunk from **1.2 GB FP16 → 309 MB (3.9× smaller, no PyTorch required)** with token-by-token streaming and zero runtime heap allocations — see [`examples/qwen3/`](examples/qwen3/):
 
 ```bash
 pip install ./bindings/python   # NumPy only (optional: `pip install tokenizers` for faster tokenization)
