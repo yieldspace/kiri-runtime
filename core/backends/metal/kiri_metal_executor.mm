@@ -1061,7 +1061,9 @@ private:
                            (op.kind == OpKind::Sub) ? 1u :
                            (op.kind == OpKind::Mul) ? 2u :
                            (op.kind == OpKind::Div) ? 3u : 4u;
-                p.ndim = (op.ndim > 0 && op.in_numels[0] != op.in_numels[1]) ? static_cast<uint32_t>(op.ndim) : 0u;
+                const bool needs_bcast = (op.ndim > 0) &&
+                    (op.in_numels[0] != op.out_numel || op.in_numels[1] != op.out_numel);
+                p.ndim = needs_bcast ? static_cast<uint32_t>(op.ndim) : 0u;
                 if (p.ndim > 0u) {
                     for (uint32_t d = 0; d < p.ndim; ++d) {
                         p.strides_a[d] = op.strides_a[d];

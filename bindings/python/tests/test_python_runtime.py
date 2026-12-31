@@ -1389,6 +1389,43 @@ def test_v2_device_hal_stats_and_generate() -> None:
             assert toks_auto == toks_cpu, f"auto ({s_auto.backend}) generate mismatch: {toks_auto} vs {toks_cpu}"
 
 
+def test_equal_numel_orthogonal_broadcast() -> None:
+    """Regression test: [3, 16, 1] * [3, 1, 16] -> [3, 16, 16] has equal input numels (48 == 48 != 768)."""
+    import json
+    import tempfile
+    from pathlib import Path
+    from safetensors.numpy import save_file
+
+    rng = np.random.default_rng(123)
+    a = rng.standard_normal((3, 16, 1)).astype(np.float32)
+    b = rng.standard_normal((3, 1, 16)).astype(np.float32)
+    ref = a * b
+    ir = {
+        "format": "kiri_graph_ir",
+        "version": 1,
+        "name": "ortho_bcast_test",
+        "inputs": [0, 1],
+        "outputs": [2],
+        "tensors": [
+            {"id": 0, "name": "a", "dtype": "f32", "shape": [3, 16, 1]},
+            {"id": 1, "name": "b", "dtype": "f32", "shape": [3, 1, 16]},
+            {"id": 2, "name": "y", "dtype": "f32", "shape": [3, 16, 16]},
+        ],
+        "ops": [
+            {"op": "mul", "inputs": [0, 1], "outputs": [2], "weights": {}, "attrs": {}},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        (tdp / "kiri_graph.json").write_text(json.dumps(ir))
+        save_file({}, str(tdp / "model.safetensors"))
+        for dev in ("cpu", "auto"):
+            with NativeSession.load(tdp, device=dev) as sess:
+                out = sess.run({"a": a, "b": b})["y"]
+                diff = float(np.max(np.abs(out - ref)))
+                assert diff < 1e-6, f"device={dev} ({sess.backend}) max_abs_diff={diff}"
+
+
 if __name__ == "__main__":
     tests = [
         test_zero_kiri_imports_ast_and_subprocess,
@@ -1409,6 +1446,7 @@ if __name__ == "__main__":
         test_export_pad_dynamic_nd_dtypes_and_modes,
         test_export_dynamic_reshape_large_concat_and_slice1_broadcast,
         test_v2_device_hal_stats_and_generate,
+        test_equal_numel_orthogonal_broadcast,
     ]
     for fn in tests:
         fn()

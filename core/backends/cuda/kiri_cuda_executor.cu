@@ -1026,7 +1026,9 @@ private:
                 p.a_dt = static_cast<uint32_t>(op.in_dtypes[0]); p.b_dt = static_cast<uint32_t>(op.in_dtypes[1]);
                 p.y_dt = static_cast<uint32_t>(op.out_dtype); p.alpha = op.f0;
                 p.opcode = (op.kind == OpKind::Add) ? 0u : (op.kind == OpKind::Sub) ? 1u : (op.kind == OpKind::Mul) ? 2u : (op.kind == OpKind::Div) ? 3u : 4u;
-                p.ndim = (op.ndim > 0 && op.in_numels[0] != op.in_numels[1]) ? static_cast<uint32_t>(op.ndim) : 0u;
+                const bool needs_bcast = (op.ndim > 0) &&
+                    (op.in_numels[0] != op.out_numel || op.in_numels[1] != op.out_numel);
+                p.ndim = needs_bcast ? static_cast<uint32_t>(op.ndim) : 0u;
                 for (uint32_t d = 0; d < p.ndim; ++d) {
                     p.strides_a[d] = op.strides_a[d]; p.strides_b[d] = op.strides_b[d]; p.out_strides[d] = op.out_strides[d];
                 }
