@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import mmap
+import time
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, BinaryIO, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -115,6 +116,24 @@ def _format_token_array(token_id: int, spec: Optional[Mapping[str, Any]]) -> np.
     return np.full((1,) * rank, int(token_id), dtype=np_dt)
 
 
+def _format_prompt_array(prompt_ids: Sequence[int], spec: Optional[Mapping[str, Any]]) -> np.ndarray:
+    np_dt = _IR_TO_NP_DTYPE.get(str(spec.get("dtype", "i64")).lower(), np.int64) if spec is not None else np.int64
+    if spec is not None and len(spec.get("shape") or ()) == 1:
+        return np.array(prompt_ids, dtype=np_dt)
+    return np.array([prompt_ids], dtype=np_dt)
+
+
+def _format_pos_array(pos_val: int, spec: Optional[Mapping[str, Any]]) -> np.ndarray:
+    if spec is None:
+        return np.array([int(pos_val)], dtype=np.int64)
+    np_dt = _IR_TO_NP_DTYPE.get(str(spec.get("dtype", "i64")).lower(), np.int64)
+    shape = spec.get("shape") or [1]
+    rank = len(shape)
+    if rank == 0:
+        return np.array(int(pos_val), dtype=np_dt)
+    return np.full((1,) * rank, int(pos_val), dtype=np_dt)
+
+
 def _last_step_logits(logits: np.ndarray) -> np.ndarray:
     arr = np.asarray(logits)
     if arr.ndim == 0:
@@ -122,6 +141,69 @@ def _last_step_logits(logits: np.ndarray) -> np.ndarray:
     if arr.ndim == 1:
         return arr
     return arr.reshape(-1, int(arr.shape[-1]))[-1]
+
+
+def _sample_next_token(
+    logits: np.ndarray,
+    *,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+    repetition_penalty: float = 1.0,
+    seen_tokens: Optional[Set[int]] = None,
+    rng: Optional[np.random.Generator] = None,
+) -> int:
+    last = _last_step_logits(logits)
+    has_rep = repetition_penalty != 1.0 and repetition_penalty > 0.0 and bool(seen_tokens)
+    if temperature <= 0.0 and not has_rep:
+        return int(np.argmax(last))
+
+    scores = np.array(last, dtype=np.float64, copy=True)
+    vocab = int(scores.shape[0])
+    if has_rep and seen_tokens is not None:
+        for tid in seen_tokens:
+            if 0 <= tid < vocab:
+                if scores[tid] > 0.0:
+                    scores[tid] /= repetition_penalty
+                else:
+                    scores[tid] *= repetition_penalty
+
+    if temperature <= 0.0:
+        return int(np.argmax(scores))
+
+    scores /= float(temperature)
+    if top_k > 0 and top_k < vocab:
+        top_idx = np.argpartition(scores, -top_k)[-top_k:]
+        cand_scores = scores[top_idx]
+    else:
+        max_s = float(np.max(scores))
+        mask = scores >= (max_s - 20.0)
+        top_idx = np.flatnonzero(mask)
+        if top_idx.size == 0:
+            return int(np.argmax(scores))
+        cand_scores = scores[top_idx]
+
+    order = np.argsort(cand_scores)[::-1]
+    top_idx = top_idx[order]
+    cand_scores = cand_scores[order]
+
+    cand_scores = cand_scores - float(cand_scores[0])
+    probs = np.exp(cand_scores)
+    probs /= float(np.sum(probs))
+
+    if 0.0 < top_p < 1.0:
+        cumsum = np.cumsum(probs)
+        cutoff = int(np.searchsorted(cumsum, top_p, side="left")) + 1
+        cutoff = max(1, min(cutoff, int(probs.size)))
+        top_idx = top_idx[:cutoff]
+        probs = probs[:cutoff]
+        probs /= float(np.sum(probs))
+
+    gen = rng if rng is not None else np.random.default_rng()
+    u = float(gen.random())
+    pick = int(np.searchsorted(np.cumsum(probs), u, side="right"))
+    pick = min(pick, int(top_idx.size) - 1)
+    return int(top_idx[pick])
 
 
 def _extract_enc_frame(
@@ -597,10 +679,28 @@ class BundleSession:
             or ("decode_step" if "decode_step" in self._sessions else self.default_function)
         )
         token_input = str(cfg.get("token_input", "input_ids"))
+        pos_input_raw = cfg.get("pos_input")
+        pos_input = str(pos_input_raw) if pos_input_raw else None
         logits_output = str(cfg.get("logits_output", "logits"))
         bos_id = cfg.get("bos_id")
         eos_id = cfg.get("eos_id")
+        stop_ids_set: Set[int] = set()
+        if eos_id is not None:
+            stop_ids_set.add(int(eos_id))
+        raw_stop_ids = cfg.get("stop_ids")
+        if raw_stop_ids is not None:
+            for sid in raw_stop_ids:
+                stop_ids_set.add(int(sid))
+
         max_tokens = int(cfg.get("max_tokens", 64))
+        temperature = float(cfg.get("temperature", 0.0))
+        top_p = float(cfg.get("top_p", 1.0))
+        top_k = int(cfg.get("top_k", 0))
+        repetition_penalty = float(cfg.get("repetition_penalty", 1.0))
+        seed = cfg.get("seed")
+        rng = np.random.default_rng(int(seed)) if seed is not None else None
+        on_token: Optional[Callable[[int, Dict[str, Any]], Any]] = cfg.get("on_token") or cfg.get("onToken")
+
         state_pairs: List[Tuple[str, str]] = [
             (str(pair[0]), str(pair[1])) for pair in (cfg.get("state_pairs") or ())
         ]
@@ -610,6 +710,7 @@ class BundleSession:
 
         step_specs = self._input_specs.get(step_fn, {})
         step_tok_spec = step_specs.get(token_input)
+        step_pos_spec = step_specs.get(pos_input) if pos_input is not None else None
         state_in_names = {in_name for in_name, _ in state_pairs}
 
         states: Dict[str, np.ndarray] = {}
@@ -627,7 +728,9 @@ class BundleSession:
                 states[in_name] = _make_zero_tensor(init_spec)
 
         extra_inputs = {
-            k: v for k, v in inputs.items() if k != token_input and k not in state_in_names
+            k: v
+            for k, v in inputs.items()
+            if k != token_input and k != pos_input and k not in state_in_names
         }
 
         # Resolve prompt token sequence
@@ -650,16 +753,21 @@ class BundleSession:
                 return base_in
             return {k: v for k, v in base_in.items() if k in fn_specs}
 
+        seen_tokens: Optional[Set[int]] = set(prompt_ids) if repetition_penalty != 1.0 else None
+        t_start = time.perf_counter()
+
         # 1. Prefill phase
         last_logits: Optional[np.ndarray] = None
         if prefill_fn is not None:
             pf_name = str(prefill_fn)
-            pf_tok_spec = self._input_specs.get(pf_name, {}).get(token_input)
-            if pf_tok_spec is not None and len(pf_tok_spec["shape"]) == 1:
-                pf_tok_arr = np.array(prompt_ids, dtype=np.int64)
-            else:
-                pf_tok_arr = np.array([prompt_ids], dtype=np.int64)
-            pf_in = _filter_inputs_for(pf_name, {**extra_inputs, **states, token_input: pf_tok_arr})
+            pf_specs = self._input_specs.get(pf_name, {})
+            pf_tok_spec = pf_specs.get(token_input)
+            pf_pos_spec = pf_specs.get(pos_input) if pos_input is not None else None
+            pf_tok_arr = _format_prompt_array(prompt_ids, pf_tok_spec)
+            pf_base: Dict[str, Any] = {**extra_inputs, **states, token_input: pf_tok_arr}
+            if pos_input is not None:
+                pf_base[pos_input] = _format_pos_array(0, pf_pos_spec)
+            pf_in = _filter_inputs_for(pf_name, pf_base)
             pf_out = self.call(pf_name, pf_in)
             for in_name, out_name in state_pairs:
                 if out_name in pf_out:
@@ -677,53 +785,100 @@ class BundleSession:
                     can_batch_prefill = True
 
             if can_batch_prefill:
-                if step_tok_spec is not None and len(step_tok_spec["shape"]) == 1:
-                    p_arr = np.array(prompt_ids, dtype=np.int64)
-                else:
-                    p_arr = np.array([prompt_ids], dtype=np.int64)
-                out = self.call(
-                    step_fn,
-                    _filter_inputs_for(step_fn, {**extra_inputs, **states, token_input: p_arr}),
-                )
+                p_arr = _format_prompt_array(prompt_ids, step_tok_spec)
+                base_in: Dict[str, Any] = {**extra_inputs, **states, token_input: p_arr}
+                if pos_input is not None:
+                    base_in[pos_input] = _format_pos_array(0, step_pos_spec)
+                out = self.call(step_fn, _filter_inputs_for(step_fn, base_in))
                 for in_name, out_name in state_pairs:
                     if out_name in out:
                         states[in_name] = out[out_name]
                 last_logits = out[logits_output]
             else:
-                for tok in prompt_ids:
+                for p_idx, tok in enumerate(prompt_ids):
                     tok_arr = _format_token_array(tok, step_tok_spec)
-                    out = self.call(
-                        step_fn,
-                        _filter_inputs_for(step_fn, {**extra_inputs, **states, token_input: tok_arr}),
-                    )
+                    base_in = {**extra_inputs, **states, token_input: tok_arr}
+                    if pos_input is not None:
+                        base_in[pos_input] = _format_pos_array(p_idx, step_pos_spec)
+                    out = self.call(step_fn, _filter_inputs_for(step_fn, base_in))
                     for in_name, out_name in state_pairs:
                         if out_name in out:
                             states[in_name] = out[out_name]
                     last_logits = out[logits_output]
 
         assert last_logits is not None
-        next_tok = int(np.argmax(_last_step_logits(last_logits)))
+        t_decode_start = time.perf_counter()
+        next_tok = _sample_next_token(
+            last_logits,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
+            seen_tokens=seen_tokens,
+            rng=rng,
+        )
         generated: List[int] = []
 
         if max_tokens <= 0:
             return {"tokens": generated, "logits": last_logits}
 
-        # 2. Autoregressive greedy decode loop
+        prompt_len = len(prompt_ids)
+        step = 0
+
+        # 2. Autoregressive decode loop
         while True:
-            if eos_id is not None and next_tok == int(eos_id):
+            if next_tok in stop_ids_set:
                 break
             generated.append(next_tok)
+            if seen_tokens is not None:
+                seen_tokens.add(next_tok)
+
+            if on_token is not None:
+                now = time.perf_counter()
+                elapsed_ms = max(0.0, (now - t_start) * 1000.0)
+                is_prefill = step == 0
+                decode_elapsed_s = max(0.0, now - t_decode_start)
+                tok_per_sec = (
+                    (prompt_len / (elapsed_ms / 1000.0))
+                    if is_prefill and elapsed_ms > 0.0
+                    else ((step / decode_elapsed_s) if (not is_prefill and decode_elapsed_s > 0.0) else 0.0)
+                )
+                on_token(
+                    next_tok,
+                    {
+                        "step": step,
+                        "elapsed_ms": elapsed_ms,
+                        "elapsedMs": elapsed_ms,
+                        "tok_per_sec": tok_per_sec,
+                        "tokPerSec": tok_per_sec,
+                        "is_prefill": is_prefill,
+                        "isPrefill": is_prefill,
+                    },
+                )
+
             if len(generated) >= max_tokens:
                 break
 
             tok_arr = _format_token_array(next_tok, step_tok_spec)
-            step_in = _filter_inputs_for(step_fn, {**extra_inputs, **states, token_input: tok_arr})
+            step_base: Dict[str, Any] = {**extra_inputs, **states, token_input: tok_arr}
+            if pos_input is not None:
+                step_base[pos_input] = _format_pos_array(prompt_len + step, step_pos_spec)
+            step_in = _filter_inputs_for(step_fn, step_base)
             step_out = self.call(step_fn, step_in)
             for in_name, out_name in state_pairs:
                 if out_name in step_out:
                     states[in_name] = step_out[out_name]
             last_logits = step_out[logits_output]
-            next_tok = int(np.argmax(_last_step_logits(last_logits)))
+            next_tok = _sample_next_token(
+                last_logits,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repetition_penalty=repetition_penalty,
+                seen_tokens=seen_tokens,
+                rng=rng,
+            )
+            step += 1
 
         return {"tokens": generated, "logits": last_logits}
 

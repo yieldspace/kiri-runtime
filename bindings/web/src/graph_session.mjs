@@ -622,9 +622,16 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
     return [...in0.slice(0, ax), ...idxShape, ...in0.slice(ax + 1)];
   }
   if (op === "embedding") {
-    const w = weights.weight ? weightTensors.get(weights.weight) : null;
+    const wKey = weights.weight || weights.qweight_packed || weights.qweight;
+    const w = wKey ? weightTensors.get(wKey) : null;
     if (!w || w.shape.length !== 2) throw new Error("embedding requires 2D weight [V, D]");
-    return [...in0, w.shape[1]];
+    let D = w.shape[1];
+    if (w.dtype === "U8") {
+      if (attrs.embedding_dim !== undefined) D = Number(attrs.embedding_dim);
+      else if (existingOutShape && existingOutShape.length > 0) D = Number(existingOutShape[existingOutShape.length - 1]);
+      else D = w.shape[1] * 2;
+    }
+    return [...in0, D];
   }
   if (op === "reduce_sum" || op === "reduce_mean" || op === "argmax") {
     const ax = normalizeAxis(attrs.axis ?? attrs.dim ?? -1, in0.length);
@@ -1897,8 +1904,9 @@ fn conv2d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     arena_store_f32(U.p12, out_idx, acc);
 }
 
-// 12. rope_op: Rotary Positional Embedding (half-split NeoX or interleaved, BHTD or BTHD, optional cos/sin tables)
-//     p0=B, p1=H, p2=T, p3=D, p4=rotary_dim, p5=pos_offset, p6=in_wOff, p7=out_wOff, p8=flags, f0=theta
+// 12. rope_op: Rotary Positional Embedding (half-split NeoX or interleaved, BHTD or BTHD, optional cos/sin tables, optional dynamic pos_offset)
+//     p0=B, p1=H, p2=T, p3=D, p4=rotary_dim, p5=pos_offset, p6=in_wOff, p7=out_wOff, p8=flags,
+//     p9=pos_wOff, p10=pos_dtype (2=I32, 3=I64), f0=theta
 @compute @workgroup_size(64)
 fn rope_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = gid.x;
@@ -1913,11 +1921,16 @@ fn rope_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = bh / H;
     let h = bh % H;
     let rot_dim = U.p4;
-    let pos = t + U.p5;
     let interleaved = (U.p8 & 1u) != 0u;
     let is_bthd = (U.p8 & 2u) != 0u;
     let has_tables = (U.p8 & 4u) != 0u;
     let in_f16 = (U.p8 >> 3u) & 1u;
+    let has_dyn_pos = (U.p8 & 16u) != 0u;
+    var dyn_off: u32 = 0u;
+    if (has_dyn_pos) {
+        dyn_off = u32(max(0, load_index_i32(U.p9, 0u, U.p10, 0u)));
+    }
+    let pos = t + U.p5 + dyn_off;
 
     let base = select(
         ((b * H + h) * T + t) * D,
@@ -2315,9 +2328,9 @@ fn where_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// 24. embedding_op: Lookup table supporting F32, F16, and I8+scales weights with I32/I64 indices
+// 24. embedding_op: Lookup table supporting F32, F16, I8+scales, and U8 packed symmetric 4-bit+scales weights with I32/I64 indices
 //     p0=M*D, p1=D, p2=in_wOff, p3=out_wOff, p4=idx_dt (2=I32, 3=I64),
-//     p5=w_mode (0=F32, 1=F16, 2=I8+scales), p6=n_g, p7=group_size
+//     p5=w_mode (0=F32, 1=F16, 2=I8+scales, 4=U8 W4 symmetric+scales), p6=n_g, p7=group_size, p8=k_packed
 @compute @workgroup_size(64)
 fn embedding_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -2333,6 +2346,17 @@ fn embedding_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (U.p5 == 1u) {
         let p = unpack2x16float(w0[elem >> 1u]);
         val = select(p.x, p.y, (elem & 1u) != 0u);
+    } else if (U.p5 == 4u) {
+        let byte_idx = tok * U.p8 + (d >> 1u);
+        let word = w0[byte_idx >> 2u];
+        let shift = ((byte_idx & 3u) * 8u) + ((d & 1u) * 4u);
+        let nib = (word >> shift) & 0xFu;
+        let q = f32(i32(nib) - 8);
+        let n_g = U.p6;
+        let g = U.p7;
+        let gi = min(n_g - 1u, d / g);
+        let sc = ld_w1_f32(tok * n_g + gi);
+        val = q * sc;
     } else {
         let q = f32(extractBits(bitcast<i32>(w0[elem >> 2u]), (elem & 3u) * 8u, 8u));
         let n_g = U.p6;
@@ -4181,17 +4205,27 @@ export class KiriWebSession {
         break;
       }
       case "embedding": {
-        const wEntry = this._safetensors.tensors.get(w.weight);
-        const D = wEntry.shape[1];
+        const wKey = w.weight || w.qweight_packed || w.qweight;
+        const wEntry = this._safetensors.tensors.get(wKey);
+        const D = wEntry.dtype === "U8" ? out0.shape[out0.shape.length - 1] : wEntry.shape[1];
+        const kPacked = (D + 1) >> 1;
         const scalesKey = w.scales || w.weight_scales;
         let wMode = 0;
         let wBuf = null;
         let sBuf = null;
         let nG = 1;
         let gSize = D;
-        if (wEntry.dtype === "I8" && scalesKey) {
+        if (wEntry.dtype === "U8" && scalesKey) {
+          wMode = 4;
+          wBuf = this._getGpuWeightRaw(wKey);
+          const sEntry = this._safetensors.tensors.get(scalesKey);
+          sBuf = this._getGpuWeightF32(scalesKey);
+          nG = sEntry.shape.length >= 2 ? sEntry.shape[1] : 1;
+          const attrG = Number(a.group_size ?? 0);
+          gSize = attrG > 0 ? attrG : Math.max(1, ceilDiv(D, Math.max(1, nG)));
+        } else if (wEntry.dtype === "I8" && scalesKey) {
           wMode = 2;
-          wBuf = this._getGpuWeightRaw(w.weight);
+          wBuf = this._getGpuWeightRaw(wKey);
           const sEntry = this._safetensors.tensors.get(scalesKey);
           sBuf = this._getGpuWeightF32(scalesKey);
           nG = sEntry.shape.length >= 2 ? sEntry.shape[1] : 1;
@@ -4199,10 +4233,10 @@ export class KiriWebSession {
           gSize = attrG > 0 ? attrG : Math.max(1, ceilDiv(D, Math.max(1, nG)));
         } else if (wEntry.dtype === "F16") {
           wMode = 1;
-          wBuf = this._getGpuWeightRaw(w.weight);
+          wBuf = this._getGpuWeightRaw(wKey);
         } else {
           wMode = 0;
-          wBuf = this._getGpuWeightF32(w.weight);
+          wBuf = this._getGpuWeightF32(wKey);
         }
         const idxDt = dtypeCode(in0.dtype);
         const uRec = this._allocGraphUniform();
@@ -4216,7 +4250,7 @@ export class KiriWebSession {
           gz: 1,
           update: () => {
             const total = numelOf(this._activeShapes.get(in0Name)) * D;
-            this._writeGraphUniform(uRec, [total, D, in0W, dstW, idxDt, wMode, nG, gSize], 0, 0, outScratch);
+            this._writeGraphUniform(uRec, [total, D, in0W, dstW, idxDt, wMode, nG, gSize, kPacked], 0, 0, outScratch);
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
@@ -4893,7 +4927,17 @@ export class KiriWebSession {
         const cosBuf = w.cos ? this._getGpuWeightF32(w.cos) : null;
         const sinBuf = w.sin ? this._getGpuWeightF32(w.sin) : null;
         const hasTables = Boolean(cosBuf && sinBuf);
-        const flags = (interleaved ? 1 : 0) | (isBthd ? 2 : 0) | (hasTables ? 4 : 0) | (in0F16 << 3);
+        const hasDynPos = op.inputs.length >= 2;
+        const posName = hasDynPos ? op.inputs[1] : null;
+        const posAlloc = hasDynPos ? allocs.get(posName) : null;
+        const posWOff = posAlloc ? (posAlloc.offset >>> 2) : 0;
+        const posDt = posAlloc ? dtypeCode(posAlloc.dtype) : 0;
+        const flags =
+          (interleaved ? 1 : 0) |
+          (isBthd ? 2 : 0) |
+          (hasTables ? 4 : 0) |
+          (in0F16 << 3) |
+          (hasDynPos ? 16 : 0);
 
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, cosBuf, sinBuf, null, outScratchBuf);
@@ -4916,7 +4960,13 @@ export class KiriWebSession {
               [B, H, T, D] = s;
             }
             const rotDim = Number(a.rotary_dim ?? D);
-            this._writeGraphUniform(uRec, [B, H, T, D, rotDim, posOffset, in0W, dstW, flags], theta, 0, outScratch);
+            this._writeGraphUniform(
+              uRec,
+              [B, H, T, D, rotDim, posOffset, in0W, dstW, flags, posWOff, posDt],
+              theta,
+              0,
+              outScratch,
+            );
             step.gx = Math.max(1, ceilDiv(D, 64));
             step.gy = Math.max(1, T);
             step.gz = Math.max(1, B * H);
@@ -5922,7 +5972,7 @@ export class KiriWebSession {
       const ex = this._wasm.exports;
 
       let rawBytes;
-      if (meta.dtype === "I64") {
+      if (meta.dtype === "I64" || meta.dtype === "I32") {
         let i64;
         if (data instanceof BigInt64Array) {
           i64 = data;
@@ -5973,7 +6023,7 @@ export class KiriWebSession {
       }
 
       let rc;
-      if (meta.dtype === "I64") {
+      if (meta.dtype === "I64" || meta.dtype === "I32") {
         rc = ex.kiri_session_set_input_i64(this._wasmSessPtr, meta.namePtr, this._wasmStagePtr, shapePtr, ndim);
       } else if (meta.dtype === "F16") {
         rc = ex.kiri_session_set_input_f16(this._wasmSessPtr, meta.namePtr, this._wasmStagePtr, shapePtr, ndim);

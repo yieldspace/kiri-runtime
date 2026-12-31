@@ -36,7 +36,9 @@ from kiri_runtime import (
     KVCacheUpdate,
     QuantConfig,
     QuantizedConv1d,
+    QuantizedEmbedding,
     QuantizedLinear,
+    RoPE,
     SeedVQLinear,
     SeedVQSpec,
     export_kiri_bundle,
@@ -784,12 +786,400 @@ def test_streaming_cached_encoder_with_tdt_decoder_and_reset() -> None:
             assert np.allclose(first_again["outputs"]["enc_proj"], ref_enc_list[0].numpy(), atol=1e-4)
 
 
+# ---------------------------------------------------------------------------
+# 5. Dynamic RoPE `pos_offset` + Negative Slice (`start=-1`) + KVCacheUpdate
+# ---------------------------------------------------------------------------
+
+def test_dynamic_rope_pos_offset_and_negative_slice_kv_cache() -> None:
+    torch.manual_seed(505)
+    vocab = 32
+    d_model = 32
+    n_heads = 2
+    head_dim = d_model // n_heads
+    max_seq = 16
+
+    class DynamicRopeCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, d_model)
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.k_proj = nn.Linear(d_model, d_model, bias=False)
+            self.v_proj = nn.Linear(d_model, d_model, bias=False)
+            self.rope = RoPE(head_dim=head_dim, max_seq_len=max_seq, base=1000000.0)
+            self.kv_k = KVCacheUpdate(max_len=max_seq, axis=2, slot="k0")
+            self.kv_v = KVCacheUpdate(max_len=max_seq, axis=2, slot="v0")
+            self.o_proj = nn.Linear(d_model, d_model, bias=False)
+            self.lm_head = nn.Linear(d_model, vocab, bias=False)
+
+        def reset_state(self) -> None:
+            self.kv_k.reset_state()
+            self.kv_v.reset_state()
+
+        def forward(self, input_ids: torch.Tensor, pos_offset: torch.Tensor) -> torch.Tensor:
+            x = self.emb(input_ids)  # [1, S, D]
+            b, t, _ = x.shape
+            q = self.q_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            k = self.k_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            v = self.v_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            q = self.rope(q, pos_offset=pos_offset)
+            k = self.rope(k, pos_offset=pos_offset)
+            k_all = self.kv_k(k)
+            v_all = self.kv_v(v)
+            attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=(t > 1))
+            out = self.o_proj(attn.transpose(1, 2).reshape(b, t, d_model))
+            h = F.silu(out + x)
+            last_h = h[:, -1:, :]  # negative start slice -> [1, 1, D]
+            return self.lm_head(last_h)
+
+    model = DynamicRopeCausalLM().eval()
+    prompt_ids = torch.tensor([[3, 11, 7, 25]], dtype=torch.int64)
+    decode_ids = [
+        torch.tensor([[4]], dtype=torch.int64),
+        torch.tensor([[19]], dtype=torch.int64),
+        torch.tensor([[8]], dtype=torch.int64),
+        torch.tensor([[12]], dtype=torch.int64),
+    ]
+
+    # PyTorch reference: prefill (S=4, pos_offset=0) + 4 decode steps (S=1, pos_offset=4..7)
+    model.reset_state()
+    ref_logits: List[np.ndarray] = []
+    with torch.no_grad():
+        ref_logits.append(model(prompt_ids, torch.tensor([0], dtype=torch.int64)).numpy())
+        for step_idx, tok in enumerate(decode_ids):
+            pos = torch.tensor([4 + step_idx], dtype=torch.int64)
+            ref_logits.append(model(tok, pos).numpy())
+
+    model.reset_state()
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "dyn_rope_lm"
+        export_kiri_bundle(
+            {
+                "decode_step": {
+                    "model": model,
+                    "example_inputs": (prompt_ids, torch.tensor([0], dtype=torch.int64)),
+                    "input_names": ["input_ids", "pos_offset"],
+                    "output_names": ["logits"],
+                    "dynamic_axes": {"input_ids": {1: "S"}},
+                    "max_dims": {"S": max_seq},
+                }
+            },
+            out_dir,
+            name="dyn_rope_lm",
+            default_function="decode_step",
+            pipeline={
+                "type": "autoregressive",
+                "step_function": "decode_step",
+                "token_input": "input_ids",
+                "pos_input": "pos_offset",
+                "logits_output": "logits",
+            },
+        )
+
+        gdoc = json.loads((out_dir / "kiri_graph.json").read_text(encoding="utf-8"))
+        fn_ops = gdoc["functions"]["decode_step"]["ops"]
+        rope_ops = [op for op in fn_ops if op["op"] == "rope"]
+        assert len(rope_ops) == 2
+        for rop in rope_ops:
+            assert len(rop["inputs"]) == 2, f"Expected 2 inputs [x, pos_offset] on rope, got {rop['inputs']}"
+
+        slice_ops = [op for op in fn_ops if op["op"] == "slice"]
+        assert len(slice_ops) == 1
+        assert slice_ops[0]["attrs"]["start"] == -1
+        assert "end" not in slice_ops[0]["attrs"]
+        slice_out_tid = slice_ops[0]["outputs"][0]
+        slice_out_td = next(t for t in gdoc["functions"]["decode_step"]["tensors"] if t["id"] == slice_out_tid)
+        assert slice_out_td["shape"] == [1, 1, d_model]
+
+        with BundleSession.load(out_dir) as bs:
+            # Prefill S=4 at pos_offset=0
+            got_pf = bs.call(
+                "decode_step",
+                {
+                    "input_ids": prompt_ids.numpy(),
+                    "pos_offset": np.array([0], dtype=np.int64),
+                },
+            )["logits"]
+            assert got_pf.shape == (1, 1, vocab)
+            assert np.allclose(got_pf, ref_logits[0], atol=1e-4), (
+                f"Prefill max diff={np.max(np.abs(got_pf - ref_logits[0]))}"
+            )
+
+            # 4 decode steps S=1 at pos_offset=4, 5, 6, 7
+            for step_idx, tok in enumerate(decode_ids):
+                got_step = bs.call(
+                    "decode_step",
+                    {
+                        "input_ids": tok.numpy(),
+                        "pos_offset": np.array([4 + step_idx], dtype=np.int64),
+                    },
+                )["logits"]
+                assert got_step.shape == (1, 1, vocab)
+                max_diff = float(np.max(np.abs(got_step - ref_logits[1 + step_idx])))
+                assert max_diff < 1e-4, f"Decode step {step_idx} max diff={max_diff}"
+
+            assert bs.arena_stats()["total_run_alloc_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Tied 4-bit QuantizedEmbedding(bits=4) + QuantizedLinear(bits=4) Dedup
+# ---------------------------------------------------------------------------
+
+def test_tied_w4_embedding_and_lm_head_dedup() -> None:
+    torch.manual_seed(606)
+    vocab = 64
+    dim = 32
+    group_size = 16
+
+    base_emb = nn.Embedding(vocab, dim)
+    q_emb = QuantizedEmbedding.from_embedding(base_emb, bits=4, group_size=group_size)
+    lm_head = QuantizedLinear(
+        dim,
+        vocab,
+        QuantConfig(bits=4, group_size=group_size, symmetric=True),
+        qweight_packed=q_emb.qweight_packed,
+        scales=q_emb.scales,
+        bias=None,
+    )
+    assert q_emb.qweight_packed.data_ptr() == lm_head.qweight_packed.data_ptr()
+    assert q_emb.scales.data_ptr() == lm_head.scales.data_ptr()
+
+    class TiedW4Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = q_emb
+            self.proj = nn.Linear(dim, dim, bias=False)
+            self.lm_head = lm_head
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed_tokens(input_ids)
+            h = F.silu(self.proj(h))
+            return self.lm_head(h)
+
+    model = TiedW4Model().eval()
+    ids = torch.tensor([[1, 17, 42, 63]], dtype=torch.int64)
+    with torch.no_grad():
+        ref_out = model(ids).numpy()
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "tied_w4"
+        export_kiri_bundle(
+            {
+                "main": {
+                    "model": model,
+                    "example_inputs": ids,
+                    "input_names": ["input_ids"],
+                    "output_names": ["logits"],
+                    "dynamic_axes": {"input_ids": {1: "S"}},
+                    "max_dims": {"S": 8},
+                }
+            },
+            out_dir,
+            name="tied_w4",
+            default_function="main",
+        )
+
+        # Verify safetensors header stores tied U8 weight & scales ONLY ONCE
+        st_bytes = (out_dir / "model.safetensors").read_bytes()
+        hdr_len = int.from_bytes(st_bytes[:8], "little")
+        hdr = json.loads(st_bytes[8 : 8 + hdr_len].decode("utf-8"))
+        u8_keys = [k for k, v in hdr.items() if k != "__metadata__" and v["dtype"] == "U8"]
+        scale_keys = [k for k, v in hdr.items() if k != "__metadata__" and "scales" in k]
+        assert len(u8_keys) == 1, f"Expected 1 deduplicated U8 weight tensor, got {u8_keys}"
+        assert len(scale_keys) == 1, f"Expected 1 deduplicated scales tensor, got {scale_keys}"
+
+        gdoc = json.loads((out_dir / "kiri_graph.json").read_text(encoding="utf-8"))
+        ops = gdoc["functions"]["main"]["ops"]
+        emb_op = next(op for op in ops if op["op"] == "embedding")
+        head_op = next(op for op in ops if op["op"] == "w4_linear")
+        assert emb_op["attrs"]["bits"] == 4
+        assert emb_op["attrs"]["group_size"] == group_size
+        assert emb_op["weights"]["weight"] == head_op["weights"]["qweight"]
+        assert emb_op["weights"]["scales"] == head_op["weights"]["scales"]
+
+        # Verify physical weight footprint deduplication (proj F32 + 1x U8 + 1x F16 scales)
+        expected_w_bytes = dim * dim * 4 + vocab * (dim // 2) + vocab * (dim // group_size) * 2
+        actual_w_bytes = sum(
+            v["data_offsets"][1] - v["data_offsets"][0]
+            for k, v in hdr.items()
+            if k != "__metadata__"
+        )
+        assert actual_w_bytes == expected_w_bytes, (
+            f"Weight bytes not deduplicated: got {actual_w_bytes}, expected {expected_w_bytes}"
+        )
+
+        with BundleSession.load(out_dir) as bs:
+            got = bs.call("main", {"input_ids": ids.numpy()})["logits"]
+            max_diff = float(np.max(np.abs(got - ref_out)))
+            assert max_diff < 1e-4, f"Tied W4 embedding+lm_head max diff={max_diff}"
+
+            # Also test dynamic shorter sequence S=1
+            ids_1 = torch.tensor([[42]], dtype=torch.int64)
+            with torch.no_grad():
+                ref_1 = model(ids_1).numpy()
+            got_1 = bs.call("main", {"input_ids": ids_1.numpy()})["logits"]
+            assert float(np.max(np.abs(got_1 - ref_1))) < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# 7. BundleSession.run_pipeline: Streaming `on_token` + `stop_ids` + `pos_input`
+# ---------------------------------------------------------------------------
+
+def test_autoregressive_streaming_callback_stop_ids_pos_input() -> None:
+    torch.manual_seed(707)
+    vocab = 24
+    d_model = 16
+    n_heads = 2
+    head_dim = d_model // n_heads
+    max_seq = 16
+
+    class StreamableRoPELM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            base_emb = nn.Embedding(vocab, d_model)
+            self.emb = QuantizedEmbedding.from_embedding(base_emb, bits=4, group_size=8)
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.k_proj = nn.Linear(d_model, d_model, bias=False)
+            self.v_proj = nn.Linear(d_model, d_model, bias=False)
+            self.rope = RoPE(head_dim=head_dim, max_seq_len=max_seq, base=10000.0)
+            self.kv_k = KVCacheUpdate(max_len=max_seq, axis=2, slot="k0")
+            self.kv_v = KVCacheUpdate(max_len=max_seq, axis=2, slot="v0")
+            self.o_proj = nn.Linear(d_model, d_model, bias=False)
+            self.lm_head = QuantizedLinear(
+                d_model,
+                vocab,
+                QuantConfig(bits=4, group_size=8, symmetric=True),
+                qweight_packed=self.emb.qweight_packed,
+                scales=self.emb.scales,
+                bias=None,
+            )
+
+        def reset_state(self) -> None:
+            self.kv_k.reset_state()
+            self.kv_v.reset_state()
+
+        def forward(self, input_ids: torch.Tensor, pos_offset: torch.Tensor) -> torch.Tensor:
+            x = self.emb(input_ids)
+            b, t, _ = x.shape
+            q = self.rope(self.q_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2), pos_offset=pos_offset)
+            k = self.rope(self.k_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2), pos_offset=pos_offset)
+            v = self.v_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            k_all = self.kv_k(k)
+            v_all = self.kv_v(v)
+            attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=(t > 1))
+            h = F.silu(self.o_proj(attn.transpose(1, 2).reshape(b, t, d_model)) + x)
+            return self.lm_head(h[:, -1:, :])
+
+    model = StreamableRoPELM().eval()
+    prompt = [2, 9, 14, 5]
+    max_new = 6
+
+    # Compute exact PyTorch greedy reference
+    model.reset_state()
+    ref_tokens: List[int] = []
+    with torch.no_grad():
+        logits = model(torch.tensor([prompt], dtype=torch.int64), torch.tensor([0], dtype=torch.int64))
+        next_tok = int(torch.argmax(logits[0, -1]).item())
+        for step in range(max_new):
+            ref_tokens.append(next_tok)
+            if len(ref_tokens) >= max_new:
+                break
+            logits = model(
+                torch.tensor([[next_tok]], dtype=torch.int64),
+                torch.tensor([len(prompt) + step], dtype=torch.int64),
+            )
+            next_tok = int(torch.argmax(logits[0, -1]).item())
+
+    model.reset_state()
+    with tempfile.TemporaryDirectory() as tmp:
+        out_dir = Path(tmp) / "stream_lm"
+        export_kiri_bundle(
+            {
+                "decode_step": {
+                    "model": model,
+                    "example_inputs": (
+                        torch.tensor([prompt], dtype=torch.int64),
+                        torch.tensor([0], dtype=torch.int64),
+                    ),
+                    "input_names": ["input_ids", "pos_offset"],
+                    "output_names": ["logits"],
+                    "dynamic_axes": {"input_ids": {1: "S"}},
+                    "max_dims": {"S": max_seq},
+                }
+            },
+            out_dir,
+            name="stream_lm",
+            default_function="decode_step",
+            pipeline={
+                "type": "autoregressive",
+                "step_function": "decode_step",
+                "token_input": "input_ids",
+                "pos_input": "pos_offset",
+                "logits_output": "logits",
+                "max_tokens": max_new,
+            },
+        )
+
+        with BundleSession.load(out_dir) as bs:
+            # 1. Full greedy streaming run with on_token callback
+            streamed: List[Tuple[int, Dict[str, object]]] = []
+
+            def _cb(tok_id: int, info: Dict[str, object]) -> None:
+                streamed.append((tok_id, dict(info)))
+
+            res = bs.run_pipeline(
+                {"input_ids": np.array([prompt], dtype=np.int64)},
+                max_tokens=max_new,
+                on_token=_cb,
+            )
+            assert res["tokens"] == ref_tokens, f"Greedy mismatch: {res['tokens']} != {ref_tokens}"
+            assert [t for t, _ in streamed] == ref_tokens
+            assert len(streamed) == max_new
+            assert streamed[0][1]["step"] == 0 and streamed[0][1]["is_prefill"] is True
+            for i in range(1, max_new):
+                assert streamed[i][1]["step"] == i
+                assert streamed[i][1]["is_prefill"] is False
+                assert float(streamed[i][1]["elapsed_ms"]) >= 0.0
+                assert float(streamed[i][1]["tok_per_sec"]) >= 0.0
+
+            # 2. Multi-stop-ID early stopping (stop at first occurrence of stop_target)
+            stop_target = next((t for t in ref_tokens[1:] if t != ref_tokens[0]), ref_tokens[0])
+            expected_stop_prefix = ref_tokens[: ref_tokens.index(stop_target)]
+            streamed_stop: List[int] = []
+            res_stop = bs.run_pipeline(
+                {"input_ids": np.array([prompt], dtype=np.int64)},
+                max_tokens=max_new,
+                stop_ids=[999, stop_target],
+                on_token=lambda tid, _info: streamed_stop.append(tid),
+            )
+            assert res_stop["tokens"] == expected_stop_prefix, (
+                f"Expected stop prefix {expected_stop_prefix} (stop_target={stop_target}, ref={ref_tokens}), "
+                f"got {res_stop['tokens']}"
+            )
+            assert streamed_stop == expected_stop_prefix
+
+            # 3. Sampling path (temperature > 0, top_k, top_p, repetition_penalty)
+            res_samp = bs.run_pipeline(
+                {"input_ids": np.array([prompt], dtype=np.int64)},
+                max_tokens=4,
+                temperature=0.8,
+                top_k=5,
+                top_p=0.9,
+                repetition_penalty=1.15,
+                seed=42,
+            )
+            assert len(res_samp["tokens"]) == 4
+            assert all(0 <= t < vocab for t in res_samp["tokens"])
+
+
 if __name__ == "__main__":
     tests = [
         test_single_v1_v2_weight_dedup_and_duck_typing,
         test_autoregressive_kv_cache_and_explicit_state,
         test_tdt_greedy_and_incremental_chunks_and_rnnt,
         test_streaming_cached_encoder_with_tdt_decoder_and_reset,
+        test_dynamic_rope_pos_offset_and_negative_slice_kv_cache,
+        test_tied_w4_embedding_and_lm_head_dedup,
+        test_autoregressive_streaming_callback_stop_ids_pos_input,
     ]
     for fn in tests:
         fn()

@@ -673,8 +673,12 @@ struct LicmSlot {
 struct RopeTable {
     int max_t = 0;
     int half = 0;
-    kiri::Vec<float> cos_tab; // [max_t, half]
-    kiri::Vec<float> sin_tab; // [max_t, half]
+    bool valid = false;
+    int64_t cached_offset = 0;
+    int cached_t = 0;
+    kiri::Vec<double> inv_freq; // [half]
+    kiri::Vec<float> cos_tab;   // [max_t, half]
+    kiri::Vec<float> sin_tab;   // [max_t, half]
 };
 
 struct FftPlan {
@@ -850,7 +854,7 @@ struct CompiledOp {
     int n_head = 0;
     bool flag0 = false; // pre_rotated / symmetric / inverse / gelu_tanh / col_mode / residual / transpose_b / causal / bthd / torch_gather / count_include_pad / center / keepdim / pow_binary / ring
     bool flag1 = false; // u_is_int8 / has_inner_ffn / transpose_a / interleaved / pad_reflect / has_out_len / unbatched
-    bool flag2 = false; // normalized / istft_mag_phase / reduce_scalar_1d
+    bool flag2 = false; // normalized / istft_mag_phase / reduce_scalar_1d / rope_has_dyn_pos
     ActKind act = ActKind::Silu;
 
     // Float attributes
@@ -2537,6 +2541,12 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (!in0_td || (in0_td->shape.size() != 4 && in0_td->shape.size() != 3)) {
                 err = "rope expects 4D [B, H, T, D] / [B, T, H, D] or 3D [B, T, D] input"; return false;
             }
+            if (cop.num_inputs >= 2) {
+                if (!in1_td || (cop.in_dtypes[1] != KIRI_DTYPE_I64 && cop.in_dtypes[1] != KIRI_DTYPE_I32)) {
+                    err = "rope optional 2nd input (pos_offset) must be i64 or i32"; return false;
+                }
+                cop.flag2 = true;
+            }
             kiri::Str layout = od.attrs.get_string("layout", "bhtd");
             bool is_bthd = (layout == "bthd" || layout == "BTHD");
             cop.flag0 = is_bthd;
@@ -2566,21 +2576,26 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (cop.rotary_dim <= 0 || cop.rotary_dim > cop.D || (cop.rotary_dim & 1) != 0) {
                 err = "rope rotary_dim must be positive even integer <= D"; return false;
             }
-            // Precompute cos/sin table up to max T_q at load time (ZERO trig & alloc during run!)
+            // Precompute inv_freq and cos/sin buffer up to max T_q at load time (ZERO alloc during run!)
             RopeTable tab;
             tab.max_t = cop.T_q;
             tab.half = cop.rotary_dim / 2;
+            tab.inv_freq.resize(static_cast<size_t>(tab.half));
             tab.cos_tab.resize(static_cast<size_t>(tab.max_t) * static_cast<size_t>(tab.half));
             tab.sin_tab.resize(static_cast<size_t>(tab.max_t) * static_cast<size_t>(tab.half));
             for (int i = 0; i < tab.half; ++i) {
-                double inv_freq = 1.0 / kiri::math::pow(theta, (2.0 * static_cast<double>(i)) / static_cast<double>(cop.rotary_dim));
+                double inv_f = 1.0 / kiri::math::pow(theta, (2.0 * static_cast<double>(i)) / static_cast<double>(cop.rotary_dim));
+                tab.inv_freq[static_cast<size_t>(i)] = inv_f;
                 for (int t = 0; t < tab.max_t; ++t) {
-                    double angle = static_cast<double>(cop.rope_offset + t) * inv_freq;
+                    double angle = static_cast<double>(cop.rope_offset + t) * inv_f;
                     size_t idx = static_cast<size_t>(t) * tab.half + static_cast<size_t>(i);
                     tab.cos_tab[idx] = static_cast<float>(kiri::math::cos(angle));
                     tab.sin_tab[idx] = static_cast<float>(kiri::math::sin(angle));
                 }
             }
+            tab.valid = true;
+            tab.cached_offset = cop.rope_offset;
+            tab.cached_t = tab.max_t;
             cop.rope_table_idx = static_cast<int>(sess.rope_tables.size());
             sess.rope_tables.push_back(kiri::move_val(tab));
         }
@@ -2661,14 +2676,25 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
         else if (name == "embedding") {
             cop.kind = OpKind::Embedding;
-            if (!in0_td) { err = "embedding missing indices input"; return false; }
-            cop.w0 = require_weight({"weight"}, "weight");
+            if (!in0_td || !out_td || out_td->shape.empty()) { err = "embedding missing indices input"; return false; }
+            cop.w0 = require_weight({"weight", "qweight_packed", "qweight"}, "weight");
             if (!cop.w0 || cop.w0->shape.size() != 2) {
                 err = "embedding weight must be 2D [V, D]"; return false;
             }
             if (!optional_weight({"scales", "weight_scales"}, cop.w1)) return false;
             cop.N = static_cast<int>(cop.w0->shape[0]);
-            cop.K = static_cast<int>(cop.w0->shape[1]);
+            if (cop.w0->dtype == KIRI_DTYPE_U8) {
+                if (!cop.w1) {
+                    err = "4-bit U8 embedding requires scales weight"; return false;
+                }
+                cop.K = static_cast<int>(out_td->shape.back());
+                int64_t expected_packed = (static_cast<int64_t>(cop.K) + 1) / 2;
+                if (cop.w0->shape[1] != expected_packed) {
+                    err = "4-bit U8 embedding packed weight width mismatch"; return false;
+                }
+            } else {
+                cop.K = static_cast<int>(cop.w0->shape[1]);
+            }
             cop.M = static_cast<int>(cop.in_numels[0]);
             cop.group_size = static_cast<int>(od.attrs.get_int("group_size", 0));
         }
@@ -2748,8 +2774,9 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (ax < 0 || ax >= nd) { err = "slice axis out of range"; return false; }
             int64_t dim = in0_td->shape[ax];
             cop.orig_slice_start = od.attrs.get_int("start", 0);
-            cop.slice_end_omitted = (od.attrs.find("end") == nullptr);
-            cop.orig_slice_end = od.attrs.get_int("end", dim);
+            const json::Value* end_val = od.attrs.find("end");
+            cop.slice_end_omitted = (end_val == nullptr || end_val->is_null());
+            cop.orig_slice_end = cop.slice_end_omitted ? dim : od.attrs.get_int("end", dim);
             int64_t st = cop.orig_slice_start;
             int64_t en = cop.orig_slice_end;
             if (st < 0) st += dim;
@@ -3982,7 +4009,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
         }
 
         case OpKind::Rope: {
-            const RopeTable& tab = sess.rope_tables[static_cast<size_t>(op.rope_table_idx)];
+            RopeTable& tab = sess.rope_tables[static_cast<size_t>(op.rope_table_idx)];
             const int B = op.B;
             const int H = op.H;
             const int T = op.T_q;
@@ -3994,6 +4021,35 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
             const KiriDType xdt = op.in_dtypes[0];
             const KiriDType ydt = op.out_dtype;
             const int total_vecs = B * H * T;
+
+            if (op.flag2 && op.num_inputs >= 2) {
+                int64_t eff_offset = op.rope_offset + read_index_i64(op.in_ptrs[1], op.in_dtypes[1], 0);
+                if (!tab.valid || tab.cached_offset != eff_offset) {
+                    for (int t = 0; t < T; ++t) {
+                        const double pos_d = static_cast<double>(eff_offset + t);
+                        const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(half);
+                        for (int i = 0; i < half; ++i) {
+                            double angle = pos_d * tab.inv_freq[static_cast<size_t>(i)];
+                            tab.cos_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::cos(angle));
+                            tab.sin_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::sin(angle));
+                        }
+                    }
+                    tab.valid = true;
+                    tab.cached_offset = eff_offset;
+                    tab.cached_t = T;
+                } else if (T > tab.cached_t) {
+                    for (int t = tab.cached_t; t < T; ++t) {
+                        const double pos_d = static_cast<double>(eff_offset + t);
+                        const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(half);
+                        for (int i = 0; i < half; ++i) {
+                            double angle = pos_d * tab.inv_freq[static_cast<size_t>(i)];
+                            tab.cos_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::cos(angle));
+                            tab.sin_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::sin(angle));
+                        }
+                    }
+                    tab.cached_t = T;
+                }
+            }
 
             auto run_vecs = [&](int v0, int v1) {
                 const bool fast_f32 = (xdt == KIRI_DTYPE_F32 && ydt == KIRI_DTYPE_F32);
@@ -4450,6 +4506,20 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                     kiri::mem_copy(reinterpret_cast<uint16_t*>(op.out_ptr) + y_row,
                                 reinterpret_cast<const uint16_t*>(wptr) + row_off,
                                 static_cast<size_t>(D) * sizeof(uint16_t));
+                } else if (wdt == KIRI_DTYPE_U8 && op.w1) {
+                    const size_t k_packed = static_cast<size_t>((D + 1) / 2);
+                    const uint8_t* qp = wptr + static_cast<size_t>(idx) * k_packed;
+                    int n_g = (op.w1->shape.size() >= 2) ? static_cast<int>(op.w1->shape[1]) : 1;
+                    int g = (op.group_size > 0) ? op.group_size : ((D + n_g - 1) / kiri::max_val(1, n_g));
+                    const size_t sc_row = static_cast<size_t>(idx) * static_cast<size_t>(n_g);
+                    for (int d = 0; d < D; ++d) {
+                        uint8_t byte = qp[d >> 1];
+                        int q = (((d & 1) == 0) ? static_cast<int>(byte & 0x0Fu)
+                                                : static_cast<int>((byte >> 4) & 0x0Fu)) - 8;
+                        int gi = kiri::min_val(n_g - 1, d / kiri::max_val(1, g));
+                        float sc = read_weight_f32(op.w1->ptr, op.w1->dtype, sc_row + static_cast<size_t>(gi));
+                        write_act_f32(op.out_ptr, ydt, y_row + static_cast<size_t>(d), static_cast<float>(q) * sc);
+                    }
                 } else if (wdt == KIRI_DTYPE_I8 && op.w1) {
                     const int8_t* qw = reinterpret_cast<const int8_t*>(wptr) + row_off;
                     int n_g = (op.w1->shape.size() >= 2) ? static_cast<int>(op.w1->shape[1]) : 1;
@@ -5620,7 +5690,8 @@ int set_input_impl(
     }
     const size_t tidx = it->second;
     const TensorDesc& td = sess->graph.tensors[tidx];
-    if (td.dtype != expected_dtype) {
+    const bool convert_i64_to_i32 = (expected_dtype == KIRI_DTYPE_I64 && td.dtype == KIRI_DTYPE_I32);
+    if (td.dtype != expected_dtype && !convert_i64_to_i32) {
         sess->last_error = kiri::Str("Input tensor '") + name + "' dtype mismatch";
         return KIRI_ERR_INVALID_ARG;
     }
@@ -5691,9 +5762,18 @@ int set_input_impl(
         if (sess->has_dynamic_dims) sess->shapes_dirty = true;
     }
 
-    const size_t copy_bytes = static_cast<size_t>(rs.numel()) * dtype_nbytes(td.dtype);
+    const size_t nel = static_cast<size_t>(rs.numel());
+    const size_t copy_bytes = nel * dtype_nbytes(td.dtype);
     if (copy_bytes > td.bytes) return KIRI_ERR_SHAPE;
-    kiri::mem_copy(sess->arena + static_cast<size_t>(td.arena_offset), data, copy_bytes);
+    if (convert_i64_to_i32) {
+        const int64_t* src = reinterpret_cast<const int64_t*>(data);
+        int32_t* dst = reinterpret_cast<int32_t*>(sess->arena + static_cast<size_t>(td.arena_offset));
+        for (size_t i = 0; i < nel; ++i) {
+            dst[i] = static_cast<int32_t>(src[i]);
+        }
+    } else {
+        kiri::mem_copy(sess->arena + static_cast<size_t>(td.arena_offset), data, copy_bytes);
+    }
     return KIRI_OK;
 }
 

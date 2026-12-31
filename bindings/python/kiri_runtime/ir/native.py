@@ -386,7 +386,7 @@ class NativeSession:
             shape_arr = (ctypes.c_int64 * arr.ndim)(*[int(d) for d in arr.shape]) if arr.ndim > 0 else None
             decl_in_dt = self._input_dtypes.get(name_s)
 
-            if decl_in_dt == "i64" or (
+            if decl_in_dt in ("i64", "i32") or (
                 decl_in_dt is None and (np.issubdtype(arr.dtype, np.integer) or arr.dtype == np.bool_)
             ):
                 arr_c = np.ascontiguousarray(arr, dtype=np.int64)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Optional, Union
+
 import torch
 import torch.nn as nn
 
@@ -43,14 +45,24 @@ class RoPE(nn.Module):
         self.register_buffer("cos_cached", torch.cos(freqs).contiguous(), persistent=True)
         self.register_buffer("sin_cached", torch.sin(freqs).contiguous(), persistent=True)
 
-    def forward(self, x: torch.Tensor, offset: int = 0) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        offset: Union[int, torch.Tensor] = 0,
+        *,
+        pos_offset: Optional[Union[int, torch.Tensor]] = None,
+    ) -> torch.Tensor:
         if x.shape[-1] != self.head_dim:
             raise ValueError(f"RoPE expected last dim {self.head_dim}, got {x.shape[-1]}")
         sd = self.seq_dim if self.seq_dim >= 0 else (x.ndim + self.seq_dim)
         if sd < 0 or sd >= x.ndim - 1:
             raise ValueError(f"Invalid seq_dim={self.seq_dim} for tensor of rank {x.ndim}")
         seq_len = int(x.shape[sd])
-        off = int(offset)
+        off_arg = pos_offset if pos_offset is not None else offset
+        if isinstance(off_arg, torch.Tensor):
+            off = int(off_arg.reshape(-1)[0].item())
+        else:
+            off = int(off_arg)
         if off < 0 or off + seq_len > self.max_seq_len:
             raise ValueError(
                 f"RoPE sequence range [{off}, {off + seq_len}) exceeds max_seq_len={self.max_seq_len}"

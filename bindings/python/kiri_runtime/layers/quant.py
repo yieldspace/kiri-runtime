@@ -519,7 +519,7 @@ class QuantizedConv1d(_QuantizedModuleBase):
 
 
 class QuantizedEmbedding(nn.Module):
-    """Per-row symmetric INT8 quantized inference drop-in replacement for `nn.Embedding`."""
+    """Symmetric INT8 or packed 4-bit (U8) quantized inference drop-in replacement for `nn.Embedding`."""
 
     def __init__(
         self,
@@ -528,76 +528,201 @@ class QuantizedEmbedding(nn.Module):
         padding_idx: Optional[int] = None,
         qweight: Optional[torch.Tensor] = None,
         scales: Optional[torch.Tensor] = None,
+        *,
+        bits: int = 8,
+        group_size: Optional[int] = None,
+        qweight_packed: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         self.num_embeddings = int(num_embeddings)
         self.embedding_dim = int(embedding_dim)
         self.padding_idx = padding_idx
+        self.bits = int(bits)
+        if self.bits not in (4, 8):
+            raise ValueError(f"QuantizedEmbedding bits must be 4 or 8, got {bits}")
 
-        if qweight is None:
-            qw = torch.zeros((self.num_embeddings, self.embedding_dim), dtype=torch.int8)
+        if group_size is not None:
+            g = int(group_size)
+            self.group_size = self.embedding_dim if (g <= 0 or g >= self.embedding_dim) else g
+        elif scales is not None and scales.ndim == 2 and int(scales.shape[1]) > 1:
+            self.group_size = int(math.ceil(self.embedding_dim / int(scales.shape[1])))
         else:
-            if tuple(qweight.shape) != (self.num_embeddings, self.embedding_dim):
+            self.group_size = self.embedding_dim
+        n_groups = int(math.ceil(self.embedding_dim / max(1, self.group_size)))
+
+        if self.bits == 8:
+            if qweight is None:
+                qw = torch.zeros((self.num_embeddings, self.embedding_dim), dtype=torch.int8)
+            else:
+                if tuple(qweight.shape) != (self.num_embeddings, self.embedding_dim):
+                    raise ValueError(
+                        f"qweight shape {tuple(qweight.shape)} != {(self.num_embeddings, self.embedding_dim)}"
+                    )
+                qw = qweight.detach()
+                if qw.dtype != torch.int8 or not qw.is_contiguous():
+                    qw = qw.to(torch.int8).contiguous()
+
+            if scales is None:
+                sc = torch.ones((self.num_embeddings, n_groups), dtype=torch.float16)
+            else:
+                if tuple(scales.shape) != (self.num_embeddings, n_groups):
+                    raise ValueError(
+                        f"scales shape {tuple(scales.shape)} != {(self.num_embeddings, n_groups)}"
+                    )
+                sc = scales.detach()
+                if sc.dtype not in (torch.float16, torch.float32) or not sc.is_contiguous():
+                    sc = sc.to(torch.float16).contiguous()
+
+            self.register_buffer("qweight", qw)
+            self.register_buffer("scales", sc)
+        else:
+            packed_dim = (self.embedding_dim + 1) // 2
+            src_q = qweight_packed if qweight_packed is not None else qweight
+            if src_q is None:
+                qp = torch.zeros((self.num_embeddings, packed_dim), dtype=torch.uint8)
+            elif src_q.dtype == torch.uint8 and tuple(src_q.shape) == (self.num_embeddings, packed_dim):
+                qp = src_q.detach()
+                if not qp.is_contiguous():
+                    qp = qp.contiguous()
+            elif tuple(src_q.shape) == (self.num_embeddings, self.embedding_dim):
+                qp = pack_int4(src_q.detach(), symmetric=True)
+            else:
                 raise ValueError(
-                    f"qweight shape {tuple(qweight.shape)} != {(self.num_embeddings, self.embedding_dim)}"
+                    f"4-bit qweight_packed shape {tuple(src_q.shape)} != {(self.num_embeddings, packed_dim)}"
                 )
-            qw = qweight.detach().to(torch.int8).contiguous()
 
-        if scales is None:
-            sc = torch.ones((self.num_embeddings, 1), dtype=torch.float16)
-        else:
-            if tuple(scales.shape) != (self.num_embeddings, 1):
-                raise ValueError(f"scales shape {tuple(scales.shape)} != {(self.num_embeddings, 1)}")
-            sc = scales.detach().to(torch.float16).contiguous()
+            if scales is None:
+                sc = torch.ones((self.num_embeddings, n_groups), dtype=torch.float16)
+            else:
+                if tuple(scales.shape) != (self.num_embeddings, n_groups):
+                    raise ValueError(
+                        f"scales shape {tuple(scales.shape)} != {(self.num_embeddings, n_groups)}"
+                    )
+                sc = scales.detach()
+                if sc.dtype not in (torch.float16, torch.float32) or not sc.is_contiguous():
+                    sc = sc.to(torch.float16).contiguous()
 
-        self.register_buffer("qweight", qw)
-        self.register_buffer("scales", sc)
+            self.register_buffer("qweight_packed", qp)
+            self.register_buffer("scales", sc)
 
     @classmethod
-    def from_embedding(cls, emb: nn.Embedding) -> "QuantizedEmbedding":
+    def from_embedding(
+        cls,
+        emb: nn.Embedding,
+        *,
+        bits: int = 8,
+        group_size: Optional[int] = None,
+    ) -> "QuantizedEmbedding":
         w = emb.weight.detach().to(torch.float32)
         min_s = float(2.0 ** -24)
-        row_max = w.abs().amax(dim=1, keepdim=True)
-        scales = (row_max / 127.0).clamp_min(min_s).to(torch.float16)
-        qweight = torch.round(w / scales.to(torch.float32).clamp_min(1e-30)).clamp(-127, 127).to(torch.int8)
+        b = int(bits)
+        if b not in (4, 8):
+            raise ValueError(f"QuantizedEmbedding bits must be 4 or 8, got {bits}")
+
+        if b == 8:
+            g = emb.embedding_dim if (group_size is None or group_size <= 0 or group_size >= emb.embedding_dim) else int(group_size)
+            if g == emb.embedding_dim:
+                row_max = w.abs().amax(dim=1, keepdim=True)
+                scales = (row_max / 127.0).clamp_min(min_s).to(torch.float16)
+                qweight = torch.round(w / scales.to(torch.float32).clamp_min(1e-30)).clamp(-127, 127).to(torch.int8)
+            else:
+                n_g = int(math.ceil(emb.embedding_dim / g))
+                pad = n_g * g - emb.embedding_dim
+                w_pad = F.pad(w, (0, pad)) if pad > 0 else w
+                w_grp = w_pad.reshape(emb.num_embeddings, n_g, g)
+                grp_max = w_grp.abs().amax(dim=2)
+                scales = (grp_max / 127.0).clamp_min(min_s).to(torch.float16)
+                s_exp = _expand_group_params(scales, emb.embedding_dim, g, torch.float32).clamp_min(1e-30)
+                qweight = torch.round(w / s_exp).clamp(-127, 127).to(torch.int8)
+            if emb.padding_idx is not None and 0 <= emb.padding_idx < emb.num_embeddings:
+                qweight[emb.padding_idx].zero_()
+            return cls(
+                num_embeddings=emb.num_embeddings,
+                embedding_dim=emb.embedding_dim,
+                padding_idx=emb.padding_idx,
+                qweight=qweight,
+                scales=scales,
+                bits=8,
+                group_size=g,
+            )
+
+        g = 128 if group_size is None else int(group_size)
+        g = emb.embedding_dim if (g <= 0 or g >= emb.embedding_dim) else g
+        n_g = int(math.ceil(emb.embedding_dim / g))
+        pad = n_g * g - emb.embedding_dim
+        w_pad = F.pad(w, (0, pad)) if pad > 0 else w
+        w_grp = w_pad.reshape(emb.num_embeddings, n_g, g)
+        grp_max = w_grp.abs().amax(dim=2)
+        scales = (grp_max / 7.0).clamp_min(min_s).to(torch.float16)
+        s_exp = _expand_group_params(scales, emb.embedding_dim, g, torch.float32).clamp_min(1e-30)
+        q_int = torch.round(w / s_exp).clamp(-8, 7).to(torch.int8)
         if emb.padding_idx is not None and 0 <= emb.padding_idx < emb.num_embeddings:
-            qweight[emb.padding_idx].zero_()
+            q_int[emb.padding_idx].zero_()
+        qp = pack_int4(q_int, symmetric=True)
         return cls(
             num_embeddings=emb.num_embeddings,
             embedding_dim=emb.embedding_dim,
             padding_idx=emb.padding_idx,
-            qweight=qweight,
+            qweight_packed=qp,
             scales=scales,
+            bits=4,
+            group_size=g,
         )
 
     def _apply(self, fn, recurse=True):
-        qw_orig = self._buffers.get("qweight")
-        sc_orig = self._buffers.get("scales")
-        if qw_orig is not None:
-            self._buffers["qweight"] = None
-        if sc_orig is not None:
-            self._buffers["scales"] = None
+        saved_bufs = {
+            k: v
+            for k, v in self._buffers.items()
+            if v is not None and k in ("qweight", "qweight_packed", "scales")
+        }
+        for k in saved_bufs:
+            del self._buffers[k]
         try:
             res = super()._apply(fn, recurse=recurse)
         finally:
-            if qw_orig is not None:
-                q_dev = fn(torch.empty((1,), dtype=torch.float32, device=qw_orig.device)).device
-                self._buffers["qweight"] = qw_orig.to(device=q_dev, dtype=torch.int8).contiguous()
-            if sc_orig is not None:
-                s_dev = fn(torch.empty((1,), dtype=torch.float32, device=sc_orig.device)).device
-                self._buffers["scales"] = sc_orig.to(device=s_dev, dtype=torch.float16).contiguous()
+            for k, orig_buf in saved_bufs.items():
+                probe = fn(torch.empty((1,), dtype=torch.float32, device=orig_buf.device))
+                if probe.device != orig_buf.device:
+                    self._buffers[k] = orig_buf.to(device=probe.device).contiguous()
+                else:
+                    self._buffers[k] = orig_buf
         return res
 
     def dequantize_weight(self, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         out_dt = dtype if dtype is not None else torch.float32
-        return (self.qweight.to(torch.float32) * self.scales.to(torch.float32)).to(out_dt)
+        if self.bits == 4:
+            q = unpack_int4(self.qweight_packed, self.embedding_dim, symmetric=True).to(torch.float32)
+        else:
+            q = self.qweight.to(torch.float32)
+        s = _expand_group_params(self.scales, self.embedding_dim, self.group_size, torch.float32)
+        return (q * s).to(out_dt)
 
     def lookup_one(self, idx: int, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         out_dt = dtype if dtype is not None else torch.float32
-        return (self.qweight[idx].to(torch.float32) * self.scales[idx].to(torch.float32)).to(out_dt)
+        if self.bits == 4:
+            q = unpack_int4(self.qweight_packed[idx : idx + 1], self.embedding_dim, symmetric=True)[0].to(torch.float32)
+        else:
+            q = self.qweight[idx].to(torch.float32)
+        s = _expand_group_params(self.scales[idx : idx + 1], self.embedding_dim, self.group_size, torch.float32)[0]
+        return (q * s).to(out_dt)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return F.embedding(input_ids, self.qweight) * F.embedding(input_ids, self.scales)
+        if self.bits == 8:
+            qw_rows = F.embedding(input_ids, self.qweight)
+            sc_rows = F.embedding(input_ids, self.scales)
+            if sc_rows.shape[-1] == 1:
+                return qw_rows * sc_rows
+            sc_exp = sc_rows.repeat_interleave(self.group_size, dim=-1)[..., : self.embedding_dim]
+            return qw_rows * sc_exp
+        packed_rows = F.embedding(input_ids, self.qweight_packed)
+        low = (packed_rows & 0x0F).to(torch.int8) - 8
+        high = ((packed_rows >> 4) & 0x0F).to(torch.int8) - 8
+        q_rows = torch.stack((low, high), dim=-1).reshape(*input_ids.shape, -1)[..., : self.embedding_dim]
+        sc_rows = F.embedding(input_ids, self.scales)
+        if sc_rows.shape[-1] == 1:
+            return q_rows.to(torch.float32) * sc_rows.to(torch.float32)
+        sc_exp = sc_rows.repeat_interleave(self.group_size, dim=-1)[..., : self.embedding_dim]
+        return q_rows.to(torch.float32) * sc_exp.to(torch.float32)
 
     def physical_bytes(self) -> int:
         total = 0
@@ -608,7 +733,7 @@ class QuantizedEmbedding(nn.Module):
     def extra_repr(self) -> str:
         return (
             f"num_embeddings={self.num_embeddings}, embedding_dim={self.embedding_dim}, "
-            f"padding_idx={self.padding_idx}, bits=8"
+            f"padding_idx={self.padding_idx}, bits={self.bits}, group_size={self.group_size}"
         )
 
 

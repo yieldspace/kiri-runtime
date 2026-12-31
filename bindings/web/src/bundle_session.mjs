@@ -188,6 +188,21 @@ function _formatTokenTensor(tokenId, spec) {
   return _attachMeta(arr, shape, dt);
 }
 
+function _formatPosTensor(posVal, spec) {
+  const dt = spec ? String(spec.dtype || "i64").toLowerCase() : "i64";
+  const rank = spec && Array.isArray(spec.shape) ? spec.shape.length : 1;
+  const shape = rank > 0 ? new Array(rank).fill(1) : [];
+  let arr;
+  if (dt === "i32" || dt === "int32") {
+    arr = new Int32Array([Number(posVal) | 0]);
+  } else if (dt === "f32" || dt === "float32") {
+    arr = new Float32Array([Number(posVal)]);
+  } else {
+    arr = new BigInt64Array([BigInt(posVal)]);
+  }
+  return _attachMeta(arr, shape, dt);
+}
+
 function _formatPromptTensor(promptIds, spec) {
   const dt = spec ? String(spec.dtype || "i64").toLowerCase() : "i64";
   const rank = spec && Array.isArray(spec.shape) ? spec.shape.length : 2;
@@ -249,6 +264,96 @@ function _lastStepArgmax(logitsArr) {
   const vocab = shape[shape.length - 1];
   const start = logitsArr.length - vocab;
   return _argmaxRange(logitsArr, start, logitsArr.length);
+}
+
+function _nowMs() {
+  return typeof globalThis.performance !== "undefined" && typeof globalThis.performance.now === "function"
+    ? globalThis.performance.now()
+    : Date.now();
+}
+
+function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0, repetitionPenalty = 1.0, seenTokens = null } = {}) {
+  const hasRepPen = repetitionPenalty !== 1.0 && repetitionPenalty > 0 && seenTokens && seenTokens.size > 0;
+  if (!(temperature > 0) && !hasRepPen) {
+    return _lastStepArgmax(logitsArr);
+  }
+
+  const shape = Array.isArray(logitsArr.shape) ? logitsArr.shape : null;
+  const vocab = shape && shape.length > 1 ? shape[shape.length - 1] : logitsArr.length;
+  const start = logitsArr.length - vocab;
+  const scores = new Float32Array(vocab);
+  for (let i = 0; i < vocab; i += 1) {
+    scores[i] = Number(logitsArr[start + i]);
+  }
+
+  if (hasRepPen) {
+    for (const tid of seenTokens) {
+      if (tid >= 0 && tid < vocab) {
+        scores[tid] = scores[tid] > 0 ? scores[tid] / repetitionPenalty : scores[tid] * repetitionPenalty;
+      }
+    }
+  }
+
+  if (!(temperature > 0)) {
+    return _argmaxRange(scores, 0, vocab);
+  }
+
+  const invT = 1.0 / temperature;
+  let maxScaled = -Infinity;
+  for (let i = 0; i < vocab; i += 1) {
+    const v = scores[i] * invT;
+    scores[i] = v;
+    if (v > maxScaled) maxScaled = v;
+  }
+
+  // Prune numerically negligible tail (exp(-20) < 2.1e-9) before sorting for fast large-vocab sampling
+  const cutoff = maxScaled - 20.0;
+  const cands = [];
+  for (let i = 0; i < vocab; i += 1) {
+    const v = scores[i];
+    if (v >= cutoff) {
+      cands.push([i, v]);
+    }
+  }
+  if (cands.length === 0) {
+    return _argmaxRange(scores, 0, vocab);
+  }
+
+  cands.sort((a, b) => b[1] - a[1]);
+  const limitK = topK > 0 && topK < cands.length ? topK : cands.length;
+
+  let probSum = 0.0;
+  const probs = new Float64Array(limitK);
+  for (let i = 0; i < limitK; i += 1) {
+    const p = Math.exp(cands[i][1] - maxScaled);
+    probs[i] = p;
+    probSum += p;
+  }
+
+  let activeCount = limitK;
+  if (topP > 0 && topP < 1.0 && probSum > 0) {
+    const target = topP * probSum;
+    let cum = 0.0;
+    activeCount = 0;
+    let newSum = 0.0;
+    for (let i = 0; i < limitK; i += 1) {
+      cum += probs[i];
+      newSum += probs[i];
+      activeCount = i + 1;
+      if (cum >= target) break;
+    }
+    probSum = newSum;
+  }
+
+  const r = Math.random() * probSum;
+  let acc = 0.0;
+  for (let i = 0; i < activeCount; i += 1) {
+    acc += probs[i];
+    if (r <= acc) {
+      return cands[i][0];
+    }
+  }
+  return cands[activeCount - 1][0];
 }
 
 function _resolveFramesView(encFrames, fallbackSpec) {
@@ -750,11 +855,32 @@ export class KiriBundleSession {
     const stepFn = String(
       cfg.step_function || (this._sessions.has("decode_step") ? "decode_step" : this.defaultFunction),
     );
-    const tokenInput = String(cfg.token_input || "input_ids");
-    const logitsOutput = String(cfg.logits_output || "logits");
-    const bosId = cfg.bos_id !== undefined && cfg.bos_id !== null ? Number(cfg.bos_id) : null;
-    const eosId = cfg.eos_id !== undefined && cfg.eos_id !== null ? Number(cfg.eos_id) : null;
-    const maxTokens = Number(cfg.max_tokens ?? 64);
+    const tokenInput = String(cfg.token_input || cfg.tokenInput || "input_ids");
+    const posInputRaw = cfg.pos_input ?? cfg.posInput ?? null;
+    const posInput = posInputRaw ? String(posInputRaw) : null;
+    const logitsOutput = String(cfg.logits_output || cfg.logitsOutput || "logits");
+    const bosRaw = cfg.bos_id ?? cfg.bosId ?? null;
+    const bosId = bosRaw !== null && bosRaw !== undefined ? Number(bosRaw) : null;
+    const eosRaw = cfg.eos_id ?? cfg.eosId ?? null;
+    const stopSet = new Set();
+    if (eosRaw !== null && eosRaw !== undefined) {
+      stopSet.add(Number(eosRaw));
+    }
+    const rawStopIds = cfg.stopIds ?? cfg.stop_ids ?? null;
+    if (rawStopIds && typeof rawStopIds[Symbol.iterator] === "function") {
+      for (const sid of rawStopIds) {
+        stopSet.add(Number(sid));
+      }
+    }
+
+    const maxTokens = Number(cfg.maxTokens ?? cfg.max_tokens ?? 64);
+    const temperature = Number(cfg.temperature ?? 0);
+    const topP = Number(cfg.topP ?? cfg.top_p ?? 1.0);
+    const topK = Number(cfg.topK ?? cfg.top_k ?? 0);
+    const repetitionPenalty = Number(cfg.repetitionPenalty ?? cfg.repetition_penalty ?? 1.0);
+    const onToken = typeof (cfg.onToken ?? cfg.on_token) === "function" ? (cfg.onToken ?? cfg.on_token) : null;
+    const signal = cfg.signal ?? null;
+
     const statePairs = Array.isArray(cfg.state_pairs) ? cfg.state_pairs : [];
     const doReset = cfg.reset !== undefined ? Boolean(cfg.reset) : true;
 
@@ -764,6 +890,7 @@ export class KiriBundleSession {
 
     const stepSpecs = this._ioSpecs.get(stepFn)?.inputs || {};
     const stepTokSpec = stepSpecs[tokenInput] || null;
+    const stepPosSpec = posInput ? (stepSpecs[posInput] || null) : null;
     const stateInNames = new Set(statePairs.map((p) => String(p[0])));
 
     const states = {};
@@ -782,7 +909,7 @@ export class KiriBundleSession {
 
     const extraInputs = {};
     for (const [k, v] of Object.entries(inputs || {})) {
-      if (k !== tokenInput && !stateInNames.has(k)) {
+      if (k !== tokenInput && k !== posInput && !stateInNames.has(k)) {
         extraInputs[k] = v;
       }
     }
@@ -801,6 +928,10 @@ export class KiriBundleSession {
       throw new Error("autoregressive pipeline requires at least 1 prompt or BOS token");
     }
 
+    if (signal?.aborted) {
+      return { tokens: [], logits: null, aborted: true };
+    }
+
     const filterInputsFor = (fnName, baseIn) => {
       const fnSpecs = this._ioSpecs.get(fnName)?.inputs;
       if (!fnSpecs) return baseIn;
@@ -813,12 +944,22 @@ export class KiriBundleSession {
       return filtered;
     };
 
+    const seenTokens = repetitionPenalty !== 1.0 ? new Set(promptIds) : null;
+    const sampleOpts = { temperature, topP, topK, repetitionPenalty, seenTokens };
+    const tStart = _nowMs();
+
     // 1. Prefill phase
     let lastLogits = null;
     if (prefillFn !== null) {
-      const pfTokSpec = this._ioSpecs.get(prefillFn)?.inputs?.[tokenInput] || null;
+      const pfSpecs = this._ioSpecs.get(prefillFn)?.inputs || {};
+      const pfTokSpec = pfSpecs[tokenInput] || null;
+      const pfPosSpec = posInput ? (pfSpecs[posInput] || null) : null;
       const pfTokArr = _formatPromptTensor(promptIds, pfTokSpec);
-      const pfIn = filterInputsFor(prefillFn, { ...extraInputs, ...states, [tokenInput]: pfTokArr });
+      const pfBase = { ...extraInputs, ...states, [tokenInput]: pfTokArr };
+      if (posInput !== null) {
+        pfBase[posInput] = _formatPosTensor(0, pfPosSpec);
+      }
+      const pfIn = filterInputsFor(prefillFn, pfBase);
       const pfOut = await this.call(prefillFn, pfIn);
       for (const pair of statePairs) {
         const inName = String(pair[0]);
@@ -840,10 +981,11 @@ export class KiriBundleSession {
 
       if (canBatchPrefill) {
         const pArr = _formatPromptTensor(promptIds, stepTokSpec);
-        const out = await this.call(
-          stepFn,
-          filterInputsFor(stepFn, { ...extraInputs, ...states, [tokenInput]: pArr }),
-        );
+        const baseIn = { ...extraInputs, ...states, [tokenInput]: pArr };
+        if (posInput !== null) {
+          baseIn[posInput] = _formatPosTensor(0, stepPosSpec);
+        }
+        const out = await this.call(stepFn, filterInputsFor(stepFn, baseIn));
         for (const pair of statePairs) {
           const inName = String(pair[0]);
           const outName = String(pair[1]);
@@ -853,12 +995,16 @@ export class KiriBundleSession {
         }
         lastLogits = out[logitsOutput];
       } else {
-        for (const tok of promptIds) {
-          const tokArr = _formatTokenTensor(tok, stepTokSpec);
-          const out = await this.call(
-            stepFn,
-            filterInputsFor(stepFn, { ...extraInputs, ...states, [tokenInput]: tokArr }),
-          );
+        for (let pIdx = 0; pIdx < promptIds.length; pIdx += 1) {
+          if (signal?.aborted) {
+            return { tokens: [], logits: lastLogits, aborted: true };
+          }
+          const tokArr = _formatTokenTensor(promptIds[pIdx], stepTokSpec);
+          const baseIn = { ...extraInputs, ...states, [tokenInput]: tokArr };
+          if (posInput !== null) {
+            baseIn[posInput] = _formatPosTensor(pIdx, stepPosSpec);
+          }
+          const out = await this.call(stepFn, filterInputsFor(stepFn, baseIn));
           for (const pair of statePairs) {
             const inName = String(pair[0]);
             const outName = String(pair[1]);
@@ -871,25 +1017,51 @@ export class KiriBundleSession {
       }
     }
 
-    let nextTok = _lastStepArgmax(lastLogits);
+    const tDecodeStart = _nowMs();
+    let nextTok = _sampleLastStepToken(lastLogits, sampleOpts);
     const generated = [];
 
-    if (maxTokens <= 0) {
-      return { tokens: generated, logits: lastLogits };
+    if (maxTokens <= 0 || signal?.aborted) {
+      return { tokens: generated, logits: lastLogits, ...(signal?.aborted ? { aborted: true } : {}) };
     }
 
-    // 2. Autoregressive greedy decode loop
+    const promptLen = promptIds.length;
+
+    // 2. Autoregressive decode loop
+    let step = 0;
     while (true) {
-      if (eosId !== null && nextTok === eosId) {
+      if (signal?.aborted) {
+        return { tokens: generated, logits: lastLogits, aborted: true };
+      }
+      if (stopSet.has(nextTok)) {
         break;
       }
       generated.push(nextTok);
-      if (generated.length >= maxTokens) {
+      if (seenTokens !== null) {
+        seenTokens.add(nextTok);
+      }
+
+      if (onToken !== null) {
+        const now = _nowMs();
+        const elapsedMs = Math.max(0, now - tStart);
+        const isPrefill = step === 0;
+        const decodeElapsed = Math.max(0, now - tDecodeStart);
+        const tokPerSec = isPrefill
+          ? (elapsedMs > 0 ? (promptLen * 1000) / elapsedMs : 0)
+          : (decodeElapsed > 0 ? (step * 1000) / decodeElapsed : 0);
+        await onToken(nextTok, { step, elapsedMs, tokPerSec, isPrefill });
+      }
+
+      if (generated.length >= maxTokens || signal?.aborted) {
         break;
       }
 
       const tokArr = _formatTokenTensor(nextTok, stepTokSpec);
-      const stepIn = filterInputsFor(stepFn, { ...extraInputs, ...states, [tokenInput]: tokArr });
+      const stepBase = { ...extraInputs, ...states, [tokenInput]: tokArr };
+      if (posInput !== null) {
+        stepBase[posInput] = _formatPosTensor(promptLen + step, stepPosSpec);
+      }
+      const stepIn = filterInputsFor(stepFn, stepBase);
       const stepOut = await this.call(stepFn, stepIn);
       for (const pair of statePairs) {
         const inName = String(pair[0]);
@@ -899,10 +1071,15 @@ export class KiriBundleSession {
         }
       }
       lastLogits = stepOut[logitsOutput];
-      nextTok = _lastStepArgmax(lastLogits);
+      nextTok = _sampleLastStepToken(lastLogits, sampleOpts);
+      step += 1;
     }
 
-    return { tokens: generated, logits: lastLogits };
+    return {
+      tokens: generated,
+      logits: lastLogits,
+      ...(signal?.aborted ? { aborted: true } : {}),
+    };
   }
 
   async runPipeline(inputs, options = {}) {

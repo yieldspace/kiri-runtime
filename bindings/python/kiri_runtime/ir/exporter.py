@@ -96,7 +96,7 @@ def _is_quantized_embedding(mod: nn.Module) -> bool:
         return True
     return (
         mod.__class__.__name__ == "QuantizedEmbedding"
-        and hasattr(mod, "qweight")
+        and (hasattr(mod, "qweight") or hasattr(mod, "qweight_packed"))
         and hasattr(mod, "scales")
     )
 
@@ -1179,6 +1179,46 @@ class _GraphBuilder:
             "add", [y_nl.kiri_tid, y_lin.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=out_sym
         )
 
+    def _emit_quantized_embedding(
+        self,
+        mod: Any,
+        x_t: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+        in_sym: List[SymDim],
+    ) -> "_TracedTensor":
+        bits = int(getattr(mod, "bits", 4 if getattr(mod, "qweight_packed", None) is not None else 8))
+        out_sym = list(in_sym) + [int(mod.embedding_dim)]
+        g_size = int(getattr(mod, "group_size", mod.embedding_dim))
+        if bits == 4:
+            qw_tensor = getattr(mod, "qweight_packed", None)
+            if qw_tensor is None:
+                qw_tensor = mod.qweight
+            w_map = {
+                "weight": self.add_weight(f"{prefix}.qweight_packed", qw_tensor),
+                "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+            }
+            attrs: Dict[str, Any] = {
+                "group_size": g_size,
+                "bits": 4,
+                "embedding_dim": int(mod.embedding_dim),
+            }
+        else:
+            w_map = {
+                "weight": self.add_weight(f"{prefix}.qweight", mod.qweight),
+                "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+            }
+            attrs = {"group_size": g_size}
+        return self.emit_op(
+            "embedding",
+            [x_t.kiri_tid],
+            out_raw,
+            weights=w_map,
+            attrs=attrs,
+            out_name=f"{prefix}.out",
+            sym_exprs=out_sym,
+        )
+
     def _emit_leaf_module(
         self,
         mod: nn.Module,
@@ -1213,10 +1253,22 @@ class _GraphBuilder:
             nd = x_t._raw.ndim
             sd = mod.seq_dim if mod.seq_dim >= 0 else (nd + mod.seq_dim)
             layout = "bthd" if (nd == 4 and sd == 1) else "bhtd"
-            offset = int(kwargs.get("offset", args[1] if len(args) > 1 else 0))
+            pos_arg = kwargs.get(
+                "pos_offset",
+                kwargs.get("offset", args[1] if len(args) > 1 else 0),
+            )
+            if isinstance(pos_arg, _TracedTensor):
+                rope_inputs = [x_t.kiri_tid, pos_arg.kiri_tid]
+                offset = 0
+            elif isinstance(pos_arg, torch.Tensor):
+                rope_inputs = [x_t.kiri_tid]
+                offset = int(pos_arg.reshape(-1)[0].item())
+            else:
+                rope_inputs = [x_t.kiri_tid]
+                offset = int(pos_arg)
             return self.emit_op(
                 "rope",
-                [x_t.kiri_tid],
+                rope_inputs,
                 out_raw,
                 attrs={
                     "layout": layout,
@@ -1319,20 +1371,7 @@ class _GraphBuilder:
             )
 
         if _is_quantized_embedding(mod):
-            w_map = {
-                "weight": self.add_weight(f"{prefix}.qweight", mod.qweight),
-                "scales": self.add_weight(f"{prefix}.scales", mod.scales),
-            }
-            out_sym = list(in_sym) + [int(mod.embedding_dim)]
-            return self.emit_op(
-                "embedding",
-                [x_t.kiri_tid],
-                out_raw,
-                weights=w_map,
-                attrs={"group_size": int(mod.embedding_dim)},
-                out_name=f"{prefix}.out",
-                sym_exprs=out_sym,
-            )
+            return self._emit_quantized_embedding(mod, x_t, prefix, out_raw, in_sym)
 
         if isinstance(mod, nn.SiLU):
             return self.emit_op("silu", [x_t.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=in_sym)
@@ -2469,15 +2508,39 @@ class _TracedTensor(torch.Tensor):
                 if len(slice_axes) == 1 and all(isinstance(s, slice) and s.step in (None, 1) for s in expanded):
                     ax, sl = slice_axes[0]
                     dim_sz = int(x_raw.shape[ax])
-                    st, en, _ = sl.indices(dim_sz)
+                    st_val, en_val, _ = sl.indices(dim_sz)
                     in_sym = builder.get_sym_exprs(args[0].kiri_tid)
                     out_sym = list(in_sym)
-                    out_sym[ax] = int(en - st)
+                    raw_start = 0 if sl.start is None else int(sl.start)
+                    slice_attrs: Dict[str, Any] = {"axis": ax, "start": raw_start}
+                    if sl.stop is not None:
+                        slice_attrs["end"] = int(sl.stop)
+
+                    if not isinstance(in_sym[ax], str):
+                        out_sym[ax] = int(en_val - st_val)
+                    else:
+                        if sl.start is not None and sl.start < 0 and sl.stop is None:
+                            out_sym[ax] = int(-sl.start) if dim_sz >= -sl.start else int(en_val - st_val)
+                        elif sl.start is not None and sl.start < 0 and sl.stop is not None and sl.stop < 0:
+                            out_sym[ax] = max(0, int(sl.stop) - int(sl.start))
+                        elif (sl.start is None or sl.start >= 0) and sl.stop is not None and sl.stop >= 0:
+                            out_sym[ax] = max(0, int(sl.stop) - raw_start)
+                        elif raw_start == 0 and sl.stop is None:
+                            out_sym[ax] = in_sym[ax]
+                        elif raw_start > 0 and sl.stop is None:
+                            out_sym[ax] = f"({in_sym[ax]}-{raw_start})"
+                        elif raw_start == 0 and sl.stop is not None and sl.stop < 0:
+                            out_sym[ax] = f"({in_sym[ax]}-{-int(sl.stop)})"
+                        elif raw_start > 0 and sl.stop is not None and sl.stop < 0:
+                            out_sym[ax] = f"({in_sym[ax]}-{raw_start + (-int(sl.stop))})"
+                        else:
+                            out_sym[ax] = int(en_val - st_val)
+
                     return builder.emit_op(
                         "slice",
                         [args[0].kiri_tid],
                         raw_out,
-                        attrs={"axis": ax, "start": int(st), "end": int(en)},
+                        attrs=slice_attrs,
                         sym_exprs=out_sym,
                     )
 

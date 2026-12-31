@@ -60,6 +60,44 @@ export interface KiriTdtDecodeResult {
   state: KiriTdtState;
 }
 
+export interface KiriTokenStreamInfo {
+  step: number;
+  elapsedMs: number;
+  tokPerSec: number;
+  isPrefill: boolean;
+}
+
+export interface KiriAutoregressiveOptions {
+  prefill_function?: string | null;
+  step_function?: string;
+  token_input?: string;
+  tokenInput?: string;
+  pos_input?: string | null;
+  posInput?: string | null;
+  logits_output?: string;
+  logitsOutput?: string;
+  bos_id?: number | null;
+  bosId?: number | null;
+  eos_id?: number | null;
+  eosId?: number | null;
+  stop_ids?: number[];
+  stopIds?: number[];
+  max_tokens?: number;
+  maxTokens?: number;
+  temperature?: number;
+  top_p?: number;
+  topP?: number;
+  top_k?: number;
+  topK?: number;
+  repetition_penalty?: number;
+  repetitionPenalty?: number;
+  reset?: boolean;
+  onToken?: (tokenId: number, info: KiriTokenStreamInfo) => void | Promise<void>;
+  on_token?: (tokenId: number, info: KiriTokenStreamInfo) => void | Promise<void>;
+  signal?: AbortSignal;
+  [key: string]: unknown;
+}
+
 export interface KiriStepChunkOptions {
   reset?: boolean;
   config?: Record<string, unknown>;
@@ -104,6 +142,6 @@ export declare class KiriBundleSession {
 
   runPipeline(
     inputs: KiriBundleInputs | KiriBundleInputs[],
-    options?: Record<string, unknown>,
+    options?: KiriAutoregressiveOptions | Record<string, unknown>,
   ): Promise<Record<string, unknown>>;
 }
