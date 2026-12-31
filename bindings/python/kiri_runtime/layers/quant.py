@@ -60,6 +60,14 @@ class QuantSpec:
         return 0
 
     @property
+    def q_pos(self) -> int:
+        if self.bits == 4:
+            return 7 if self.symmetric else 15
+        if self.bits == 8:
+            return 127
+        return 1
+
+    @property
     def scale_dtype(self) -> torch.dtype:
         return torch.float16 if self.scale_bits == 16 else torch.float32
 

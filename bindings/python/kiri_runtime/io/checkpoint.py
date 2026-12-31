@@ -72,6 +72,15 @@ _SIDECAR_HOOKS: Dict[
         Callable[[nn.Module, Path, Dict[str, Any]], None],
     ],
 ] = {}
+_ARCHIVE_LOADER: Optional[Callable[[Path], Dict[str, torch.Tensor]]] = None
+
+
+def register_archive_loader(
+    loader_fn: Callable[[Path], Dict[str, torch.Tensor]],
+) -> None:
+    """Register an optional state-dict loader for compressed checkpoint archives."""
+    global _ARCHIVE_LOADER
+    _ARCHIVE_LOADER = loader_fn
 
 
 def register_sidecar_hook(
@@ -688,6 +697,18 @@ def _get_tensor_by_state_key(model: nn.Module, key: str) -> torch.Tensor:
 
 
 _QUANTIZED_OWNERS = (QuantizedLinear, QuantizedConv1d, SeedVQLinear, SeedVQConv1d, QuantizedEmbedding)
+_QUANTIZED_OWNER_NAMES = frozenset({
+    "QuantizedLinear",
+    "QuantizedConv1d",
+    "SeedVQLinear",
+    "E8VQLinear",
+    "SeedVQConv1d",
+    "QuantizedEmbedding",
+})
+
+
+def _is_quantized_owner(mod: nn.Module) -> bool:
+    return isinstance(mod, _QUANTIZED_OWNERS) or mod.__class__.__name__ in _QUANTIZED_OWNER_NAMES
 
 
 def _cast_float_non_scale(model: nn.Module, target_dtype: torch.dtype) -> None:
@@ -716,7 +737,7 @@ def _cast_float_non_scale(model: nn.Module, target_dtype: torch.dtype) -> None:
         buf_groups.setdefault(id(buf), []).append((parent, parts[-1], buf))
 
     for owners in buf_groups.values():
-        if any(isinstance(parent, _QUANTIZED_OWNERS) for parent, _, _ in owners):
+        if any(_is_quantized_owner(parent) for parent, _, _ in owners):
             continue
         orig_b = owners[0][2]
         if orig_b.dtype == target_dtype:
@@ -846,11 +867,18 @@ def load_carved(
         for attr, val in patches.items():
             setattr(mod, attr, val)
 
-    if structure.get("compressed_archive"):
-        raise NotImplementedError(
-            "Compressed `.kiri.bin` archives require safetensors export for standalone `kiri_runtime`."
-        )
-    raw_sd = _load_safetensors_all(ckpt, structure.get("shards"))
+    comp_archive = structure.get("compressed_archive")
+    if comp_archive:
+        if _ARCHIVE_LOADER is None:
+            raise NotImplementedError(
+                "Compressed `.kiri.bin` archives require a registered archive loader or safetensors export."
+            )
+        arch_path = ckpt / str(comp_archive)
+        if not arch_path.exists():
+            raise FileNotFoundError(f"Missing compressed checkpoint archive: {arch_path}")
+        raw_sd = _ARCHIVE_LOADER(arch_path)
+    else:
+        raw_sd = _load_safetensors_all(ckpt, structure.get("shards"))
 
     np_sd: Dict[str, torch.Tensor] = {}
     load_sd: Dict[str, torch.Tensor] = {}
@@ -880,6 +908,29 @@ def load_carved(
         parent.register_buffer(attr, buf_t, persistent=False)
 
     _apply_rebuild_rules(model, structure.get("rebuild_rules", []))
+
+    gen_cfg_path = ckpt / "generation_config.json"
+    if gen_cfg_path.exists():
+        try:
+            from transformers import GenerationConfig
+
+            if hasattr(GenerationConfig, "from_pretrained"):
+                model.generation_config = GenerationConfig.from_pretrained(str(ckpt))
+            elif hasattr(GenerationConfig, "from_json_file"):
+                model.generation_config = GenerationConfig.from_json_file(str(gen_cfg_path))
+            else:
+                model.generation_config = GenerationConfig(
+                    **json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+                )
+        except Exception:
+            try:
+                from transformers import GenerationConfig
+
+                model.generation_config = GenerationConfig(
+                    **json.loads(gen_cfg_path.read_text(encoding="utf-8"))
+                )
+            except Exception:
+                pass
 
     if dtype is not None:
         _cast_float_non_scale(model, dtype)
@@ -1029,6 +1080,7 @@ __all__ = [
     "register_sidecar_hook",
     "register_arch_backend",
     "register_buffer_rebuild_rule",
+    "register_archive_loader",
     "load",
     "load_with_meta",
     "load_carved",

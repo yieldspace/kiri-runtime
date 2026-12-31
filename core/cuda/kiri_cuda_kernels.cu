@@ -25,7 +25,7 @@
 #include <cstdint>
 #include <mutex>
 
-#include "../kiri_common.hpp"
+#include "kiri_common.hpp"
 
 namespace {
 

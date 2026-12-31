@@ -193,6 +193,65 @@ class CartridgeRuntime:
             self._last_swap_ms = (time.perf_counter() - t0) * 1000.0
             return m
 
+    def compose(
+        self,
+        op: Literal["union", "intersect", "subtract"],
+        names: Sequence[str],
+        *,
+        cache_key: Optional[str] = None,
+        stats: Optional[Dict[str, Any]] = None,
+        mode: Literal["auto", "exact", "fast"] = "fast",
+    ) -> nn.Module:
+        if len(names) < 2:
+            raise ValueError("compose() requires at least 2 cartridge names")
+        if op not in ("union", "intersect", "subtract"):
+            raise ValueError(f"Unknown compose op: {op}")
+        with self._lock:
+            carts = [self._registry[n] for n in names]
+            acc = carts[0]
+            for nxt in carts[1:]:
+                op_fn = getattr(type(acc), op, None)
+                if not callable(op_fn):
+                    raise TypeError(f"Cartridge type {type(acc).__name__} does not support '{op}'")
+                acc = op_fn(acc, nxt)
+            key = cache_key or f"{op}({','.join(names)})"
+            acc.name = key
+            self._registry[key] = acc
+            self._revisions[key] = self._revisions.get(key, 0) + 1
+            self._evict_name_locked(key)
+            return self.switch(key, stats=stats, mode=mode)
+
+    def upgrade_exact(
+        self,
+        name: str,
+        stats: Dict[str, Any],
+        *,
+        damping_alpha: float = 1e-3,
+    ) -> nn.Module:
+        """Atomically replace a cached fast-mode model with an exact-mode refit."""
+        with self._lock:
+            if name not in self._registry:
+                raise KeyError(f"Cartridge '{name}' not registered.")
+            if self.vault is None:
+                raise RuntimeError("CartridgeRuntime requires a BaseWeightVault for upgrade_exact()")
+            cart = self._registry[name]
+            m, sites = self.vault.instantiate()
+            cart.apply_to_model(
+                m,
+                sites,
+                stats=stats,
+                mode="exact",
+                apply_quantization=self.apply_quantization,
+                damping_alpha=damping_alpha,
+                device=self.device,
+            )
+            m.to(self.device).eval()
+            self._evict_name_locked(name)
+            exact_key = self._make_cache_key(name, "exact", stats, damping_alpha=damping_alpha)
+            self._put_cache(exact_key, m)
+            self._active_name = name
+            return m
+
     def stats(self) -> Dict[str, object]:
         with self._lock:
             total = self._hits + self._misses

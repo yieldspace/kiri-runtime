@@ -477,7 +477,8 @@ def _extract_lrq_branch_params(mod: Any, dev: torch.device):
     if cls_name == "QuantizedLinear":
         spec = mod.spec
         if (
-            not getattr(mod, "use_fused_kernels", True)
+            getattr(mod, "_qat_active", False)
+            or not getattr(mod, "use_fused_kernels", True)
             or spec.bits not in (4, 8)
             or getattr(spec, "use_fwht", False)
             or getattr(mod, "bias", None) is not None
@@ -551,7 +552,11 @@ def fused_lrq_linear(
         return None
 
     if is_e8_base:
-        if not base.spec.is_e8 or getattr(base, "runtime_mode", "packed") not in ("packed", "fused"):
+        if (
+            getattr(base, "_polish_active", False)
+            or not base.spec.is_e8
+            or getattr(base, "runtime_mode", "packed") not in ("packed", "fused")
+        ):
             return None
         in_features = int(base.in_features if hasattr(base, "in_features") else base.in_channels)
         base_fn = getattr(backend, "e8_lrq_linear", None)
@@ -561,7 +566,7 @@ def fused_lrq_linear(
         if base.codes.device != dev or b_scales.device != dev:
             return None
     else:
-        if base.spec.bits not in (4, 8):
+        if getattr(base, "_qat_active", False) or base.spec.bits not in (4, 8):
             return None
         in_features = int(base.in_features if hasattr(base, "in_features") else base.in_channels)
         fn_name = "w4_lrq_linear" if base.spec.bits == 4 else "w8_lrq_linear"
