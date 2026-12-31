@@ -1,31 +1,53 @@
 # kiri-runtime
 
-A lightweight, high-performance inference runtime for **KIRI-family quantized models** with bindings for **C/C++**, **Rust**, **Python**, and **Web browsers (WebGPU / WASM32+SIMD128)**.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
+[![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
+[![Runtime Heap Allocs: 0](https://img.shields.io/badge/run()%20Heap%20Allocs-0-brightgreen.svg)](#why-kiri-runtime)
 
-> **Live Browser Playground (GitHub Pages)**: Try **Qwen3-0.6B** (with Thinking Mode `/think` ↔ `/no_think`, live telemetry, and WebGPU ↔ WASM switching) 100% locally in your browser from [`site/`](./site/index.html) (auto-deployed via [`.github/workflows/pages.yml`](./.github/workflows/pages.yml)). To preview locally:
+**KIRI** (**K**eep **I**nvariant **R**otated **I**ntervention) — the standalone, zero-allocation inference runtime for **KIRI-family quantized models**, running seamlessly across **C/C++20**, **Rust**, **Python**, and **Web browsers (Core WebGPU & 526 KB zero-import WASM32+SIMD128)**.
+
+> **Live Browser Playground (GitHub Pages)**: Try **Qwen3-0.6B** (Thinking Mode `/think` ↔ `/no_think`, live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support) 100% locally in your browser from [`site/`](site/index.html) (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)).
 > ```bash
 > python3 -m http.server 8000
 > # Open http://127.0.0.1:8000/site/
 > ```
 
-## Features
+---
 
-- **Model Support**: Runs any **KIRI-family quantized model** (`kiri_structure.json` / `kiri_graph.json` + `model.safetensors`), covering Transformers, autoregressive LLMs (with stateful KV-cache), speech/Conformer encoders (STFT/iSTFT, relative-position shift), TTS vocoders (variable-length frame regulation, transposed convolutions), and CNN/vision models.
-- **Low Memory Footprint**: Static activation arena planning (FP32 and FP16) with zero heap allocations during `run()`, plus zero-copy `mmap` loading for `.safetensors` weights.
-- **Cross-Platform Backends**:
-  - **CPU**: C++20 SIMD (Apple Silicon NEON, x86-64 AVX2/FMA/F16C) with Apple Accelerate / OpenBLAS acceleration and multithreaded execution
-  - **GPU**: CUDA, Apple Metal, and Core WGSL WebGPU (no optional WebGPU extensions required)
-  - **Browser WebAssembly**: Single freestanding `WASM32+SIMD128` binary (~523 KiB, zero host imports) compiled directly from the C++20 core, with automatic WebGPU → WASM fallback
-- **Language Bindings**: Stable C11/C++20 ABI (`include/kiri_runtime.h`), safe Rust crate (`bindings/rust`), lightweight Python package with optional PyTorch support (`bindings/python`), and browser-native ES module package (`bindings/web`).
+## Why `kiri-runtime`?
 
-## Requirements
+Most inference stacks ship gigabytes of framework dependencies, allocate dynamic tensors every forward pass, or rely on browser-specific WebGPU extensions. **`kiri-runtime`** takes the opposite approach:
 
-| Target | Requirements |
-|---|---|
-| **C / C++** | CMake ≥ 3.18, C++20 compiler (Clang / GCC / MSVC) |
-| **Rust** | Rust toolchain (`cargo`), CMake or C++20 compiler |
-| **Python** | Python ≥ 3.10, NumPy ≥ 1.24 (optional `[torch]`: PyTorch ≥ 2.2, `safetensors` ≥ 0.4) |
-| **Web (Browser)** | Modern browser with WebGPU and/or WebAssembly SIMD128 (Chrome, Edge, Safari, Firefox) |
+- **Zero Runtime Heap Allocations (`run_alloc_count == 0`)**: Tensor lifetimes are planned once at model load time into a single aligned static activation arena (FP32 or FP16). Even with dynamic sequence lengths and stateful KV-caches, `run()` performs zero `malloc`s, zero GC pauses, and zero GPU buffer reallocations.
+- **526 KB Freestanding WASM (0 Host Imports) + Core WebGPU**: Runs natively on browser GPUs using pure Core WGSL (`requiredFeatures: []`, including 3D workgroup tiling for 150k+ vocabulary LLMs) and falls back automatically to a single **526 KB** `WASM32+SIMD128` binary compiled directly from the C++20 core — zero external JS dependencies, zero host imports, and zero bytes sent to a server.
+- **One Bundle, Multi-Function & Multi-Modal**: A single `kiri_graph.json` (Multi-Function Graph IR v2) + zero-copy `model.safetensors` bundle (with automatic shared-weight deduplication) powers autoregressive LLMs, streaming speech recognition (ASR), neural TTS vocoders, and vision models — routing each function to its optimal backend (e.g., WebGPU for heavy encoders, WASM for low-latency decoders).
+- **No Framework Lock-In**: Embed one C++20 core through a stable C11 ABI (`include/kiri_runtime.h`), safe Rust crates (`bindings/rust`), lightweight **NumPy-only Python** (`bindings/python`, PyTorch optional), or zero-dependency browser ES modules (`bindings/web`), with bit-consistent outputs across targets.
+- **Reproducible & Auditable**: The checked-in WASM binary rebuilds bit-for-bit deterministically from source (`bindings/web/scripts/build_wasm.py`), with zero private or undocumented dependencies.
+
+---
+
+## Proven in the Browser
+
+Measured live in Chrome (Apple Silicon M4, Core WebGPU + 0-import WASM, zero server round-trips):
+
+| Workload | Model Bundle | Backends | Speed | Static Arena | `run()` Heap Allocs |
+|---|---|---|---|---:|---:|
+| **Autoregressive LLM** | **Qwen3-0.6B** (151,936 vocab · Thinking Mode · [HF Bundle](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)) | Core WebGPU (`878 ops`) | **~12 tok/s** (309 MB bundle) | `28.0 MB` | **`0`** |
+| **Streaming Speech ASR** | **Haas-ja v1.5** (Japanese & JA/EN code-switching) | Hybrid WebGPU Encoder + WASM Decoder | **RTF 0.360×** (2.78× real-time · 415 ms/chunk) | `47.1 MB` | **`0`** |
+
+---
+
+## Cross-Platform Backends & Requirements
+
+| Target | Backends | Requirements |
+|---|---|---|
+| **C / C++20** | SIMD (Apple NEON, x86-64 AVX2/FMA/F16C) + Apple Accelerate / OpenBLAS, CUDA, Metal | CMake ≥ 3.18, C++20 compiler (Clang / GCC / MSVC) |
+| **Rust** | Safe wrapper over the C++20 static-arena core (`kiri-runtime` + `kiri-runtime-sys`) | Rust toolchain (`cargo`), CMake or C++20 compiler |
+| **Python** | Native C ABI via `ctypes` (optional PyTorch CUDA / Metal kernels & Graph IR exporter) | Python ≥ 3.10, NumPy ≥ 1.24 (optional `[torch]`: PyTorch ≥ 2.2, `safetensors` ≥ 0.4) |
+| **Web (Browser)** | Core WGSL WebGPU + automatic 526 KB freestanding `WASM32+SIMD128` fallback | Modern browser with WebGPU and/or WASM SIMD128 (Chrome, Edge, Safari, Firefox) |
+
+---
 
 ## Installation & Quick Start
 
@@ -96,7 +118,7 @@ Direct low-level kernel functions and stateful session control (`reset_state`, `
 
 ### Python
 
-Install the lightweight runtime (NumPy only, no PyTorch required):
+Install the lightweight runtime (**NumPy only**, no PyTorch required):
 
 ```bash
 pip install ./bindings/python
@@ -105,9 +127,14 @@ pip install ./bindings/python
 ```python
 import kiri_runtime as kr
 
+# Single-function Graph IR v1 session
 with kr.NativeSession.load("model/kiri_graph.json", "model/model.safetensors") as sess:
     outputs = sess.run({"x": input_np})
     print(sess.arena_stats())
+
+# Multi-Function Graph IR v2 bundle (LLMs, streaming ASR, TTS)
+with kr.BundleSession.load("bundle/kiri_graph.json") as bundle:
+    result = bundle.run_pipeline({"input_ids": prompt_ids}, max_tokens=128)
 ```
 
 Or install with optional PyTorch support for checkpoint loading, GPU kernels (CUDA / Metal), and graph export:
@@ -128,12 +155,23 @@ kr.export_kiri_graph(model, (example_input,), out_dir="exported")
 `@yieldspace/kiri-runtime` (`bindings/web`) is a pure browser ES module package using standard Web APIs (`fetch`, `WebAssembly`, `navigator.gpu`).
 
 ```js
-import { KiriWebSession } from "@yieldspace/kiri-runtime";
+import { KiriBundleSession, KiriWebSession } from "@yieldspace/kiri-runtime";
 
+// Multi-Function Graph IR v2 bundle (e.g., Qwen3-0.6B or streaming ASR)
+const bundle = await KiriBundleSession.load(
+  "model/kiri_graph.json",
+  "model/model.safetensors",
+  { backend: "auto" } // Core WebGPU with automatic 526 KB WASM fallback
+);
+await bundle.runPipeline(
+  { input_ids: { data: BigInt64Array.from(promptIds, BigInt), shape: [1, promptIds.length] } },
+  { maxTokens: 160, onToken: (id, stats) => console.log(id, `${stats.tokPerSec.toFixed(1)} tok/s`) }
+);
+bundle.destroy();
+
+// Or single-function Graph IR v1 session
 const graphJson = await (await fetch("model/kiri_graph.json")).json();
 const weightsBuf = await (await fetch("model/model.safetensors")).arrayBuffer();
-
-// Uses WebGPU when available, falling back automatically to the C++20 WASM core
 const session = await KiriWebSession.load(graphJson, weightsBuf, { backend: "auto" });
 session.setInput("x", inputFloat32Array, [1, 16, 1024]);
 await session.run();
@@ -148,6 +186,8 @@ python3 bindings/web/scripts/build_wasm.py
 python3 -m http.server 8080
 # Open http://127.0.0.1:8080/bindings/web/tests/browser_test.html in Chrome/Edge/Safari/Firefox
 ```
+
+---
 
 ## Examples
 
@@ -175,7 +215,7 @@ All three bindings execute the same static-arena Graph IR model and produce iden
 Sessions accept two files:
 
 - **`model.safetensors`**: Standard `safetensors` weight file for a KIRI-family model.
-- **`kiri_graph.json`**: JSON graph manifest describing model inputs, outputs, and execution graph.
+- **`kiri_graph.json`**: JSON graph manifest (v1 single-function or v2 multi-function bundle) describing model inputs, outputs, pipeline metadata, and execution graph.
 
 For PyTorch checkpoint loading via `kiri_runtime.load()`, pass a directory containing `kiri_structure.json` and `model.safetensors`.
 
@@ -196,6 +236,12 @@ PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle_v2.py
 # Web Browser (open http://127.0.0.1:8080/bindings/web/tests/browser_test.html)
 python3 -m http.server 8080
 ```
+
+## Contributing & Security
+
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for development workflow and pull request guidelines.
+- See [SECURITY.md](SECURITY.md) for vulnerability reporting and security guidance when handling untrusted model bundles.
+- See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## License
 
