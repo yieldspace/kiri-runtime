@@ -14,6 +14,9 @@
 #if defined(KIRI_WITH_METAL_EXECUTOR)
 #include "../backends/metal/kiri_metal_backend.hpp"
 #endif
+#if defined(KIRI_WITH_CUDA_EXECUTOR)
+#include "../backends/cuda/kiri_cuda_backend.hpp"
+#endif
 
 struct KiriSession;
 
@@ -22,7 +25,9 @@ namespace kiri::hal {
 inline uint32_t available_backends_mask() noexcept {
     uint32_t mask = (1u << static_cast<uint32_t>(KIRI_BACKEND_CPU));
 #if defined(KIRI_WITH_CUDA_EXECUTOR)
-    mask |= (1u << static_cast<uint32_t>(KIRI_BACKEND_CUDA));
+    if (kiri::cuda::is_available()) {
+        mask |= (1u << static_cast<uint32_t>(KIRI_BACKEND_CUDA));
+    }
 #endif
 #if defined(KIRI_WITH_METAL_EXECUTOR)
     if (kiri::metal::is_available()) {
@@ -61,7 +66,11 @@ inline const char* device_name(KiriBackendKind kind) noexcept {
             return "unavailable";
 #endif
         case KIRI_BACKEND_CUDA:
-            return "CUDA";
+#if defined(KIRI_WITH_CUDA_EXECUTOR)
+            return kiri::cuda::device_name();
+#else
+            return "unavailable";
+#endif
         case KIRI_BACKEND_WEBGPU:
             return "WebGPU";
         case KIRI_BACKEND_CPU:
@@ -97,6 +106,18 @@ public:
     virtual size_t repacked_bytes() const noexcept { return 0; }
     virtual uint32_t gpu_ops_dispatched() const noexcept { return 0; }
     virtual uint32_t cpu_fallback_ops() const noexcept { return 0; }
+    virtual int generate(
+        KiriSession& sess,
+        const int64_t* prompt_ids,
+        int prompt_len,
+        const KiriGenerateConfig& cfg,
+        int64_t* out_tokens,
+        int* out_num_tokens
+    ) {
+        (void)sess; (void)prompt_ids; (void)prompt_len;
+        (void)cfg; (void)out_tokens; (void)out_num_tokens;
+        return KIRI_ERR_UNSUPPORTED;
+    }
 };
 
 } // namespace kiri::hal

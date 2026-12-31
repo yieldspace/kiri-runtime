@@ -2568,6 +2568,213 @@ static void test_metal_gpu_backend_parity() {
     std::printf("  PASS Test K!\n");
 }
 
+static void test_cuda_gpu_backend_parity() {
+    std::printf("[Test L] Native CUDA GPU Graph Executor parity (W4/W8/Horiz/Res+RMS/SwiGLU/RoPE/KV/GQA-SDPA/Graph/Generate)...\n");
+    const uint32_t mask = kiri_available_backends();
+    if ((mask & (1u << KIRI_BACKEND_CUDA)) == 0u) {
+        std::printf("  SKIP Test L (CUDA backend unavailable in current environment; mask=0x%x)\n", mask);
+        return;
+    }
+    std::printf("  CUDA device: %s\n", kiri_backend_device_name(KIRI_BACKEND_CUDA));
+
+    const int V = 16, D = 32, H = 4, H_kv = 2, Dh = 8, D_kv = H_kv * Dh, D_ff = 64, gs = 32;
+    const int Kp = D / 2;
+    std::vector<uint8_t> emb_w(static_cast<size_t>(V * Kp));
+    std::vector<float> emb_s(static_cast<size_t>(V), 0.05f);
+    std::vector<float> rms1(static_cast<size_t>(D)), rms2(static_cast<size_t>(D));
+    std::vector<uint8_t> wq(static_cast<size_t>(D * Kp)), wk(static_cast<size_t>(D_kv * Kp)), wv(static_cast<size_t>(D_kv * Kp));
+    std::vector<uint8_t> wo(static_cast<size_t>(D * Kp)), wg(static_cast<size_t>(D_ff * Kp)), wu(static_cast<size_t>(D_ff * Kp));
+    std::vector<int8_t> wd(static_cast<size_t>(D * D_ff));
+    std::vector<uint8_t> wlm(static_cast<size_t>(V * Kp));
+    std::vector<float> sq(static_cast<size_t>(D)), sk(static_cast<size_t>(D_kv)), sv(static_cast<size_t>(D_kv));
+    std::vector<float> so(static_cast<size_t>(D)), sg(static_cast<size_t>(D_ff)), su(static_cast<size_t>(D_ff));
+    std::vector<float> sd(static_cast<size_t>(D * (D_ff / gs))), slm(static_cast<size_t>(V));
+
+    for (size_t i = 0; i < emb_w.size(); ++i) emb_w[i] = static_cast<uint8_t>((i * 31u + 5u) & 0xFFu);
+    for (int i = 0; i < D; ++i) { rms1[i] = 0.9f + 0.01f * i; rms2[i] = 1.1f - 0.01f * i; }
+    for (size_t i = 0; i < wq.size(); ++i) wq[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+    for (size_t i = 0; i < wk.size(); ++i) wk[i] = static_cast<uint8_t>((i * 23u + 7u) & 0xFFu);
+    for (size_t i = 0; i < wv.size(); ++i) wv[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xFFu);
+    for (size_t i = 0; i < wo.size(); ++i) wo[i] = static_cast<uint8_t>((i * 13u + 9u) & 0xFFu);
+    for (size_t i = 0; i < wg.size(); ++i) wg[i] = static_cast<uint8_t>((i * 37u + 1u) & 0xFFu);
+    for (size_t i = 0; i < wu.size(); ++i) wu[i] = static_cast<uint8_t>((i * 41u + 2u) & 0xFFu);
+    for (size_t i = 0; i < wd.size(); ++i) wd[i] = static_cast<int8_t>((static_cast<int>((i * 19u) % 63u)) - 31);
+    for (size_t i = 0; i < wlm.size(); ++i) wlm[i] = static_cast<uint8_t>((i * 43u + 7u) & 0xFFu);
+    for (auto& v : sq) v = 0.04f;
+    for (auto& v : sk) v = 0.03f;
+    for (auto& v : sv) v = 0.05f;
+    for (auto& v : so) v = 0.03f;
+    for (auto& v : sg) v = 0.02f;
+    for (auto& v : su) v = 0.025f;
+    for (auto& v : sd) v = 0.008f;
+    for (auto& v : slm) v = 0.06f;
+
+    auto st = serialize_safetensors({
+        make_st_entry("emb.q", "U8", {V, Kp}, emb_w),
+        make_st_entry("emb.s", "F32", {V, 1}, emb_s),
+        make_st_entry("rms1.w", "F32", {D}, rms1),
+        make_st_entry("rms2.w", "F32", {D}, rms2),
+        make_st_entry("wq.q", "U8", {D, Kp}, wq), make_st_entry("wq.s", "F32", {D, 1}, sq),
+        make_st_entry("wk.q", "U8", {D_kv, Kp}, wk), make_st_entry("wk.s", "F32", {D_kv, 1}, sk),
+        make_st_entry("wv.q", "U8", {D_kv, Kp}, wv), make_st_entry("wv.s", "F32", {D_kv, 1}, sv),
+        make_st_entry("wo.q", "U8", {D, Kp}, wo), make_st_entry("wo.s", "F32", {D, 1}, so),
+        make_st_entry("wg.q", "U8", {D_ff, Kp}, wg), make_st_entry("wg.s", "F32", {D_ff, 1}, sg),
+        make_st_entry("wu.q", "U8", {D_ff, Kp}, wu), make_st_entry("wu.s", "F32", {D_ff, 1}, su),
+        make_st_entry("wd.q", "I8", {D, D_ff}, wd), make_st_entry("wd.s", "F32", {D, D_ff / gs}, sd),
+        make_st_entry("wlm.q", "U8", {V, Kp}, wlm), make_st_entry("wlm.s", "F32", {V, 1}, slm),
+    });
+
+    const char* ir = R"json({
+      "format": "kiri_graph_ir",
+      "version": 1,
+      "name": "cuda_llm_step",
+      "inputs": [0, 1],
+      "outputs": [29],
+      "tensors": [
+        {"id": 0,  "name": "input_ids", "dtype": "i64", "shape": [1, 1]},
+        {"id": 1,  "name": "pos_offset","dtype": "i64", "shape": [1]},
+        {"id": 2,  "name": "h0",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 3,  "name": "n0",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 4,  "name": "q0",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 5,  "name": "q1",  "dtype": "f32", "shape": [1, 1, 4, 8]},
+        {"id": 6,  "name": "k0",  "dtype": "f32", "shape": [1, 1, 16]},
+        {"id": 7,  "name": "k1",  "dtype": "f32", "shape": [1, 1, 2, 8]},
+        {"id": 8,  "name": "v0",  "dtype": "f32", "shape": [1, 1, 16]},
+        {"id": 9,  "name": "v1",  "dtype": "f32", "shape": [1, 1, 2, 8]},
+        {"id": 10, "name": "q2",  "dtype": "f32", "shape": [1, 4, 1, 8]},
+        {"id": 11, "name": "k2",  "dtype": "f32", "shape": [1, 2, 1, 8]},
+        {"id": 12, "name": "v2",  "dtype": "f32", "shape": [1, 2, 1, 8]},
+        {"id": 13, "name": "qr",  "dtype": "f32", "shape": [1, 4, 1, 8]},
+        {"id": 14, "name": "kr",  "dtype": "f32", "shape": [1, 2, 1, 8]},
+        {"id": 15, "name": "kc",  "dtype": "f32", "shape": [1, 2, 16, 8], "sym_shape": [1, 2, "T_kv", 8]},
+        {"id": 16, "name": "vc",  "dtype": "f32", "shape": [1, 2, 16, 8], "sym_shape": [1, 2, "T_kv", 8]},
+        {"id": 17, "name": "ao",  "dtype": "f32", "shape": [1, 4, 1, 8]},
+        {"id": 18, "name": "ao1", "dtype": "f32", "shape": [1, 1, 4, 8]},
+        {"id": 19, "name": "ao2", "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 20, "name": "op",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 21, "name": "r1",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 22, "name": "n1",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 23, "name": "out", "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 24, "name": "g0",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 25, "name": "g1",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 26, "name": "u0",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 27, "name": "sw",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 28, "name": "dn",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 29, "name": "logits", "dtype": "f32", "shape": [1, 1, 16]}
+      ],
+      "ops": [
+        {"op": "embedding", "inputs": [0], "outputs": [2], "weights": {"qweight": "emb.q", "scales": "emb.s"}, "attrs": {"vocab_size": 16, "dim": 32, "group_size": 32}},
+        {"op": "rms_norm",  "inputs": [2], "outputs": [3], "weights": {"weight": "rms1.w"}, "attrs": {"eps": 1e-6}},
+        {"op": "w4_linear", "inputs": [3], "outputs": [4], "weights": {"qweight": "wq.q", "scales": "wq.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "reshape",   "inputs": [4], "outputs": [5], "weights": {}},
+        {"op": "w4_linear", "inputs": [3], "outputs": [6], "weights": {"qweight": "wk.q", "scales": "wk.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "reshape",   "inputs": [6], "outputs": [7], "weights": {}},
+        {"op": "w4_linear", "inputs": [3], "outputs": [8], "weights": {"qweight": "wv.q", "scales": "wv.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "reshape",   "inputs": [8], "outputs": [9], "weights": {}},
+        {"op": "transpose", "inputs": [5], "outputs": [10], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "transpose", "inputs": [7], "outputs": [11], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "transpose", "inputs": [9], "outputs": [12], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "rope",      "inputs": [10, 1], "outputs": [13], "weights": {}, "attrs": {"layout": "bhtd", "theta": 10000.0, "offset": 0, "interleaved": false}},
+        {"op": "rope",      "inputs": [11, 1], "outputs": [14], "weights": {}, "attrs": {"layout": "bhtd", "theta": 10000.0, "offset": 0, "interleaved": false}},
+        {"op": "kv_cache_update", "inputs": [14], "outputs": [15], "weights": {}, "attrs": {"axis": 2, "max_len": 16, "slot": "k0"}},
+        {"op": "kv_cache_update", "inputs": [12], "outputs": [16], "weights": {}, "attrs": {"axis": 2, "max_len": 16, "slot": "v0"}},
+        {"op": "sdpa",      "inputs": [13, 15, 16], "outputs": [17], "weights": {}, "attrs": {"causal": true}},
+        {"op": "transpose", "inputs": [17], "outputs": [18], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "reshape",   "inputs": [18], "outputs": [19], "weights": {}},
+        {"op": "w4_linear", "inputs": [19], "outputs": [20], "weights": {"qweight": "wo.q", "scales": "wo.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "add",       "inputs": [2, 20], "outputs": [21], "weights": {}},
+        {"op": "rms_norm",  "inputs": [21], "outputs": [22], "weights": {"weight": "rms2.w"}, "attrs": {"eps": 1e-6}},
+        {"op": "w4_linear", "inputs": [22], "outputs": [24], "weights": {"qweight": "wg.q", "scales": "wg.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "silu",      "inputs": [24], "outputs": [25], "weights": {}},
+        {"op": "w4_linear", "inputs": [22], "outputs": [26], "weights": {"qweight": "wu.q", "scales": "wu.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "mul",       "inputs": [25, 26], "outputs": [27], "weights": {}},
+        {"op": "w8_linear", "inputs": [27], "outputs": [28], "weights": {"qweight": "wd.q", "scales": "wd.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "add",       "inputs": [21, 28], "outputs": [23], "weights": {}},
+        {"op": "w4_linear", "inputs": [23], "outputs": [29], "weights": {"qweight": "wlm.q", "scales": "wlm.s"}, "attrs": {"group_size": 32, "symmetric": true}}
+      ]
+    })json";
+
+    KiriSessionOptions o_cpu{}, o_cu{};
+    kiri_session_options_default(&o_cpu);
+    o_cpu.backend = KIRI_BACKEND_CPU;
+    kiri_session_options_default(&o_cu);
+    o_cu.backend = KIRI_BACKEND_CUDA;
+
+    KiriSession* s_cpu = v2_load_mem(
+        reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &o_cpu);
+    KiriSession* s_cu = v2_load_mem(
+        reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &o_cu);
+    CHECK(s_cpu != nullptr && s_cu != nullptr, "Test L load failed");
+    CHECK(kiri_session_backend(s_cpu) == KIRI_BACKEND_CPU, "Test L expected CPU backend");
+    CHECK(kiri_session_backend(s_cu) == KIRI_BACKEND_CUDA, "Test L expected CUDA backend");
+
+    KiriSessionStats fs{};
+    CHECK(kiri_session_stats(s_cu, &fs) == KIRI_OK, "Test L fusion_stats");
+    CHECK(fs.fused_residual_rms == 1 && fs.fused_swiglu == 1 && fs.fused_horiz_linears >= 3,
+          "Test L expected Res+RMS, SwiGLU, and horiz W4 QKV+GateUp fusion");
+
+    std::vector<float> step0_ref(static_cast<size_t>(V));
+    for (int step = 0; step < 5; ++step) {
+        int64_t tok = (step * 3 + 1) % V;
+        int64_t pos = step;
+        int64_t tsh[2] = {1, 1}, psh[1] = {1};
+        CHECK(v2_set_i64(s_cpu, "input_ids", &tok, tsh, 2) == KIRI_OK, "Test L cpu tok");
+        CHECK(v2_set_i64(s_cpu, "pos_offset", &pos, psh, 1) == KIRI_OK, "Test L cpu pos");
+        CHECK(v2_set_i64(s_cu, "input_ids", &tok, tsh, 2) == KIRI_OK, "Test L cu tok");
+        CHECK(v2_set_i64(s_cu, "pos_offset", &pos, psh, 1) == KIRI_OK, "Test L cu pos");
+        CHECK(kiri_session_run(s_cpu) == KIRI_OK, "Test L cpu run");
+        CHECK(kiri_session_run(s_cu) == KIRI_OK, "Test L cu run");
+
+        const float *yc = nullptr, *yg = nullptr;
+        CHECK(v2_get_f32(s_cpu, "logits", &yc, nullptr, nullptr) == KIRI_OK, "Test L cpu logits");
+        CHECK(v2_get_f32(s_cu, "logits", &yg, nullptr, nullptr) == KIRI_OK, "Test L cu logits");
+        float d = max_abs_diff(yc, yg, static_cast<size_t>(V));
+        std::printf("  [step %d] max_abs_diff(CPU vs CUDA) = %.3e\n", step, d);
+        CHECK(d < 1e-4f, "Test L CPU vs CUDA mismatch");
+        if (step == 0) step0_ref.assign(yg, yg + V);
+    }
+
+    // Verify reset_state() replay matches step 0 exactly (CUDA Graph replay check)
+    CHECK(kiri_session_reset_state(s_cu) == KIRI_OK, "Test L reset_state");
+    int64_t tok0 = 1, pos0 = 0, tsh[2] = {1, 1}, psh[1] = {1};
+    CHECK(v2_set_i64(s_cu, "input_ids", &tok0, tsh, 2) == KIRI_OK, "Test L replay tok");
+    CHECK(v2_set_i64(s_cu, "pos_offset", &pos0, psh, 1) == KIRI_OK, "Test L replay pos");
+    CHECK(kiri_session_run(s_cu) == KIRI_OK, "Test L replay run");
+    const float* yg0 = nullptr;
+    CHECK(v2_get_f32(s_cu, "logits", &yg0, nullptr, nullptr) == KIRI_OK, "Test L replay logits");
+    CHECK(max_abs_diff(yg0, step0_ref.data(), static_cast<size_t>(V)) < 1e-6f, "Test L replay mismatch");
+
+    // Verify GPU-only kiri_session_generate() matches CPU greedy generation
+    CHECK(kiri_session_reset_state(s_cpu) == KIRI_OK, "Test L gen cpu reset");
+    CHECK(kiri_session_reset_state(s_cu) == KIRI_OK, "Test L gen cu reset");
+    KiriGenerateConfig gcfg{};
+    kiri_generate_config_default(&gcfg);
+    gcfg.pos_input = "pos_offset";
+    gcfg.max_new_tokens = 6;
+    gcfg.temperature = 0.0f;
+    int64_t prompt[2] = {1, 4};
+    int64_t gen_cpu[8] = {}, gen_cu[8] = {};
+    int n_cpu = 0, n_cu = 0;
+    CHECK(kiri_session_generate(s_cpu, prompt, 2, &gcfg, gen_cpu, &n_cpu) == KIRI_OK, "Test L cpu generate");
+    CHECK(kiri_session_generate(s_cu, prompt, 2, &gcfg, gen_cu, &n_cu) == KIRI_OK, "Test L cu generate");
+    CHECK(n_cpu == n_cu && n_cu == 6, "Test L generate count mismatch");
+    for (int i = 0; i < n_cpu; ++i) {
+        CHECK(gen_cpu[i] == gen_cu[i], "Test L generate token mismatch");
+    }
+
+    KiriSessionStats st_cu{};
+    CHECK(kiri_session_stats(s_cu, &st_cu) == KIRI_OK, "Test L final stats");
+    std::printf("  [CUDA dispatch] gpu_ops=%u cpu_fallback_ops=%u repacked=%zu B run_allocs=%llu\n",
+                st_cu.gpu_ops_dispatched, st_cu.cpu_fallback_ops, st_cu.repacked_bytes,
+                static_cast<unsigned long long>(st_cu.run_alloc_count));
+    CHECK(st_cu.run_alloc_count == 0 && st_cu.cpu_fallback_ops == 0 && st_cu.gpu_ops_dispatched > 0,
+          "Test L expected 100% GPU dispatch with zero fallback and zero run allocs");
+
+    kiri_session_free(s_cpu);
+    kiri_session_free(s_cu);
+    std::printf("  PASS Test L!\n");
+}
+
 int main() {
     test_direct_c_abi_kernels();
     test_safetensors_loader();
@@ -2579,6 +2786,7 @@ int main() {
     test_pad_op_dynamic_and_modes();
     test_v2_hal_fusion_blas3_and_generate();
     test_metal_gpu_backend_parity();
+    test_cuda_gpu_backend_parity();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

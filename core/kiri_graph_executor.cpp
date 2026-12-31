@@ -3687,8 +3687,37 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
     }
 
+#if defined(KIRI_WITH_CUDA_EXECUTOR)
+    if (sess.active_backend == KIRI_BACKEND_CUDA) {
+        sess.backend = kiri::cuda::create_backend();
+        if (!sess.backend || !sess.backend->compile(sess, sess.options, err)) {
+            delete sess.backend;
+            sess.backend = nullptr;
+            sess.arena = nullptr;
+            sess.arena_owned_by_backend = false;
+            for (auto& slot : sess.kv_cache_slots) {
+                slot.data = nullptr;
+                slot.owned_by_backend = false;
+            }
+            if (sess.options.backend == KIRI_BACKEND_AUTO) {
+                err.clear();
 #if defined(KIRI_WITH_METAL_EXECUTOR)
-    if (sess.active_backend == KIRI_BACKEND_METAL) {
+                sess.active_backend = kiri::metal::is_available() ? KIRI_BACKEND_METAL : KIRI_BACKEND_CPU;
+#else
+                sess.active_backend = KIRI_BACKEND_CPU;
+#endif
+            } else {
+                if (err.empty()) err = "Failed to initialize CUDA backend";
+                return false;
+            }
+        } else {
+            sess.fusion_stats.repacked_bytes += sess.backend->repacked_bytes();
+        }
+    }
+#endif
+
+#if defined(KIRI_WITH_METAL_EXECUTOR)
+    if (!sess.backend && sess.active_backend == KIRI_BACKEND_METAL) {
         sess.backend = kiri::metal::create_backend();
         if (!sess.backend || !sess.backend->compile(sess, sess.options, err)) {
             delete sess.backend;
@@ -7084,6 +7113,11 @@ KIRI_RT_API int kiri_session_generate(
     const char* pos_input = (c.pos_input && c.pos_input[0] != '\0') ? c.pos_input : nullptr;
     const char* logits_output = (c.logits_output && c.logits_output[0] != '\0') ? c.logits_output : "logits";
     if (c.max_new_tokens < 0) return KIRI_ERR_INVALID_ARG;
+
+    if (sess->backend != nullptr) {
+        int grc = sess->backend->generate(*sess, prompt_ids, prompt_len, c, out_tokens, out_num_tokens);
+        if (grc != KIRI_ERR_UNSUPPORTED) return grc;
+    }
 
     *out_num_tokens = 0;
     auto tit = sess->input_name_to_idx.find(token_input);

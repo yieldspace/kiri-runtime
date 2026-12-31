@@ -80,6 +80,32 @@ set(KIRI_CORE_SOURCES
 )
 
 # ---------------------------------------------------------------------------
+# Native CUDA Graph Executor (SM 7.5+ / Ampere / Hopper / Blackwell RTX 5090)
+# ---------------------------------------------------------------------------
+set(KIRI_CUDA_LIBS "")
+set(KIRI_CUDA_DEFS "")
+if(KIRI_ENABLE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;120")
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90")
+        endif()
+    endif()
+    list(APPEND KIRI_CUDA_LIBS CUDA::cudart)
+    list(APPEND KIRI_CUDA_DEFS KIRI_WITH_CUDA_EXECUTOR=1)
+    list(APPEND KIRI_CORE_SOURCES core/backends/cuda/kiri_cuda_executor.cu)
+    set_source_files_properties(core/backends/cuda/kiri_cuda_executor.cu
+        PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math;-O3;-lineinfo>"
+    )
+    message(STATUS "kiri-runtime: Enabling native CUDA Graph Executor (archs=${CMAKE_CUDA_ARCHITECTURES})")
+endif()
+
+# ---------------------------------------------------------------------------
 # Apple Silicon Metal Graph Executor (runtime MSL via newLibraryWithSource:)
 # ---------------------------------------------------------------------------
 set(KIRI_METAL_LIBS "")
@@ -129,8 +155,8 @@ function(kiri_configure_core_target target_name link_vis)
             ${KIRI_BLAS_INCLUDES}
     )
     target_compile_options(${target_name} PRIVATE ${KIRI_COMPILE_OPTS})
-    target_compile_definitions(${target_name} PRIVATE ${KIRI_BLAS_DEFS} ${KIRI_CPU_DEFS} ${KIRI_METAL_DEFS})
-    target_link_libraries(${target_name} ${link_vis} Threads::Threads ${KIRI_BLAS_LIBS} ${KIRI_METAL_LIBS})
+    target_compile_definitions(${target_name} PRIVATE ${KIRI_BLAS_DEFS} ${KIRI_CPU_DEFS} ${KIRI_METAL_DEFS} ${KIRI_CUDA_DEFS})
+    target_link_libraries(${target_name} ${link_vis} Threads::Threads ${KIRI_BLAS_LIBS} ${KIRI_METAL_LIBS} ${KIRI_CUDA_LIBS})
 endfunction()
 
 set(KIRI_INSTALL_TARGETS "")
@@ -154,12 +180,9 @@ if(KIRI_BUILD_SHARED)
 endif()
 
 # ---------------------------------------------------------------------------
-# Optional CUDA Backend (`libkiri_runtime_cuda`)
+# Optional Legacy CUDA Kernel Library (`libkiri_runtime_cuda`)
 # ---------------------------------------------------------------------------
-if(KIRI_ENABLE_CUDA)
-    enable_language(CUDA)
-    set(CMAKE_CUDA_STANDARD 17)
-    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+if(KIRI_ENABLE_CUDA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/core/cuda/kiri_cuda_kernels.cu")
     add_library(kiri_runtime_cuda SHARED core/cuda/kiri_cuda_kernels.cu)
     target_include_directories(kiri_runtime_cuda
         PUBLIC
