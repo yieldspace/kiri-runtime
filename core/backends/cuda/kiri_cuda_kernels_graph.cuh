@@ -1021,6 +1021,106 @@ __global__ void kiri_cuda_e8_wmma_gemm(
 #endif
 }
 
+__global__ void kiri_cuda_dense_gemm_f32(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ w,
+    const uint8_t* __restrict__ bias,
+    uint8_t* y,
+    const uint8_t* __restrict__ res_ptr,
+    LinearParams p
+) {
+    __shared__ float As[16][16];
+    __shared__ float Bs[16][16];
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t n0 = blockIdx.x * 16u;
+    const uint32_t gm = m0 + ty;
+    const uint32_t gn = n0 + tx;
+    float acc = 0.0f;
+    for (uint32_t k0 = 0u; k0 < p.K; k0 += 16u) {
+        const uint32_t gka = k0 + tx;
+        As[ty][tx] = (gm < p.M && gka < p.K) ? load_f32_d(x, uint64_t(gm) * p.K + gka, p.x_dt) : 0.0f;
+        const uint32_t wrow = n0 + ty;
+        Bs[ty][tx] = (wrow < p.N && gka < p.K) ? load_f32_d(w, uint64_t(wrow) * p.K + gka, p.s_dt) : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            acc = fmaf(As[ty][kk], Bs[tx][kk], acc);
+        }
+        __syncthreads();
+    }
+    if (gm < p.M && gn < p.N) {
+        float v = acc + (p.has_bias ? load_f32_d(bias, gn, p.b_dt) : 0.0f);
+        uint64_t oidx = uint64_t(gm) * p.N + gn;
+        if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), v);
+        if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+        store_f32_d(y, oidx, p.out_dt, v);
+    }
+}
+
+__global__ void kiri_cuda_e8_gemm_f32(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const uint8_t* __restrict__ scales,
+    const uint8_t* __restrict__ bias,
+    const float4* __restrict__ lut_f4,
+    uint8_t* y,
+    const uint8_t* __restrict__ res_ptr,
+    E8Params p
+) {
+    __shared__ float As[16][16];
+    __shared__ float Bs[16][16];
+    const uint32_t tx = threadIdx.x;
+    const uint32_t ty = threadIdx.y;
+    const uint32_t tid = ty * 16u + tx;
+    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t n0 = blockIdx.x * 16u;
+    const uint32_t gm = m0 + ty;
+    const uint32_t gn = n0 + tx;
+    float acc = 0.0f;
+    for (uint32_t k0 = 0u; k0 < p.K; k0 += 16u) {
+        const uint32_t gka = k0 + tx;
+        As[ty][tx] = (gm < p.M && gka < p.K) ? load_f32_d(x, uint64_t(gm) * p.K + gka, p.x_dt) : 0.0f;
+        if (tid < 32u) {
+            const uint32_t ln = tid >> 1u;
+            const uint32_t lb = tid & 1u;
+            const uint32_t rgn = n0 + ln;
+            const uint32_t gb = (k0 >> 3u) + lb;
+            float4 lo = {0.f, 0.f, 0.f, 0.f};
+            float4 hi = {0.f, 0.f, 0.f, 0.f};
+            if (rgn < p.N && gb < p.B_blk) {
+                const uint8_t* rp = codes + uint64_t(rgn) * p.row_bytes;
+                uint32_t code = unpack_e8_code_d(rp, gb, p.k_level);
+                uint32_t gi = gb / p.g_blk;
+                float sc = load_scale_clamped_d(scales, uint64_t(rgn) * p.n_g + gi, p.s_dt);
+                float4 l0 = __ldg(lut_f4 + code * 2u);
+                float4 l1 = __ldg(lut_f4 + code * 2u + 1u);
+                lo = {l0.x * sc, l0.y * sc, l0.z * sc, l0.w * sc};
+                hi = {l1.x * sc, l1.y * sc, l1.z * sc, l1.w * sc};
+            }
+            const uint32_t off = lb * 8u;
+            Bs[ln][off + 0u] = lo.x; Bs[ln][off + 1u] = lo.y;
+            Bs[ln][off + 2u] = lo.z; Bs[ln][off + 3u] = lo.w;
+            Bs[ln][off + 4u] = hi.x; Bs[ln][off + 5u] = hi.y;
+            Bs[ln][off + 6u] = hi.z; Bs[ln][off + 7u] = hi.w;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 16u; ++kk) {
+            acc = fmaf(As[ty][kk], Bs[tx][kk], acc);
+        }
+        __syncthreads();
+    }
+    if (gm < p.M && gn < p.N) {
+        float v = acc + (p.has_bias ? load_f32_d(bias, gn, p.b_dt) : 0.0f);
+        uint64_t oidx = uint64_t(gm) * p.N + gn;
+        if (p.fused_res != 0u) v = fmaf(p.res_alpha, load_f32_d(res_ptr, oidx, p.res_dt), v);
+        if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+        store_f32_d(y, oidx, p.out_dt, v);
+    }
+}
+
 __global__ void kiri_cuda_shared_fwht(
     const uint8_t* __restrict__ x,
     const int8_t* __restrict__ signs,

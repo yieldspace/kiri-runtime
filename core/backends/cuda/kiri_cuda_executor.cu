@@ -134,6 +134,7 @@ struct GraphCacheEntry {
     uint64_t key = 0;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
+    uint32_t gpu_ops = 0;
 };
 
 class CudaGraphBackend final : public kiri::hal::GraphBackend {
@@ -690,7 +691,10 @@ private:
     cudaGraphExec_t get_or_capture_graph(KiriSession& sess, uint64_t key, bool use_dev_state, int& rc) {
         rc = KIRI_OK;
         for (auto& e : graph_cache_) {
-            if (e.key == key) return e.exec;
+            if (e.key == key) {
+                gpu_ops_dispatched_ = e.gpu_ops;
+                return e.exec;
+            }
         }
         if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             sess.last_error = "cudaStreamBeginCapture failed";
@@ -722,7 +726,7 @@ private:
             if (graph_cache_[0].graph) cudaGraphDestroy(graph_cache_[0].graph);
             graph_cache_.erase(graph_cache_.begin());
         }
-        graph_cache_.push_back(GraphCacheEntry{key, graph, exec});
+        graph_cache_.push_back(GraphCacheEntry{key, graph, exec, gpu_ops_dispatched_});
         return exec;
     }
 
@@ -892,6 +896,9 @@ private:
                 uint8_t* res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : d_dummy_;
                 if (p.M == 1u) {
                     kiri_cuda_dense_gemv_m1<<<(p.N + 3u) / 4u, 128, 0, stream_>>>(x, b.w[0], b.w[1], y, res, p);
+                } else if (p.x_dt == 0u && p.s_dt == 0u) {
+                    dim3 grid((p.N + 15u) / 16u, (p.M + 15u) / 16u, 1u);
+                    kiri_cuda_dense_gemm_f32<<<grid, dim3(16u, 16u, 1u), 0, stream_>>>(x, b.w[0], b.w[1], y, res, p);
                 } else {
                     dim3 grid((p.N + 31u) / 32u, (p.M + 31u) / 32u, 1u);
                     kiri_cuda_dense_wmma_gemm<<<grid, 128, 0, stream_>>>(x, b.w[0], b.w[1], y, res, p);
@@ -938,6 +945,9 @@ private:
                 uint8_t* res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : d_dummy_;
                 if (p.M == 1u) {
                     kiri_cuda_e8_gemv_m1<<<(p.N + 3u) / 4u, 128, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, p);
+                } else if (p.x_dt == 0u) {
+                    dim3 grid((p.N + 15u) / 16u, (p.M + 15u) / 16u, 1u);
+                    kiri_cuda_e8_gemm_f32<<<grid, dim3(16u, 16u, 1u), 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, p);
                 } else {
                     dim3 grid((p.N + 31u) / 32u, (p.M + 31u) / 32u, 1u);
                     kiri_cuda_e8_wmma_gemm<<<grid, 128, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, p);

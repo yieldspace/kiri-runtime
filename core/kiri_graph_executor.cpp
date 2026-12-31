@@ -3741,10 +3741,12 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
     }
 #endif
 
-    if (!sess.backend) {
+    if (!sess.arena) {
         sess.arena = static_cast<uint8_t*>(alloc_aligned64(sess.arena_bytes));
         if (!sess.arena) { err = "Failed to allocate static arena"; return false; }
-        for (auto& slot : sess.kv_cache_slots) {
+    }
+    for (auto& slot : sess.kv_cache_slots) {
+        if (!slot.data) {
             slot.data = static_cast<uint8_t*>(alloc_aligned64(slot.capacity_bytes));
             if (!slot.data) { err = "Failed to allocate KV cache"; return false; }
         }

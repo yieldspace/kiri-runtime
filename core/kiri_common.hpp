@@ -40,6 +40,31 @@ static constexpr float KIRI_MIN_SCALE_F32_VAL = 1.0e-12f;
 
 #endif // KIRI_COMMON_CONSTANTS_DEFINED
 
+#if defined(__cplusplus)
+namespace kiri_cpu {
+// Element counts, shared across sequential operators in a single session.
+struct ScratchPlan {
+    uint64_t input = 0, rotated = 0, split = 0, sums = 0, output = 0;
+    uint64_t scales = 0, zeros = 0, bias = 0, e8_chunk = 0;
+    bool uses_e8 = false;
+};
+
+struct ScratchBuf;
+bool prepare_scratch(ScratchBuf*& storage, const ScratchPlan& plan);
+size_t scratch_bytes(const ScratchBuf& storage) noexcept;
+void free_scratch(ScratchBuf* storage) noexcept;
+
+class ScratchScope {
+    ScratchBuf* previous;
+public:
+    ScratchScope(ScratchBuf* storage, uint64_t& allocations) noexcept;
+    ~ScratchScope();
+    ScratchScope(const ScratchScope&) = delete;
+    ScratchScope& operator=(const ScratchScope&) = delete;
+};
+}  // namespace kiri_cpu
+#endif
+
 #if defined(__cplusplus) && !defined(__CUDACC__)
 
 // Function try blocks keep exceptions inside the C ABI. Never allocate a
@@ -63,29 +88,6 @@ static constexpr float KIRI_MIN_SCALE_F32_VAL = 1.0e-12f;
     catch (const std::bad_alloc&) { sess->exception_error = "Out of memory"; return KIRI_ERR_OOM; } \
     catch (...) { sess->exception_error = "Internal runtime error"; return KIRI_ERR_INTERNAL; }
 #endif
-
-namespace kiri_cpu {
-// Element counts, shared across sequential operators in a single session.
-struct ScratchPlan {
-    uint64_t input = 0, rotated = 0, split = 0, sums = 0, output = 0;
-    uint64_t scales = 0, zeros = 0, bias = 0, e8_chunk = 0;
-    bool uses_e8 = false;
-};
-
-struct ScratchBuf;
-bool prepare_scratch(ScratchBuf*& storage, const ScratchPlan& plan);
-size_t scratch_bytes(const ScratchBuf& storage) noexcept;
-void free_scratch(ScratchBuf* storage) noexcept;
-
-class ScratchScope {
-    ScratchBuf* previous;
-public:
-    ScratchScope(ScratchBuf* storage, uint64_t& allocations) noexcept;
-    ~ScratchScope();
-    ScratchScope(const ScratchScope&) = delete;
-    ScratchScope& operator=(const ScratchScope&) = delete;
-};
-}  // namespace kiri_cpu
 
 extern "C" {
 
