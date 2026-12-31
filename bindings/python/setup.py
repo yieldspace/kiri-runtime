@@ -272,7 +272,8 @@ def _build_native_runtime(
         # library when switching back to a portable wheel in the same tree.
         stamp = BINDING_ROOT / "build" / f".{out_lib.name}.cpu"
         arch = os.environ.get("CMAKE_OSX_ARCHITECTURES") or platform.machine()
-        target = f"{arch} {_avx2_mode()}".encode()
+        deployment = os.environ.get("MACOSX_DEPLOYMENT_TARGET", "")
+        target = f"{arch} {_avx2_mode()} {deployment}".rstrip().encode()
         if _needs_rebuild(src_root, out_lib) or not stamp.is_file() or stamp.read_bytes() != target:
             ok = _build_with_cmake(src_root, out_lib)
             if not ok:
@@ -362,6 +363,13 @@ if _bdist_wheel is not None:
 
         def get_tag(self) -> Tuple[str, str, str]:
             _python, _abi, plat = super().get_tag()
+            # A universal2 interpreter may build a single-architecture dylib.
+            if plat.endswith("_universal2"):
+                lib = Path(self.bdist_dir) / "kiri_runtime" / "_lib" / "libkiri_runtime.dylib"
+                if lib.is_file():
+                    archs = subprocess.check_output(["lipo", "-archs", str(lib)], text=True).split()
+                    if len(archs) == 1 and archs[0] in ("arm64", "x86_64"):
+                        plat = plat.removesuffix("universal2") + archs[0]
             return ("py3", "none", plat)
 
     cmdclass["bdist_wheel"] = BdistWheel
