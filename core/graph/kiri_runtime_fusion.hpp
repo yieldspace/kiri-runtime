@@ -253,7 +253,7 @@ inline bool apply_runtime_fusion(SessionT& sess, size_t& max_scratch_bytes, Str&
     const GraphIR& g = sess.graph;
     const size_t n_ops = sess.ops.size();
     const size_t n_tensors = g.tensors.size();
-    KiriFusionStats stats{};
+    FusionStats stats{};
     stats.ops_before = static_cast<uint32_t>(n_ops);
 
     if (n_ops == 0) {

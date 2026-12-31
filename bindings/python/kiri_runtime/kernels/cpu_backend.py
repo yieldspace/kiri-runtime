@@ -97,19 +97,8 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.kiri_cpu_w4_linear.restype = ctypes.c_int
 
-    lib.kiri_cpu_w8_linear.argtypes = [
-        ctypes.c_int, ctypes.c_int, ctypes.c_int,  # M, N, K
-        ctypes.c_void_p, ctypes.c_int,             # x, x_dtype
-        ctypes.c_void_p,                           # qweight
-        ctypes.c_void_p, ctypes.c_int,             # scales, s_dtype
-        ctypes.c_void_p, ctypes.c_int,             # bias, b_dtype
-        ctypes.c_void_p,                           # out
-        ctypes.c_int,                              # group_size
-    ]
+    lib.kiri_cpu_w8_linear.argtypes = lib.kiri_cpu_w4_linear.argtypes
     lib.kiri_cpu_w8_linear.restype = ctypes.c_int
-    if hasattr(lib, "kiri_cpu_w8_linear_ex"):
-        lib.kiri_cpu_w8_linear_ex.argtypes = lib.kiri_cpu_w4_linear.argtypes
-        lib.kiri_cpu_w8_linear_ex.restype = ctypes.c_int
 
     lib.kiri_cpu_e8_linear.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,  # M, N, K
@@ -413,24 +402,22 @@ def w8_linear(
         return out
 
     use_sym = bool(symmetric) or (zeros is None)
-    if not use_sym and not hasattr(lib, "kiri_cpu_w8_linear_ex"):
-        return None  # Older prebuilt library. Use the PyTorch fallback.
-
     if bias is None:
         b_ptr, b_dt = None, _DT_NONE
     else:
         b_c = _ensure_cpu_contig(bias)
         b_ptr, b_dt = b_c.data_ptr(), _dtype_code(b_c.dtype, allow_i8=False)
 
-    args = (M, N, K, x_2d.data_ptr(), x_dt, qw_c.data_ptr(), sc_c.data_ptr(), s_dt)
     if use_sym:
-        rc = lib.kiri_cpu_w8_linear(*args, b_ptr, b_dt, out.data_ptr(), group_size)
+        z_ptr, z_dt = None, _DT_NONE
     else:
         zp = _ensure_cpu_contig(zeros)
-        rc = lib.kiri_cpu_w8_linear_ex(
-            *args, zp.data_ptr(), _dtype_code(zp.dtype, allow_i8=True),
-            b_ptr, b_dt, out.data_ptr(), group_size, 0,
-        )
+        z_ptr, z_dt = zp.data_ptr(), _dtype_code(zp.dtype, allow_i8=True)
+
+    rc = lib.kiri_cpu_w8_linear(
+        M, N, K, x_2d.data_ptr(), x_dt, qw_c.data_ptr(), sc_c.data_ptr(), s_dt,
+        z_ptr, z_dt, b_ptr, b_dt, out.data_ptr(), group_size, 1 if use_sym else 0,
+    )
     if rc != 0:
         raise RuntimeError(f"kiri_cpu_w8_linear failed with error code {rc}")
     return out

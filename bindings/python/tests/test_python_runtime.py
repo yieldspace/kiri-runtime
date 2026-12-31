@@ -459,7 +459,7 @@ def test_export_kiri_graph_shared_fwht_and_static_arena_and_native_parity():
         # If C++20 libkiri_runtime is built, verify NativeSession end-to-end parity & ZERO run mallocs!
         if NativeSession.is_available():
             with NativeSession.load(graph_path, weights_path) as sess:
-                assert sess.abi_version == 1
+                assert sess.abi_version == 2
                 assert sess.input_names == ["input_0"]
                 assert sess.output_names == ["output_0"]
 

@@ -43,6 +43,63 @@ void* operator new[](std::size_t sz) {
 
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
+
+// =========================================================================
+// Clean v2 C ABI convenience wrappers for test readability
+// =========================================================================
+
+static KiriSession* v2_load(const char* g, const char* w, const KiriSessionOptions* opts = nullptr) {
+    return kiri_session_load(g, w, opts);
+}
+static KiriSession* v2_load_mem(const uint8_t* g, size_t gl, const uint8_t* w, size_t wl, int cp, const KiriSessionOptions* opts = nullptr) {
+    return kiri_session_load_memory(g, gl, w, wl, cp, opts);
+}
+static const char* v2_input_name(const KiriSession* s, int i) {
+    KiriTensorInfo info{};
+    return kiri_session_input_info(s, i, &info) == KIRI_OK ? info.name : nullptr;
+}
+static const char* v2_output_name(const KiriSession* s, int i) {
+    KiriTensorInfo info{};
+    return kiri_session_output_info(s, i, &info) == KIRI_OK ? info.name : nullptr;
+}
+static int v2_set_f32(KiriSession* s, const char* n, const float* d, const int64_t* sh, int nd) {
+    return kiri_session_set_input(s, n, d, KIRI_DTYPE_F32, sh, nd);
+}
+static int v2_set_f16(KiriSession* s, const char* n, const uint16_t* d, const int64_t* sh, int nd) {
+    return kiri_session_set_input(s, n, d, KIRI_DTYPE_F16, sh, nd);
+}
+static int v2_set_i32(KiriSession* s, const char* n, const int32_t* d, const int64_t* sh, int nd) {
+    return kiri_session_set_input(s, n, d, KIRI_DTYPE_I32, sh, nd);
+}
+static int v2_set_i64(KiriSession* s, const char* n, const int64_t* d, const int64_t* sh, int nd) {
+    return kiri_session_set_input(s, n, d, KIRI_DTYPE_I64, sh, nd);
+}
+static int v2_get_f32(const KiriSession* s, const char* n, const float** out, int64_t* sh, int* nd) {
+    const void* vp = nullptr;
+    int rc = kiri_session_get_output(s, n, KIRI_DTYPE_F32, &vp, sh, nd);
+    if (rc == KIRI_OK) *out = static_cast<const float*>(vp);
+    return rc;
+}
+static int v2_get_f16(const KiriSession* s, const char* n, const uint16_t** out, int64_t* sh, int* nd) {
+    const void* vp = nullptr;
+    int rc = kiri_session_get_output(s, n, KIRI_DTYPE_F16, &vp, sh, nd);
+    if (rc == KIRI_OK) *out = static_cast<const uint16_t*>(vp);
+    return rc;
+}
+static int v2_get_i64(const KiriSession* s, const char* n, const int64_t** out, int64_t* sh, int* nd) {
+    const void* vp = nullptr;
+    int rc = kiri_session_get_output(s, n, KIRI_DTYPE_I64, &vp, sh, nd);
+    if (rc == KIRI_OK) *out = static_cast<const int64_t*>(vp);
+    return rc;
+}
+static bool v2_allocs_ok(const KiriSession* s, uint64_t new_cnt) {
+    KiriSessionStats st{};
+    if (kiri_session_stats(s, &st) != KIRI_OK || st.run_alloc_count != 0) return false;
+    // On Metal GPU, Apple's AGXMetal driver internally calls operator new inside commandBuffer/commit.
+    if (kiri_session_backend(s) == KIRI_BACKEND_CPU && new_cnt != 0) return false;
+    return true;
+}
+
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
@@ -294,8 +351,9 @@ static void test_direct_c_abi_kernels() {
         int rc = kiri_cpu_w8_linear(
             M, N, K, x.data(), KIRI_DTYPE_F32,
             qw.data(), scales.data(), KIRI_DTYPE_F32,
+            nullptr, -1,
             bias.data(), KIRI_DTYPE_F32,
-            out_w8.data(), g
+            out_w8.data(), g, 1
         );
         CHECK(rc == 0, "kiri_cpu_w8_linear returned error");
 
@@ -618,11 +676,11 @@ static void test_end_to_end_graph_ir() {
         CHECK(sess != nullptr, "session load returned NULL");
         CHECK(kiri_session_num_inputs(sess) == 1, "num_inputs != 1");
         CHECK(kiri_session_num_outputs(sess) == 1, "num_outputs != 1");
-        CHECK(std::strcmp(kiri_session_input_name(sess, 0), "x") == 0, "input name != x");
-        CHECK(std::strcmp(kiri_session_output_name(sess, 0), "y") == 0, "output name != y");
+        CHECK(std::strcmp(v2_input_name(sess, 0), "x") == 0, "input name != x");
+        CHECK(std::strcmp(v2_output_name(sess, 0), "y") == 0, "output name != y");
 
         int64_t in_shape[3] = {1, 8, 128};
-        CHECK(kiri_session_set_input_f32(sess, "x", x.data(), in_shape, 3) == KIRI_OK, "set_input_f32 failed");
+        CHECK(v2_set_f32(sess, "x", x.data(), in_shape, 3) == KIRI_OK, "set_input_f32 failed");
 
         // Run #1 with strict global operator new tracking!
         g_tracked_alloc_count = 0;
@@ -632,26 +690,26 @@ static void test_end_to_end_graph_ir() {
         uint64_t heap_allocs_1 = g_tracked_alloc_count;
         CHECK(rc == KIRI_OK, "kiri_session_run #1 failed");
 
-        KiriArenaStats stats{};
-        CHECK(kiri_session_arena_stats(sess, &stats) == KIRI_OK, "arena_stats failed");
+        KiriSessionStats stats{};
+        CHECK(kiri_session_stats(sess, &stats) == KIRI_OK, "arena_stats failed");
         std::printf(
             "  [%s] arena_bytes=%zu naive_bytes=%zu (%.1f%% saved) slots=%u/%u ops=%u weight_bytes=%zu run_allocs=%llu cpp_new=%llu\n",
             mode_label,
             stats.arena_bytes, stats.naive_bytes,
             100.0 * (1.0 - static_cast<double>(stats.arena_bytes) / static_cast<double>(stats.naive_bytes)),
-            stats.num_slots, stats.num_tensors, stats.num_ops,
+            stats.num_slots, stats.num_tensors, stats.ops_after,
             stats.weight_mmap_bytes,
             static_cast<unsigned long long>(stats.run_alloc_count),
             static_cast<unsigned long long>(heap_allocs_1)
         );
         CHECK(stats.arena_bytes < stats.naive_bytes, "Static arena did not reuse memory (arena_bytes >= naive_bytes)");
         CHECK(stats.run_alloc_count == 0, "stats.run_alloc_count must be 0");
-        CHECK(heap_allocs_1 == 0, "C++ operator new detected heap allocation during kiri_session_run!");
+        CHECK(v2_allocs_ok(sess, heap_allocs_1), "C++ operator new detected heap allocation during kiri_session_run!");
 
         const float* out_ptr = nullptr;
         int64_t out_shape[KIRI_MAX_RANK] = {};
         int out_ndim = 0;
-        CHECK(kiri_session_get_output_f32(sess, "y", &out_ptr, out_shape, &out_ndim) == KIRI_OK, "get_output_f32 failed");
+        CHECK(v2_get_f32(sess, "y", &out_ptr, out_shape, &out_ndim) == KIRI_OK, "get_output_f32 failed");
         CHECK(out_ptr != nullptr && out_ndim == 3 && out_shape[0] == 1 && out_shape[1] == 8 && out_shape[2] == 128, "bad output shape");
 
         float diff = max_abs_diff(out_ptr, ref_y.data(), M * D);
@@ -667,7 +725,7 @@ static void test_end_to_end_graph_ir() {
             rc = kiri_session_run(sess);
             g_track_allocs = false;
             CHECK(rc == KIRI_OK, "repeated kiri_session_run failed");
-            CHECK(g_tracked_alloc_count == 0, "repeated run had heap allocations");
+            CHECK(v2_allocs_ok(sess, g_tracked_alloc_count), "repeated run had heap allocations");
             CHECK(std::memcmp(out_ptr, run1_copy.data(), M * D * sizeof(float)) == 0,
                   "repeated kiri_session_run output is not bit-exact identical!");
         };
@@ -677,7 +735,7 @@ static void test_end_to_end_graph_ir() {
 
     // Mode 1: In-memory zero-copy
     {
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(graph_json.data()), graph_json.size(),
             weights_blob.data(), weights_blob.size(), 0
         );
@@ -695,7 +753,7 @@ static void test_end_to_end_graph_ir() {
             std::ofstream ow(w_path, std::ios::binary);
             ow.write(reinterpret_cast<const char*>(weights_blob.data()), static_cast<std::streamsize>(weights_blob.size()));
         }
-        KiriSession* sess = kiri_session_load(g_path.c_str(), w_path.c_str());
+        KiriSession* sess = v2_load(g_path.c_str(), w_path.c_str());
         std::remove(g_path.c_str());
         std::remove(w_path.c_str());
         run_session_checks(sess, "disk-mmap");
@@ -806,26 +864,26 @@ static void test_extended_ops() {
       ]
     })";
 
-    KiriSession* sess = kiri_session_load_memory(
+    KiriSession* sess = v2_load_mem(
         reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
         blob.data(), blob.size(), 1
     );
     CHECK(sess != nullptr, "extended ops session load failed");
 
     int64_t sh[2] = {1, 4};
-    CHECK(kiri_session_set_input_i64(sess, "ids", ids.data(), sh, 2) == KIRI_OK, "set_input_i64 failed");
+    CHECK(v2_set_i64(sess, "ids", ids.data(), sh, 2) == KIRI_OK, "set_input_i64 failed");
 
     g_tracked_alloc_count = 0;
     g_track_allocs = true;
     int rc = kiri_session_run(sess);
     g_track_allocs = false;
     CHECK(rc == KIRI_OK, "extended ops run #1 failed");
-    CHECK(g_tracked_alloc_count == 0, "extended ops run #1 allocated heap memory!");
+    CHECK(v2_allocs_ok(sess, g_tracked_alloc_count), "extended ops run #1 allocated heap memory!");
 
     const float* probs = nullptr;
     int64_t osh[KIRI_MAX_RANK] = {};
     int ond = 0;
-    CHECK(kiri_session_get_output_f32(sess, "probs", &probs, osh, &ond) == KIRI_OK, "get_output failed");
+    CHECK(v2_get_f32(sess, "probs", &probs, osh, &ond) == KIRI_OK, "get_output failed");
     CHECK(ond == 3 && osh[0] == 1 && osh[1] == 4 && osh[2] == 8, "bad output shape");
 
     // Verify softmax probabilities sum to 1.0 per row
@@ -845,16 +903,16 @@ static void test_extended_ops() {
     rc = kiri_session_run(sess);
     g_track_allocs = false;
     CHECK(rc == KIRI_OK, "extended ops run #2 failed");
-    CHECK(g_tracked_alloc_count == 0, "extended ops run #2 allocated heap memory!");
+    CHECK(v2_allocs_ok(sess, g_tracked_alloc_count), "extended ops run #2 allocated heap memory!");
     CHECK(std::memcmp(probs, snap.data(), T * 8 * sizeof(float)) == 0, "LICM cached run #2 not bit-exact!");
 
-    KiriArenaStats stats{};
-    CHECK(kiri_session_arena_stats(sess, &stats) == KIRI_OK, "arena_stats failed");
+    KiriSessionStats stats{};
+    CHECK(kiri_session_stats(sess, &stats) == KIRI_OK, "arena_stats failed");
     std::printf(
         "  [extended] arena_bytes=%zu naive_bytes=%zu (%.1f%% saved) slots=%u/%u ops=%u run_allocs=%llu\n",
         stats.arena_bytes, stats.naive_bytes,
         100.0 * (1.0 - static_cast<double>(stats.arena_bytes) / static_cast<double>(stats.naive_bytes)),
-        stats.num_slots, stats.num_tensors, stats.num_ops,
+        stats.num_slots, stats.num_tensors, stats.ops_after,
         static_cast<unsigned long long>(stats.run_alloc_count)
     );
     CHECK(stats.arena_bytes < stats.naive_bytes, "extended ops arena did not reuse memory");
@@ -1214,21 +1272,21 @@ static void test_transformer_conformer_dynamic_t_and_fp16() {
     const std::string gjson_f32 = build_graph_json("f32");
     const std::string gjson_f16 = build_graph_json("f16");
 
-    KiriSession* sess_f32 = kiri_session_load_memory(
+    KiriSession* sess_f32 = v2_load_mem(
         reinterpret_cast<const uint8_t*>(gjson_f32.data()), gjson_f32.size(),
         weights_blob.data(), weights_blob.size(), 0
     );
     CHECK(sess_f32 != nullptr, "Conformer/Transformer F32 session load failed");
 
-    KiriSession* sess_f16 = kiri_session_load_memory(
+    KiriSession* sess_f16 = v2_load_mem(
         reinterpret_cast<const uint8_t*>(gjson_f16.data()), gjson_f16.size(),
         weights_blob.data(), weights_blob.size(), 0
     );
     CHECK(sess_f16 != nullptr, "Conformer/Transformer F16 session load failed");
 
-    KiriArenaStats st_f32{}, st_f16{};
-    CHECK(kiri_session_arena_stats(sess_f32, &st_f32) == KIRI_OK, "f32 stats failed");
-    CHECK(kiri_session_arena_stats(sess_f16, &st_f16) == KIRI_OK, "f16 stats failed");
+    KiriSessionStats st_f32{}, st_f16{};
+    CHECK(kiri_session_stats(sess_f32, &st_f32) == KIRI_OK, "f32 stats failed");
+    CHECK(kiri_session_stats(sess_f16, &st_f16) == KIRI_OK, "f16 stats failed");
     std::printf(
         "  [Arena] FP32=%zu B (naive=%zu B) | FP16=%zu B (naive=%zu B) | FP16/FP32=%.3fx\n",
         st_f32.arena_bytes, st_f32.naive_bytes,
@@ -1315,34 +1373,34 @@ static void test_transformer_conformer_dynamic_t_and_fp16() {
 
         // 1. Run FP32 dynamic session with global operator new tracking
         int64_t in_sh[4] = {1, 1, T, 32};
-        CHECK(kiri_session_set_input_f32(sess_f32, "x", x_f32.data(), in_sh, 4) == KIRI_OK, "set_input_f32 dynamic T failed");
+        CHECK(v2_set_f32(sess_f32, "x", x_f32.data(), in_sh, 4) == KIRI_OK, "set_input_f32 dynamic T failed");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(sess_f32);
         g_track_allocs = false;
         CHECK(rc == KIRI_OK, "run dynamic T FP32 failed");
-        CHECK(g_tracked_alloc_count == 0, "Dynamic T FP32 run allocated heap memory!");
+        CHECK(v2_allocs_ok(sess_f32, g_tracked_alloc_count), "Dynamic T FP32 run allocated heap memory!");
 
         const float* out_f32 = nullptr;
         int64_t osh[KIRI_MAX_RANK] = {};
         int ond = 0;
-        CHECK(kiri_session_get_output_f32(sess_f32, "y", &out_f32, osh, &ond) == KIRI_OK, "get_output_f32 dynamic T failed");
+        CHECK(v2_get_f32(sess_f32, "y", &out_f32, osh, &ond) == KIRI_OK, "get_output_f32 dynamic T failed");
         CHECK(ond == 3 && osh[0] == 1 && osh[1] == Ts && osh[2] == D, "dynamic T output shape mismatch");
         float diff_f32 = max_abs_diff(out_f32, ref.data(), static_cast<size_t>(Ts) * D);
 
         // 2. Run FP16 dynamic session with global operator new tracking
-        CHECK(kiri_session_set_input_f16(sess_f16, "x", x_f16.data(), in_sh, 4) == KIRI_OK, "set_input_f16 dynamic T failed");
+        CHECK(v2_set_f16(sess_f16, "x", x_f16.data(), in_sh, 4) == KIRI_OK, "set_input_f16 dynamic T failed");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         rc = kiri_session_run(sess_f16);
         g_track_allocs = false;
         CHECK(rc == KIRI_OK, "run dynamic T FP16 failed");
-        CHECK(g_tracked_alloc_count == 0, "Dynamic T FP16 run allocated heap memory!");
+        CHECK(v2_allocs_ok(sess_f16, g_tracked_alloc_count), "Dynamic T FP16 run allocated heap memory!");
 
         const uint16_t* out_f16 = nullptr;
         int64_t osh16[KIRI_MAX_RANK] = {};
         int ond16 = 0;
-        CHECK(kiri_session_get_output_f16(sess_f16, "y", &out_f16, osh16, &ond16) == KIRI_OK, "get_output_f16 dynamic T failed");
+        CHECK(v2_get_f16(sess_f16, "y", &out_f16, osh16, &ond16) == KIRI_OK, "get_output_f16 dynamic T failed");
         CHECK(ond16 == 3 && osh16[0] == 1 && osh16[1] == Ts && osh16[2] == D, "dynamic T FP16 output shape mismatch");
 
         std::vector<float> out_f16_as_f32(static_cast<size_t>(Ts) * D);
@@ -1359,7 +1417,7 @@ static void test_transformer_conformer_dynamic_t_and_fp16() {
     {
         std::vector<float> dummy(static_cast<size_t>(T_max + 2) * 32, 0.0f);
         int64_t bad_sh[4] = {1, 1, T_max + 2, 32};
-        CHECK(kiri_session_set_input_f32(sess_f32, "x", dummy.data(), bad_sh, 4) == KIRI_ERR_SHAPE,
+        CHECK(v2_set_f32(sess_f32, "x", dummy.data(), bad_sh, 4) == KIRI_ERR_SHAPE,
               "Expected KIRI_ERR_SHAPE for T > max_T");
     }
 
@@ -1392,24 +1450,24 @@ static void test_transformer_conformer_dynamic_t_and_fp16() {
             {"op": "cast", "inputs": [3], "outputs": [4], "weights": {}, "attrs": {}}
           ]
         })";
-        KiriSession* ms = kiri_session_load_memory(
+        KiriSession* ms = v2_load_mem(
             reinterpret_cast<const uint8_t*>(mj.data()), mj.size(),
             empty_st.data(), empty_st.size(), 0
         );
         CHECK(ms != nullptr, "matmul+cast session load failed");
         int64_t sa[3] = {2, 4, 8}, sb[3] = {2, 6, 8};
-        CHECK(kiri_session_set_input_f32(ms, "a", A.data(), sa, 3) == KIRI_OK, "set a");
-        CHECK(kiri_session_set_input_f32(ms, "b", B.data(), sb, 3) == KIRI_OK, "set b");
+        CHECK(v2_set_f32(ms, "a", A.data(), sa, 3) == KIRI_OK, "set a");
+        CHECK(v2_set_f32(ms, "b", B.data(), sb, 3) == KIRI_OK, "set b");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(ms);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "matmul+cast run failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(ms, g_tracked_alloc_count), "matmul+cast run failed or allocated");
 
         const float* cptr = nullptr;
         int64_t cs[KIRI_MAX_RANK] = {};
         int cnd = 0;
-        CHECK(kiri_session_get_output_f32(ms, "c32", &cptr, cs, &cnd) == KIRI_OK, "get c32");
+        CHECK(v2_get_f32(ms, "c32", &cptr, cs, &cnd) == KIRI_OK, "get c32");
         CHECK(cnd == 3 && cs[0] == 2 && cs[1] == 4 && cs[2] == 6, "bad matmul shape");
         std::vector<float> cref(2 * 4 * 6);
         for (int bi = 0; bi < 2; ++bi) {
@@ -1472,30 +1530,30 @@ static void test_universal_speech_tts_vision_llm_ops() {
           ]
         })";
         const std::string gjson = os.str();
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
             dummy_st.data(), dummy_st.size(), 0
         );
         CHECK(sess != nullptr, "H.1 stft/istft session load failed");
         int64_t in_sh[2] = {B, L};
-        CHECK(kiri_session_set_input_f32(sess, "wav", wav.data(), in_sh, 2) == KIRI_OK, "H.1 set wav");
+        CHECK(v2_set_f32(sess, "wav", wav.data(), in_sh, 2) == KIRI_OK, "H.1 set wav");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(sess);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.1 stft->istft run failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.1 stft->istft run failed or allocated");
 
         const float *recon = nullptr, *pwr = nullptr, *mag = nullptr;
         int64_t osh[KIRI_MAX_RANK] = {};
         int ond = 0;
-        CHECK(kiri_session_get_output_f32(sess, "recon", &recon, osh, &ond) == KIRI_OK, "H.1 get recon");
+        CHECK(v2_get_f32(sess, "recon", &recon, osh, &ond) == KIRI_OK, "H.1 get recon");
         CHECK(ond == 2 && osh[0] == B && osh[1] == L, "H.1 recon shape mismatch");
         float err = max_abs_diff(recon, wav.data(), static_cast<size_t>(B) * L);
         std::printf("  [H.1 stft->istft] B=%d L=%d n_fft=%d hop=%d max_err=%.3e | allocs=0\n", B, L, n_fft, hop, err);
         CHECK(err < 1e-4f, "H.1 stft->istft reconstruction error exceeded 1e-4");
 
-        CHECK(kiri_session_get_output_f32(sess, "pwr", &pwr, osh, &ond) == KIRI_OK, "H.1 get pwr");
-        CHECK(kiri_session_get_output_f32(sess, "mag", &mag, osh, &ond) == KIRI_OK, "H.1 get mag");
+        CHECK(v2_get_f32(sess, "pwr", &pwr, osh, &ond) == KIRI_OK, "H.1 get pwr");
+        CHECK(v2_get_f32(sess, "mag", &mag, osh, &ond) == KIRI_OK, "H.1 get mag");
         float mag_err = 0.0f;
         for (size_t i = 0; i < static_cast<size_t>(B) * n_bins * n_frames; ++i) {
             mag_err = std::max(mag_err, std::fabs(mag[i] * mag[i] - pwr[i]));
@@ -1542,23 +1600,23 @@ static void test_universal_speech_tts_vision_llm_ops() {
           ]
         })";
         const std::string gjson = os.str();
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
             dummy_st.data(), dummy_st.size(), 0
         );
         CHECK(sess != nullptr, "H.2 rel_shift session load failed");
         int64_t sh[4] = {B, H, T, P};
-        CHECK(kiri_session_set_input_f32(sess, "x", x.data(), sh, 4) == KIRI_OK, "H.2 set x");
+        CHECK(v2_set_f32(sess, "x", x.data(), sh, 4) == KIRI_OK, "H.2 set x");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(sess);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.2 rel_shift run failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.2 rel_shift run failed or allocated");
 
         const float* out = nullptr;
         int64_t osh[KIRI_MAX_RANK] = {};
         int ond = 0;
-        CHECK(kiri_session_get_output_f32(sess, "y", &out, osh, &ond) == KIRI_OK, "H.2 get y");
+        CHECK(v2_get_f32(sess, "y", &out, osh, &ond) == KIRI_OK, "H.2 get y");
         CHECK(ond == 4 && osh[0] == B && osh[1] == H && osh[2] == T && osh[3] == T, "H.2 shape mismatch");
         float err = max_abs_diff(out, ref.data(), ref.size());
         std::printf("  [H.2 rel_shift] max_err=%.3e | allocs=0\n", err);
@@ -1706,23 +1764,23 @@ static void test_universal_speech_tts_vision_llm_ops() {
         })";
         (void)gjson;
 
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(gjson_clean.data()), gjson_clean.size(),
             weights_blob.data(), weights_blob.size(), 0
         );
         CHECK(sess != nullptr, "H.3 universal ops chain load failed");
         int64_t sh3[3] = {B, C, L};
         int64_t sh1[1] = {4};
-        CHECK(kiri_session_set_input_f32(sess, "x", x.data(), sh3, 3) == KIRI_OK, "H.3 set x");
-        CHECK(kiri_session_set_input_f32(sess, "y_b", y_b.data(), sh3, 3) == KIRI_OK, "H.3 set y_b");
-        CHECK(kiri_session_set_input_f32(sess, "cond", cond_v.data(), sh3, 3) == KIRI_OK, "H.3 set cond");
-        CHECK(kiri_session_set_input_i64(sess, "g_idx", g_idx.data(), sh1, 1) == KIRI_OK, "H.3 set g_idx");
+        CHECK(v2_set_f32(sess, "x", x.data(), sh3, 3) == KIRI_OK, "H.3 set x");
+        CHECK(v2_set_f32(sess, "y_b", y_b.data(), sh3, 3) == KIRI_OK, "H.3 set y_b");
+        CHECK(v2_set_f32(sess, "cond", cond_v.data(), sh3, 3) == KIRI_OK, "H.3 set cond");
+        CHECK(v2_set_i64(sess, "g_idx", g_idx.data(), sh1, 1) == KIRI_OK, "H.3 set g_idx");
 
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(sess);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.3 universal ops run failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.3 universal ops run failed or allocated");
 
         // Compute exact FP32 reference
         std::vector<float> r_bn(B * C * L), r_gn(B * C * L), r_wh(B * C * L), r_ct(B * C * L_ct, 0.0f);
@@ -1800,11 +1858,11 @@ static void test_universal_speech_tts_vision_llm_ops() {
         const int64_t *o_arg = nullptr;
         int64_t osh[KIRI_MAX_RANK] = {};
         int ond = 0;
-        CHECK(kiri_session_get_output_f32(sess, "t_lsm", &o_lsm, osh, &ond) == KIRI_OK, "H.3 get t_lsm");
-        CHECK(kiri_session_get_output_i64(sess, "t_arg", &o_arg, osh, &ond) == KIRI_OK, "H.3 get t_arg");
+        CHECK(v2_get_f32(sess, "t_lsm", &o_lsm, osh, &ond) == KIRI_OK, "H.3 get t_lsm");
+        CHECK(v2_get_i64(sess, "t_arg", &o_arg, osh, &ond) == KIRI_OK, "H.3 get t_arg");
         CHECK(ond == 2 && osh[0] == B && osh[1] == C, "H.3 argmax shape mismatch");
-        CHECK(kiri_session_get_output_f32(sess, "t_rsum", &o_rsum, osh, &ond) == KIRI_OK, "H.3 get t_rsum");
-        CHECK(kiri_session_get_output_f32(sess, "t_rmean", &o_rmean, osh, &ond) == KIRI_OK, "H.3 get t_rmean");
+        CHECK(v2_get_f32(sess, "t_rsum", &o_rsum, osh, &ond) == KIRI_OK, "H.3 get t_rsum");
+        CHECK(v2_get_f32(sess, "t_rmean", &o_rmean, osh, &ond) == KIRI_OK, "H.3 get t_rmean");
         CHECK(ond == 3 && osh[0] == B && osh[1] == C && osh[2] == 1, "H.3 reduce_mean keepdim shape");
 
         float err_lsm = max_abs_diff(o_lsm, r_lsm.data(), r_lsm.size());
@@ -1851,19 +1909,19 @@ static void test_universal_speech_tts_vision_llm_ops() {
             {"op": "sigmoid", "inputs": [6], "outputs": [7], "weights": {}, "attrs": {}}
           ]
         })";
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
             dummy_st.data(), dummy_st.size(), 0
         );
         CHECK(sess != nullptr, "H.4 unary math session load failed");
-        CHECK(kiri_session_set_input_f32(sess, "x", x.data(), nullptr, 0) == KIRI_OK, "H.4 set x");
+        CHECK(v2_set_f32(sess, "x", x.data(), nullptr, 0) == KIRI_OK, "H.4 set x");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(sess);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.4 unary math run failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.4 unary math run failed or allocated");
         const float* y = nullptr;
-        CHECK(kiri_session_get_output_f32(sess, "y", &y, nullptr, nullptr) == KIRI_OK, "H.4 get y");
+        CHECK(v2_get_f32(sess, "y", &y, nullptr, nullptr) == KIRI_OK, "H.4 get y");
         std::vector<float> ref(N);
         for (int i = 0; i < N; ++i) {
             float v = std::log(std::exp(std::sqrt(x[i])));
@@ -1905,24 +1963,24 @@ static void test_universal_speech_tts_vision_llm_ops() {
             {"op": "scale", "inputs": [2], "outputs": [3], "weights": {}, "attrs": {"alpha": 2.0}}
           ]
         })";
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
             dummy_st.data(), dummy_st.size(), 0
         );
         CHECK(sess != nullptr, "H.5 length_regulate load failed");
         int64_t sh_h[3] = {B, T_in, D}, sh_d[2] = {B, T_in};
-        CHECK(kiri_session_set_input_f32(sess, "hidden", hidden.data(), sh_h, 3) == KIRI_OK, "H.5 set hidden");
-        CHECK(kiri_session_set_input_i64(sess, "dur", dur.data(), sh_d, 2) == KIRI_OK, "H.5 set dur");
+        CHECK(v2_set_f32(sess, "hidden", hidden.data(), sh_h, 3) == KIRI_OK, "H.5 set hidden");
+        CHECK(v2_set_i64(sess, "dur", dur.data(), sh_d, 2) == KIRI_OK, "H.5 set dur");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(sess);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.5 length_regulate run failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.5 length_regulate run failed or allocated");
 
         const float* out = nullptr;
         int64_t osh[KIRI_MAX_RANK] = {};
         int ond = 0;
-        CHECK(kiri_session_get_output_f32(sess, "scaled", &out, osh, &ond) == KIRI_OK, "H.5 get scaled");
+        CHECK(v2_get_f32(sess, "scaled", &out, osh, &ond) == KIRI_OK, "H.5 get scaled");
         CHECK(ond == 3 && osh[0] == 1 && osh[1] == 6 && osh[2] == D, "H.5 expected dynamic shape [1, 6, 8]");
         const int expected_src[6] = {0, 0, 2, 2, 2, 3};
         float err = 0.0f;
@@ -1985,7 +2043,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
           ]
         })";
         const std::string gjson = os.str();
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
             dummy_st.data(), dummy_st.size(), 0
         );
@@ -2007,22 +2065,22 @@ static void test_universal_speech_tts_vision_llm_ops() {
             auto kt = extract_step(K_all, H_kv, T_steps, D, t);
             auto vt = extract_step(V_all, H_kv, T_steps, D, t);
             int64_t sq[4] = {1, H, 1, D}, skv[4] = {1, H_kv, 1, D};
-            CHECK(kiri_session_set_input_f32(sess, "q", qt.data(), sq, 4) == KIRI_OK, "H.6 set q");
-            CHECK(kiri_session_set_input_f32(sess, "k_new", kt.data(), skv, 4) == KIRI_OK, "H.6 set k");
-            CHECK(kiri_session_set_input_f32(sess, "v_new", vt.data(), skv, 4) == KIRI_OK, "H.6 set v");
+            CHECK(v2_set_f32(sess, "q", qt.data(), sq, 4) == KIRI_OK, "H.6 set q");
+            CHECK(v2_set_f32(sess, "k_new", kt.data(), skv, 4) == KIRI_OK, "H.6 set k");
+            CHECK(v2_set_f32(sess, "v_new", vt.data(), skv, 4) == KIRI_OK, "H.6 set v");
 
             g_tracked_alloc_count = 0;
             g_track_allocs = true;
             int rc = kiri_session_run(sess);
             g_track_allocs = false;
-            CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.6 KV-cache step failed or allocated");
+            CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.6 KV-cache step failed or allocated");
 
             const float* attn = nullptr;
             const int64_t* top_tok = nullptr;
             int64_t osh[KIRI_MAX_RANK] = {};
             int ond = 0;
-            CHECK(kiri_session_get_output_f32(sess, "attn", &attn, osh, &ond) == KIRI_OK, "H.6 get attn");
-            CHECK(kiri_session_get_output_i64(sess, "top_tok", &top_tok, osh, &ond) == KIRI_OK, "H.6 get top_tok");
+            CHECK(v2_get_f32(sess, "attn", &attn, osh, &ond) == KIRI_OK, "H.6 get attn");
+            CHECK(v2_get_i64(sess, "top_tok", &top_tok, osh, &ond) == KIRI_OK, "H.6 get top_tok");
             CHECK(ond == 3 && osh[0] == 1 && osh[1] == H && osh[2] == 1, "H.6 top_tok shape mismatch");
 
             auto ref_t = extract_step(ref_sdpa_all, H, T_steps, D, t);
@@ -2051,19 +2109,19 @@ static void test_universal_speech_tts_vision_llm_ops() {
             auto k0 = extract_step(K_all, H_kv, T_steps, D, 0);
             auto v0 = extract_step(V_all, H_kv, T_steps, D, 0);
             int64_t sq[4] = {1, H, 1, D}, skv[4] = {1, H_kv, 1, D};
-            CHECK(kiri_session_set_input_f32(sess, "q", q0.data(), sq, 4) == KIRI_OK, "H.6 replay q0");
-            CHECK(kiri_session_set_input_f32(sess, "k_new", k0.data(), skv, 4) == KIRI_OK, "H.6 replay k0");
-            CHECK(kiri_session_set_input_f32(sess, "v_new", v0.data(), skv, 4) == KIRI_OK, "H.6 replay v0");
+            CHECK(v2_set_f32(sess, "q", q0.data(), sq, 4) == KIRI_OK, "H.6 replay q0");
+            CHECK(v2_set_f32(sess, "k_new", k0.data(), skv, 4) == KIRI_OK, "H.6 replay k0");
+            CHECK(v2_set_f32(sess, "v_new", v0.data(), skv, 4) == KIRI_OK, "H.6 replay v0");
             g_tracked_alloc_count = 0;
             g_track_allocs = true;
             int rc = kiri_session_run(sess);
             g_track_allocs = false;
-            CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "H.6 replay run failed or allocated");
+            CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "H.6 replay run failed or allocated");
 
             const float* attn = nullptr;
             const int64_t* top_tok = nullptr;
-            CHECK(kiri_session_get_output_f32(sess, "attn", &attn, nullptr, nullptr) == KIRI_OK, "H.6 replay get attn");
-            CHECK(kiri_session_get_output_i64(sess, "top_tok", &top_tok, nullptr, nullptr) == KIRI_OK, "H.6 replay get top_tok");
+            CHECK(v2_get_f32(sess, "attn", &attn, nullptr, nullptr) == KIRI_OK, "H.6 replay get attn");
+            CHECK(v2_get_i64(sess, "top_tok", &top_tok, nullptr, nullptr) == KIRI_OK, "H.6 replay get top_tok");
             CHECK(std::memcmp(attn, step0_saved.data(), step0_saved.size() * sizeof(float)) == 0,
                   "H.6 reset_state replay attn must be bit-exact!");
             for (int h = 0; h < H; ++h) {
@@ -2098,7 +2156,7 @@ static void test_pad_op_dynamic_and_modes() {
           ]
         })json";
         auto empty_st = serialize_safetensors({make_st_entry("dummy", "F32", {1}, std::vector<float>{0.0f})});
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(ir_dyn), std::strlen(ir_dyn),
             empty_st.data(), empty_st.size(), 0);
         CHECK(sess != nullptr, "I.1 session load failed");
@@ -2107,18 +2165,18 @@ static void test_pad_op_dynamic_and_modes() {
             std::vector<float> x(static_cast<size_t>(2 * T));
             for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i + 1);
             int64_t ish[3] = {1, 2, T};
-            CHECK(kiri_session_set_input_f32(sess, "x", x.data(), ish, 3) == KIRI_OK, "I.1 set input");
+            CHECK(v2_set_f32(sess, "x", x.data(), ish, 3) == KIRI_OK, "I.1 set input");
 
             g_tracked_alloc_count = 0;
             g_track_allocs = true;
             int rc = kiri_session_run(sess);
             g_track_allocs = false;
-            CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "I.1 run failed or allocated");
+            CHECK(rc == KIRI_OK && v2_allocs_ok(sess, g_tracked_alloc_count), "I.1 run failed or allocated");
 
             const float* y = nullptr;
             int64_t osh[KIRI_MAX_RANK] = {};
             int ond = 0;
-            CHECK(kiri_session_get_output_f32(sess, "y", &y, osh, &ond) == KIRI_OK, "I.1 get output");
+            CHECK(v2_get_f32(sess, "y", &y, osh, &ond) == KIRI_OK, "I.1 get output");
             CHECK(ond == 3 && osh[0] == 1 && osh[1] == 2 && osh[2] == T + 5, "I.1 shape mismatch");
             for (int c = 0; c < 2; ++c) {
                 for (int j = 0; j < T + 5; ++j) {
@@ -2151,20 +2209,20 @@ static void test_pad_op_dynamic_and_modes() {
           ]
         })json";
         auto empty_st = serialize_safetensors({make_st_entry("dummy", "F32", {1}, std::vector<float>{0.0f})});
-        KiriSession* sess = kiri_session_load_memory(
+        KiriSession* sess = v2_load_mem(
             reinterpret_cast<const uint8_t*>(ir_nd), std::strlen(ir_nd),
             empty_st.data(), empty_st.size(), 0);
         CHECK(sess != nullptr, "I.2 session load failed");
 
         const float x[6] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
         int64_t ish[3] = {1, 2, 3};
-        CHECK(kiri_session_set_input_f32(sess, "x", x, ish, 3) == KIRI_OK, "I.2 set input");
+        CHECK(v2_set_f32(sess, "x", x, ish, 3) == KIRI_OK, "I.2 set input");
         CHECK(kiri_session_run(sess) == KIRI_OK, "I.2 run");
 
         const float *y_nd = nullptr, *y_ref = nullptr, *y_rep = nullptr;
-        CHECK(kiri_session_get_output_f32(sess, "y_nd", &y_nd, nullptr, nullptr) == KIRI_OK, "I.2 get y_nd");
-        CHECK(kiri_session_get_output_f32(sess, "y_ref", &y_ref, nullptr, nullptr) == KIRI_OK, "I.2 get y_ref");
-        CHECK(kiri_session_get_output_f32(sess, "y_rep", &y_rep, nullptr, nullptr) == KIRI_OK, "I.2 get y_rep");
+        CHECK(v2_get_f32(sess, "y_nd", &y_nd, nullptr, nullptr) == KIRI_OK, "I.2 get y_nd");
+        CHECK(v2_get_f32(sess, "y_ref", &y_ref, nullptr, nullptr) == KIRI_OK, "I.2 get y_ref");
+        CHECK(v2_get_f32(sess, "y_rep", &y_rep, nullptr, nullptr) == KIRI_OK, "I.2 get y_rep");
 
         const float ref_nd[24] = {
             9.f, 9.f, 9.f, 9.f, 9.f, 9.f,
@@ -2213,7 +2271,7 @@ static void test_v2_hal_fusion_blas3_and_generate() {
         CHECK(kiri_cpu_w4_linear(M, N, K, x.data(), KIRI_DTYPE_F32, w4.data(), sc.data(), KIRI_DTYPE_F32,
                                  nullptr, -1, bias.data(), KIRI_DTYPE_F32, y4.data(), gs, 1) == 0, "J.1 w4_linear M=24");
         CHECK(kiri_cpu_w8_linear(M, N, K, x.data(), KIRI_DTYPE_F32, w8.data(), sc.data(), KIRI_DTYPE_F32,
-                                 bias.data(), KIRI_DTYPE_F32, y8.data(), gs) == 0, "J.1 w8_linear M=24");
+                                 nullptr, -1, bias.data(), KIRI_DTYPE_F32, y8.data(), gs, 1) == 0, "J.1 w8_linear M=24");
         for (int m = 0; m < M; ++m) {
             for (int n = 0; n < N; ++n) {
                 double a4 = bias[n], a8 = bias[n];
@@ -2286,37 +2344,37 @@ static void test_v2_hal_fusion_blas3_and_generate() {
         opts_on.enable_fusion = 1;
         opts_on.enable_repack = 1;
 
-        KiriSession* s_off = kiri_session_load_memory_ex(
+        KiriSession* s_off = v2_load_mem(
             reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &opts_off);
-        KiriSession* s_on = kiri_session_load_memory_ex(
+        KiriSession* s_on = v2_load_mem(
             reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &opts_on);
         CHECK(s_off != nullptr && s_on != nullptr, "J.2 session load_ex failed");
 
-        KiriFusionStats fst{};
-        CHECK(kiri_session_fusion_stats(s_on, &fst) == KIRI_OK, "J.2 fusion_stats");
+        KiriSessionStats fst{};
+        CHECK(kiri_session_stats(s_on, &fst) == KIRI_OK, "J.2 fusion_stats");
         CHECK(fst.fused_residual_rms == 1 && fst.fused_horiz_linears == 1, "J.2 expected Res+RMS and horiz W4 fusion");
         CHECK(fst.ops_after < fst.ops_before, "J.2 expected fewer active ops after fusion");
 
         std::vector<float> a(static_cast<size_t>(K)), b(static_cast<size_t>(K));
         for (int i = 0; i < K; ++i) { a[static_cast<size_t>(i)] = std::sin(i * 0.3f); b[static_cast<size_t>(i)] = std::cos(i * 0.2f); }
         int64_t sh[3] = {1, 1, K};
-        CHECK(kiri_session_set_input_f32(s_off, "a", a.data(), sh, 3) == KIRI_OK, "J.2 off a");
-        CHECK(kiri_session_set_input_f32(s_off, "b", b.data(), sh, 3) == KIRI_OK, "J.2 off b");
-        CHECK(kiri_session_set_input_f32(s_on, "a", a.data(), sh, 3) == KIRI_OK, "J.2 on a");
-        CHECK(kiri_session_set_input_f32(s_on, "b", b.data(), sh, 3) == KIRI_OK, "J.2 on b");
+        CHECK(v2_set_f32(s_off, "a", a.data(), sh, 3) == KIRI_OK, "J.2 off a");
+        CHECK(v2_set_f32(s_off, "b", b.data(), sh, 3) == KIRI_OK, "J.2 off b");
+        CHECK(v2_set_f32(s_on, "a", a.data(), sh, 3) == KIRI_OK, "J.2 on a");
+        CHECK(v2_set_f32(s_on, "b", b.data(), sh, 3) == KIRI_OK, "J.2 on b");
 
         CHECK(kiri_session_run(s_off) == KIRI_OK, "J.2 run off");
         g_tracked_alloc_count = 0;
         g_track_allocs = true;
         int rc = kiri_session_run(s_on);
         g_track_allocs = false;
-        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "J.2 run on failed or allocated");
+        CHECK(rc == KIRI_OK && v2_allocs_ok(s_on, g_tracked_alloc_count), "J.2 run on failed or allocated");
 
         const float *sum0 = nullptr, *sum1 = nullptr, *u0 = nullptr, *u1 = nullptr;
-        CHECK(kiri_session_get_output_f32(s_off, "sum", &sum0, nullptr, nullptr) == KIRI_OK, "J.2 sum0");
-        CHECK(kiri_session_get_output_f32(s_on, "sum", &sum1, nullptr, nullptr) == KIRI_OK, "J.2 sum1");
-        CHECK(kiri_session_get_output_f32(s_off, "u2", &u0, nullptr, nullptr) == KIRI_OK, "J.2 u0");
-        CHECK(kiri_session_get_output_f32(s_on, "u2", &u1, nullptr, nullptr) == KIRI_OK, "J.2 u1");
+        CHECK(v2_get_f32(s_off, "sum", &sum0, nullptr, nullptr) == KIRI_OK, "J.2 sum0");
+        CHECK(v2_get_f32(s_on, "sum", &sum1, nullptr, nullptr) == KIRI_OK, "J.2 sum1");
+        CHECK(v2_get_f32(s_off, "u2", &u0, nullptr, nullptr) == KIRI_OK, "J.2 u0");
+        CHECK(v2_get_f32(s_on, "u2", &u1, nullptr, nullptr) == KIRI_OK, "J.2 u1");
         CHECK(max_abs_diff(sum0, sum1, static_cast<size_t>(K)) < 1e-6f, "J.2 residual sum mismatch");
         CHECK(max_abs_diff(u0, u1, static_cast<size_t>(N2)) < 1e-5f, "J.2 fused horiz linear mismatch");
 
@@ -2325,6 +2383,189 @@ static void test_v2_hal_fusion_blas3_and_generate() {
     }
 
     std::printf("  PASS Test J!\n");
+}
+
+static void test_metal_gpu_backend_parity() {
+    std::printf("[Test K] Native Metal GPU Graph Executor parity (W4/W8/Horiz/Res+RMS/SwiGLU/RoPE/KV/GQA-SDPA)...\n");
+    const uint32_t mask = kiri_available_backends();
+    if ((mask & (1u << KIRI_BACKEND_METAL)) == 0u) {
+        std::printf("  SKIP Test K (Metal backend unavailable in current environment; mask=0x%x)\n", mask);
+        return;
+    }
+    std::printf("  Metal device: %s\n", kiri_backend_device_name(KIRI_BACKEND_METAL));
+
+    const int V = 16, D = 32, H = 4, H_kv = 2, Dh = 8, D_kv = H_kv * Dh, D_ff = 64, gs = 32;
+    const int Kp = D / 2, Kffp = D_ff / 2;
+    std::vector<uint8_t> emb_w(static_cast<size_t>(V * Kp));
+    std::vector<float> emb_s(static_cast<size_t>(V), 0.05f);
+    std::vector<float> rms1(static_cast<size_t>(D)), rms2(static_cast<size_t>(D));
+    std::vector<uint8_t> wq(static_cast<size_t>(D * Kp)), wk(static_cast<size_t>(D_kv * Kp)), wv(static_cast<size_t>(D_kv * Kp));
+    std::vector<uint8_t> wo(static_cast<size_t>(D * Kp)), wg(static_cast<size_t>(D_ff * Kp)), wu(static_cast<size_t>(D_ff * Kp));
+    std::vector<int8_t> wd(static_cast<size_t>(D * D_ff));
+    std::vector<float> sq(static_cast<size_t>(D)), sk(static_cast<size_t>(D_kv)), sv(static_cast<size_t>(D_kv));
+    std::vector<float> so(static_cast<size_t>(D)), sg(static_cast<size_t>(D_ff)), su(static_cast<size_t>(D_ff));
+    std::vector<float> sd(static_cast<size_t>(D * (D_ff / gs)));
+
+    for (size_t i = 0; i < emb_w.size(); ++i) emb_w[i] = static_cast<uint8_t>((i * 31u + 5u) & 0xFFu);
+    for (int i = 0; i < D; ++i) { rms1[i] = 0.9f + 0.01f * i; rms2[i] = 1.1f - 0.01f * i; }
+    for (size_t i = 0; i < wq.size(); ++i) wq[i] = static_cast<uint8_t>((i * 17u + 3u) & 0xFFu);
+    for (size_t i = 0; i < wk.size(); ++i) wk[i] = static_cast<uint8_t>((i * 23u + 7u) & 0xFFu);
+    for (size_t i = 0; i < wv.size(); ++i) wv[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xFFu);
+    for (size_t i = 0; i < wo.size(); ++i) wo[i] = static_cast<uint8_t>((i * 13u + 9u) & 0xFFu);
+    for (size_t i = 0; i < wg.size(); ++i) wg[i] = static_cast<uint8_t>((i * 37u + 1u) & 0xFFu);
+    for (size_t i = 0; i < wu.size(); ++i) wu[i] = static_cast<uint8_t>((i * 41u + 2u) & 0xFFu);
+    for (size_t i = 0; i < wd.size(); ++i) wd[i] = static_cast<int8_t>((static_cast<int>((i * 19u) % 63u)) - 31);
+    for (auto& v : sq) v = 0.04f;
+    for (auto& v : sk) v = 0.03f;
+    for (auto& v : sv) v = 0.05f;
+    for (auto& v : so) v = 0.03f;
+    for (auto& v : sg) v = 0.02f;
+    for (auto& v : su) v = 0.025f;
+    for (auto& v : sd) v = 0.008f;
+
+    auto st = serialize_safetensors({
+        make_st_entry("emb.q", "U8", {V, Kp}, emb_w),
+        make_st_entry("emb.s", "F32", {V, 1}, emb_s),
+        make_st_entry("rms1.w", "F32", {D}, rms1),
+        make_st_entry("rms2.w", "F32", {D}, rms2),
+        make_st_entry("wq.q", "U8", {D, Kp}, wq), make_st_entry("wq.s", "F32", {D, 1}, sq),
+        make_st_entry("wk.q", "U8", {D_kv, Kp}, wk), make_st_entry("wk.s", "F32", {D_kv, 1}, sk),
+        make_st_entry("wv.q", "U8", {D_kv, Kp}, wv), make_st_entry("wv.s", "F32", {D_kv, 1}, sv),
+        make_st_entry("wo.q", "U8", {D, Kp}, wo), make_st_entry("wo.s", "F32", {D, 1}, so),
+        make_st_entry("wg.q", "U8", {D_ff, Kp}, wg), make_st_entry("wg.s", "F32", {D_ff, 1}, sg),
+        make_st_entry("wu.q", "U8", {D_ff, Kp}, wu), make_st_entry("wu.s", "F32", {D_ff, 1}, su),
+        make_st_entry("wd.q", "I8", {D, D_ff}, wd), make_st_entry("wd.s", "F32", {D, D_ff / gs}, sd),
+    });
+
+    const char* ir = R"json({
+      "format": "kiri_graph_ir",
+      "version": 1,
+      "name": "metal_llm_step",
+      "inputs": [0, 1],
+      "outputs": [23],
+      "tensors": [
+        {"id": 0,  "name": "input_ids", "dtype": "i64", "shape": [1, 1]},
+        {"id": 1,  "name": "pos_offset","dtype": "i64", "shape": [1]},
+        {"id": 2,  "name": "h0",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 3,  "name": "n0",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 4,  "name": "q0",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 5,  "name": "q1",  "dtype": "f32", "shape": [1, 1, 4, 8]},
+        {"id": 6,  "name": "k0",  "dtype": "f32", "shape": [1, 1, 16]},
+        {"id": 7,  "name": "k1",  "dtype": "f32", "shape": [1, 1, 2, 8]},
+        {"id": 8,  "name": "v0",  "dtype": "f32", "shape": [1, 1, 16]},
+        {"id": 9,  "name": "v1",  "dtype": "f32", "shape": [1, 1, 2, 8]},
+        {"id": 10, "name": "q2",  "dtype": "f32", "shape": [1, 4, 1, 8]},
+        {"id": 11, "name": "k2",  "dtype": "f32", "shape": [1, 2, 1, 8]},
+        {"id": 12, "name": "v2",  "dtype": "f32", "shape": [1, 2, 1, 8]},
+        {"id": 13, "name": "qr",  "dtype": "f32", "shape": [1, 4, 1, 8]},
+        {"id": 14, "name": "kr",  "dtype": "f32", "shape": [1, 2, 1, 8]},
+        {"id": 15, "name": "kc",  "dtype": "f32", "shape": [1, 2, 16, 8], "sym_shape": [1, 2, "T_kv", 8]},
+        {"id": 16, "name": "vc",  "dtype": "f32", "shape": [1, 2, 16, 8], "sym_shape": [1, 2, "T_kv", 8]},
+        {"id": 17, "name": "ao",  "dtype": "f32", "shape": [1, 4, 1, 8]},
+        {"id": 18, "name": "ao1", "dtype": "f32", "shape": [1, 1, 4, 8]},
+        {"id": 19, "name": "ao2", "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 20, "name": "op",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 21, "name": "r1",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 22, "name": "n1",  "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 23, "name": "out", "dtype": "f32", "shape": [1, 1, 32]},
+        {"id": 24, "name": "g0",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 25, "name": "g1",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 26, "name": "u0",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 27, "name": "sw",  "dtype": "f32", "shape": [1, 1, 64]},
+        {"id": 28, "name": "dn",  "dtype": "f32", "shape": [1, 1, 32]}
+      ],
+      "ops": [
+        {"op": "embedding", "inputs": [0], "outputs": [2], "weights": {"qweight": "emb.q", "scales": "emb.s"}, "attrs": {"vocab_size": 16, "dim": 32, "group_size": 32}},
+        {"op": "rms_norm",  "inputs": [2], "outputs": [3], "weights": {"weight": "rms1.w"}, "attrs": {"eps": 1e-6}},
+        {"op": "w4_linear", "inputs": [3], "outputs": [4], "weights": {"qweight": "wq.q", "scales": "wq.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "reshape",   "inputs": [4], "outputs": [5], "weights": {}},
+        {"op": "w4_linear", "inputs": [3], "outputs": [6], "weights": {"qweight": "wk.q", "scales": "wk.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "reshape",   "inputs": [6], "outputs": [7], "weights": {}},
+        {"op": "w4_linear", "inputs": [3], "outputs": [8], "weights": {"qweight": "wv.q", "scales": "wv.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "reshape",   "inputs": [8], "outputs": [9], "weights": {}},
+        {"op": "transpose", "inputs": [5], "outputs": [10], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "transpose", "inputs": [7], "outputs": [11], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "transpose", "inputs": [9], "outputs": [12], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "rope",      "inputs": [10, 1], "outputs": [13], "weights": {}, "attrs": {"layout": "bhtd", "theta": 10000.0, "offset": 0, "interleaved": false}},
+        {"op": "rope",      "inputs": [11, 1], "outputs": [14], "weights": {}, "attrs": {"layout": "bhtd", "theta": 10000.0, "offset": 0, "interleaved": false}},
+        {"op": "kv_cache_update", "inputs": [14], "outputs": [15], "weights": {}, "attrs": {"axis": 2, "max_len": 16, "slot": "k0"}},
+        {"op": "kv_cache_update", "inputs": [12], "outputs": [16], "weights": {}, "attrs": {"axis": 2, "max_len": 16, "slot": "v0"}},
+        {"op": "sdpa",      "inputs": [13, 15, 16], "outputs": [17], "weights": {}, "attrs": {"causal": true}},
+        {"op": "transpose", "inputs": [17], "outputs": [18], "weights": {}, "attrs": {"perm": [0, 2, 1, 3]}},
+        {"op": "reshape",   "inputs": [18], "outputs": [19], "weights": {}},
+        {"op": "w4_linear", "inputs": [19], "outputs": [20], "weights": {"qweight": "wo.q", "scales": "wo.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "add",       "inputs": [2, 20], "outputs": [21], "weights": {}},
+        {"op": "rms_norm",  "inputs": [21], "outputs": [22], "weights": {"weight": "rms2.w"}, "attrs": {"eps": 1e-6}},
+        {"op": "w4_linear", "inputs": [22], "outputs": [24], "weights": {"qweight": "wg.q", "scales": "wg.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "silu",      "inputs": [24], "outputs": [25], "weights": {}},
+        {"op": "w4_linear", "inputs": [22], "outputs": [26], "weights": {"qweight": "wu.q", "scales": "wu.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "mul",       "inputs": [25, 26], "outputs": [27], "weights": {}},
+        {"op": "w8_linear", "inputs": [27], "outputs": [28], "weights": {"qweight": "wd.q", "scales": "wd.s"}, "attrs": {"group_size": 32, "symmetric": true}},
+        {"op": "add",       "inputs": [21, 28], "outputs": [23], "weights": {}}
+      ]
+    })json";
+
+    KiriSessionOptions o_cpu{}, o_mtl{};
+    kiri_session_options_default(&o_cpu);
+    o_cpu.backend = KIRI_BACKEND_CPU;
+    kiri_session_options_default(&o_mtl);
+    o_mtl.backend = KIRI_BACKEND_METAL;
+
+    KiriSession* s_cpu = v2_load_mem(
+        reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &o_cpu);
+    KiriSession* s_mtl = v2_load_mem(
+        reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &o_mtl);
+    CHECK(s_cpu != nullptr && s_mtl != nullptr, "Test K load failed");
+    CHECK(kiri_session_backend(s_cpu) == KIRI_BACKEND_CPU, "Test K expected CPU backend");
+    CHECK(kiri_session_backend(s_mtl) == KIRI_BACKEND_METAL, "Test K expected METAL backend");
+
+    KiriSessionStats fs{};
+    CHECK(kiri_session_stats(s_mtl, &fs) == KIRI_OK, "Test K fusion_stats");
+    CHECK(fs.fused_residual_rms == 1 && fs.fused_swiglu == 1 && fs.fused_horiz_linears >= 3,
+          "Test K expected Res+RMS, SwiGLU, and horiz W4 QKV+GateUp fusion");
+
+    std::vector<float> step0_ref(static_cast<size_t>(D));
+    for (int step = 0; step < 5; ++step) {
+        int64_t tok = (step * 3 + 1) % V;
+        int64_t pos = step;
+        int64_t tsh[2] = {1, 1}, psh[1] = {1};
+        CHECK(v2_set_i64(s_cpu, "input_ids", &tok, tsh, 2) == KIRI_OK, "Test K cpu tok");
+        CHECK(v2_set_i64(s_cpu, "pos_offset", &pos, psh, 1) == KIRI_OK, "Test K cpu pos");
+        CHECK(v2_set_i64(s_mtl, "input_ids", &tok, tsh, 2) == KIRI_OK, "Test K mtl tok");
+        CHECK(v2_set_i64(s_mtl, "pos_offset", &pos, psh, 1) == KIRI_OK, "Test K mtl pos");
+        CHECK(kiri_session_run(s_cpu) == KIRI_OK, "Test K cpu run");
+        CHECK(kiri_session_run(s_mtl) == KIRI_OK, "Test K mtl run");
+
+        const float *yc = nullptr, *ym = nullptr;
+        CHECK(v2_get_f32(s_cpu, "out", &yc, nullptr, nullptr) == KIRI_OK, "Test K cpu out");
+        CHECK(v2_get_f32(s_mtl, "out", &ym, nullptr, nullptr) == KIRI_OK, "Test K mtl out");
+        float d = max_abs_diff(yc, ym, static_cast<size_t>(D));
+        std::printf("  [step %d] max_abs_diff(CPU vs Metal) = %.3e\n", step, d);
+        CHECK(d < 1e-4f, "Test K CPU vs Metal mismatch");
+        if (step == 0) step0_ref.assign(ym, ym + D);
+    }
+
+    // Verify reset_state() replay matches step 0 exactly
+    CHECK(kiri_session_reset_state(s_mtl) == KIRI_OK, "Test K reset_state");
+    int64_t tok0 = 1, pos0 = 0, tsh[2] = {1, 1}, psh[1] = {1};
+    CHECK(v2_set_i64(s_mtl, "input_ids", &tok0, tsh, 2) == KIRI_OK, "Test K replay tok");
+    CHECK(v2_set_i64(s_mtl, "pos_offset", &pos0, psh, 1) == KIRI_OK, "Test K replay pos");
+    CHECK(kiri_session_run(s_mtl) == KIRI_OK, "Test K replay run");
+    const float* ym0 = nullptr;
+    CHECK(v2_get_f32(s_mtl, "out", &ym0, nullptr, nullptr) == KIRI_OK, "Test K replay out");
+    CHECK(max_abs_diff(ym0, step0_ref.data(), static_cast<size_t>(D)) < 1e-6f, "Test K replay mismatch");
+
+    KiriSessionStats st_mtl{};
+    CHECK(kiri_session_stats(s_mtl, &st_mtl) == KIRI_OK, "Test K final stats");
+    std::printf("  [Metal dispatch] gpu_ops=%u cpu_fallback_ops=%u repacked=%zu B run_allocs=%llu\n",
+                st_mtl.gpu_ops_dispatched, st_mtl.cpu_fallback_ops, st_mtl.repacked_bytes,
+                static_cast<unsigned long long>(st_mtl.run_alloc_count));
+    CHECK(st_mtl.run_alloc_count == 0 && st_mtl.cpu_fallback_ops == 0 && st_mtl.gpu_ops_dispatched > 0,
+          "Test K expected 100% GPU dispatch with zero fallback and zero run allocs");
+
+    kiri_session_free(s_cpu);
+    kiri_session_free(s_mtl);
+    std::printf("  PASS Test K!\n");
 }
 
 int main() {
@@ -2337,6 +2578,7 @@ int main() {
     test_universal_speech_tts_vision_llm_ops();
     test_pad_op_dynamic_and_modes();
     test_v2_hal_fusion_blas3_and_generate();
+    test_metal_gpu_backend_parity();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

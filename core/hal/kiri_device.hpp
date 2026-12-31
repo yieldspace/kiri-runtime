@@ -11,6 +11,10 @@
 #include "kiri_runtime.h"
 #include "kiri_wasm_compat.hpp"
 
+#if defined(KIRI_WITH_METAL_EXECUTOR)
+#include "../backends/metal/kiri_metal_backend.hpp"
+#endif
+
 struct KiriSession;
 
 namespace kiri::hal {
@@ -21,7 +25,9 @@ inline uint32_t available_backends_mask() noexcept {
     mask |= (1u << static_cast<uint32_t>(KIRI_BACKEND_CUDA));
 #endif
 #if defined(KIRI_WITH_METAL_EXECUTOR)
-    mask |= (1u << static_cast<uint32_t>(KIRI_BACKEND_METAL));
+    if (kiri::metal::is_available()) {
+        mask |= (1u << static_cast<uint32_t>(KIRI_BACKEND_METAL));
+    }
 #endif
     return mask;
 }
@@ -44,6 +50,25 @@ inline KiriBackendKind select_backend(KiriBackendKind requested) noexcept {
         if (mask & (1u << static_cast<uint32_t>(requested))) return requested;
     }
     return KIRI_BACKEND_CPU;
+}
+
+inline const char* device_name(KiriBackendKind kind) noexcept {
+    switch (kind) {
+        case KIRI_BACKEND_METAL:
+#if defined(KIRI_WITH_METAL_EXECUTOR)
+            return kiri::metal::device_name();
+#else
+            return "unavailable";
+#endif
+        case KIRI_BACKEND_CUDA:
+            return "CUDA";
+        case KIRI_BACKEND_WEBGPU:
+            return "WebGPU";
+        case KIRI_BACKEND_CPU:
+        case KIRI_BACKEND_AUTO:
+            return "CPU";
+    }
+    return "unknown";
 }
 
 inline const char* backend_name(KiriBackendKind kind) noexcept {
@@ -70,6 +95,8 @@ public:
         return KIRI_OK;
     }
     virtual size_t repacked_bytes() const noexcept { return 0; }
+    virtual uint32_t gpu_ops_dispatched() const noexcept { return 0; }
+    virtual uint32_t cpu_fallback_ops() const noexcept { return 0; }
 };
 
 } // namespace kiri::hal

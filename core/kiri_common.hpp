@@ -115,15 +115,6 @@ KIRI_EXPORT int kiri_cpu_w8_linear(
     const void* x, int x_dtype,
     const int8_t* qweight,
     const void* scales, int s_dtype,
-    const void* bias, int b_dtype,
-    void* out,
-    int group_size);
-
-KIRI_EXPORT int kiri_cpu_w8_linear_ex(
-    int M, int N, int K,
-    const void* x, int x_dtype,
-    const int8_t* qweight,
-    const void* scales, int s_dtype,
     const void* zeros, int z_dtype,
     const void* bias, int b_dtype,
     void* out,

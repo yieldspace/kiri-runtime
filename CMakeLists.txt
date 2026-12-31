@@ -79,6 +79,24 @@ set(KIRI_CORE_SOURCES
     core/kiri_graph_executor.cpp
 )
 
+# ---------------------------------------------------------------------------
+# Apple Silicon Metal Graph Executor (runtime MSL via newLibraryWithSource:)
+# ---------------------------------------------------------------------------
+set(KIRI_METAL_LIBS "")
+set(KIRI_METAL_DEFS "")
+if(APPLE AND KIRI_ENABLE_METAL)
+    enable_language(OBJCXX)
+    find_library(METAL_FRAMEWORK Metal REQUIRED)
+    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    list(APPEND KIRI_METAL_LIBS ${METAL_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+    list(APPEND KIRI_METAL_DEFS KIRI_WITH_METAL_EXECUTOR=1)
+    list(APPEND KIRI_CORE_SOURCES core/backends/metal/kiri_metal_executor.mm)
+    set_source_files_properties(core/backends/metal/kiri_metal_executor.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc"
+    )
+    message(STATUS "kiri-runtime: Enabling native Apple Silicon Metal Graph Executor (runtime MSL)")
+endif()
+
 if(MSVC)
     set(KIRI_COMPILE_OPTS /O2 /EHsc)
 else()
@@ -111,8 +129,8 @@ function(kiri_configure_core_target target_name link_vis)
             ${KIRI_BLAS_INCLUDES}
     )
     target_compile_options(${target_name} PRIVATE ${KIRI_COMPILE_OPTS})
-    target_compile_definitions(${target_name} PRIVATE ${KIRI_BLAS_DEFS} ${KIRI_CPU_DEFS})
-    target_link_libraries(${target_name} ${link_vis} Threads::Threads ${KIRI_BLAS_LIBS})
+    target_compile_definitions(${target_name} PRIVATE ${KIRI_BLAS_DEFS} ${KIRI_CPU_DEFS} ${KIRI_METAL_DEFS})
+    target_link_libraries(${target_name} ${link_vis} Threads::Threads ${KIRI_BLAS_LIBS} ${KIRI_METAL_LIBS})
 endfunction()
 
 set(KIRI_INSTALL_TARGETS "")

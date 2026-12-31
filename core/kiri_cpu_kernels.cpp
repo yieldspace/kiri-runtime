@@ -4357,20 +4357,6 @@ KIRI_EXPORT int kiri_cpu_w8_linear(
     const void* x, int x_dtype,
     const int8_t* qweight,
     const void* scales, int s_dtype,
-    const void* bias, int b_dtype,
-    void* out,
-    int group_size
-) KIRI_ABI_TRY {
-    return kiri_cpu_w8_linear_impl(
-        M, N, K, x, x_dtype, qweight, scales, s_dtype, nullptr, KIRI_DT_NONE, bias, b_dtype, out, group_size, 1
-    );
-} KIRI_CATCH_STATUS
-
-KIRI_EXPORT int kiri_cpu_w8_linear_ex(
-    int M, int N, int K,
-    const void* x, int x_dtype,
-    const int8_t* qweight,
-    const void* scales, int s_dtype,
     const void* zeros, int z_dtype,
     const void* bias, int b_dtype,
     void* out,

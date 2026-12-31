@@ -217,7 +217,7 @@ def ref_numpy(x: np.ndarray) -> np.ndarray:
 assert kr.NativeSession.is_available(), "Native libkiri_runtime must be available"
 
 with kr.NativeSession.load_memory(graph_bytes, weights_bytes) as sess:
-    assert sess.abi_version == 1
+    assert sess.abi_version == 2
     assert sess.input_names == ["x"]
     assert sess.output_names == ["out"]
 

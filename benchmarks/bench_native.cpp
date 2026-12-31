@@ -396,7 +396,7 @@ void bench_transformer_block() {
 
     auto load = [&](const std::string& graph) {
         auto* session = kiri_session_load_memory(reinterpret_cast<const uint8_t*>(graph.data()), graph.size(),
-                                                 weights_blob.data(), weights_blob.size(), 0);
+                                                 weights_blob.data(), weights_blob.size(), 0, nullptr);
         if (!session) {
             std::fprintf(stderr, "Benchmark load failed: %s\n", kiri_session_last_error(nullptr));
             std::exit(EXIT_FAILURE);
@@ -405,14 +405,17 @@ void bench_transformer_block() {
     };
     KiriSession* s32 = load(j_f32);
     KiriSession* s16 = load(j_f16);
-    KiriArenaStats st32{}, st16{};
-    check(kiri_session_arena_stats(s32, &st32), "arena_stats FP32", s32);
-    check(kiri_session_arena_stats(s16, &st16), "arena_stats FP16", s16);
+    KiriSessionStats st32{}, st16{};
+    check(kiri_session_stats(s32, &st32), "stats FP32", s32);
+    check(kiri_session_stats(s16, &st16), "stats FP16", s16);
 
+    const KiriBackendKind bk = kiri_session_backend(s32);
+    std::printf("Backend    : %s (ops %u -> %u)\n",
+                kiri_backend_device_name(bk), st32.ops_before, st32.ops_after);
     std::printf("Arena FP32 : %8zu B (naive=%zu B, %.1f%% saved, %u slots / %u tensors, %u ops)\n",
                 st32.arena_bytes, st32.naive_bytes,
                 100.0 * (1.0 - static_cast<double>(st32.arena_bytes) / static_cast<double>(st32.naive_bytes)),
-                st32.num_slots, st32.num_tensors, st32.num_ops);
+                st32.num_slots, st32.num_tensors, st32.ops_after);
     std::printf("Arena FP16 : %8zu B (naive=%zu B, %.1f%% saved, %.2fx vs FP32 arena)\n",
                 st16.arena_bytes, st16.naive_bytes,
                 100.0 * (1.0 - static_cast<double>(st16.arena_bytes) / static_cast<double>(st16.naive_bytes)),
@@ -430,19 +433,21 @@ void bench_transformer_block() {
             x32[i] = from_half(x16[i]);
         }
         int64_t sh[3] = {1, T, D};
-        check(kiri_session_set_input_f32(s32, "x", x32.data(), sh, 3), "set_input FP32", s32);
-        check(kiri_session_set_input_f16(s16, "x", x16.data(), sh, 3), "set_input FP16", s16);
+        check(kiri_session_set_input(s32, "x", x32.data(), KIRI_DTYPE_F32, sh, 3), "set_input FP32", s32);
+        check(kiri_session_set_input(s16, "x", x16.data(), KIRI_DTYPE_F16, sh, 3), "set_input FP16", s16);
         auto run32 = [&] { check(kiri_session_run(s32), "run FP32", s32); };
         auto run16 = [&] { check(kiri_session_run(s16), "run FP16", s16); };
         auto first32 = count_first_run(run32);
         auto first16 = count_first_run(run16);
 
-        const float* y32 = nullptr;
-        const uint16_t* y16 = nullptr;
+        const void* y32_v = nullptr;
+        const void* y16_v = nullptr;
         int64_t shape32[KIRI_MAX_RANK]{}, shape16[KIRI_MAX_RANK]{};
         int rank32 = 0, rank16 = 0;
-        check(kiri_session_get_output_f32(s32, "y", &y32, shape32, &rank32), "get_output FP32", s32);
-        check(kiri_session_get_output_f16(s16, "y", &y16, shape16, &rank16), "get_output FP16", s16);
+        check(kiri_session_get_output(s32, "y", KIRI_DTYPE_F32, &y32_v, shape32, &rank32), "get_output FP32", s32);
+        check(kiri_session_get_output(s16, "y", KIRI_DTYPE_F16, &y16_v, shape16, &rank16), "get_output FP16", s16);
+        const float* y32 = static_cast<const float*>(y32_v);
+        const uint16_t* y16 = static_cast<const uint16_t*>(y16_v);
         if (!y32 || !y16 || rank32 != 3 || rank16 != 3 ||
             !std::equal(sh, sh + 3, shape32) || !std::equal(sh, sh + 3, shape16)) {
             std::fprintf(stderr, "Unexpected output shape at T=%d\n", T);
@@ -468,6 +473,11 @@ void bench_transformer_block() {
         report("FP32", first32, bench_median_ms(5, iters, run32), 0.0);
         report("FP16", first16, bench_median_ms(5, iters, run16), rel_l2);
     }
+
+    check(kiri_session_stats(s32, &st32), "final stats FP32", s32);
+    std::printf("\nDispatch   : gpu_ops=%u cpu_fallback_ops=%u repacked=%zu B run_allocs=%llu\n",
+                st32.gpu_ops_dispatched, st32.cpu_fallback_ops, st32.repacked_bytes,
+                static_cast<unsigned long long>(st32.run_alloc_count));
 
     kiri_session_free(s32);
     kiri_session_free(s16);
