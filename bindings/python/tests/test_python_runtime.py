@@ -585,6 +585,12 @@ def test_metal_mps_fused_kernels_parity():
             with torch.no_grad():
                 set_fused_kernels(False)
                 y_ref = layer(x)
+                if dt == torch.float16 and m_rows > 8:
+                    # Metal GEMM adds bias before rounding. MPS addmm can round the product first.
+                    w = layer.dequantize_weight(dtype=dt).cpu().float()
+                    expected = F.linear(x.cpu().float(), w, layer.bias.cpu()).to(x)
+                    torch.testing.assert_close(y_ref, expected, atol=tol, rtol=torch.finfo(dt).eps)
+                    y_ref = expected
                 set_fused_kernels(True)
                 y_fused = layer(x)
             max_diff = float((y_fused.float() - y_ref.float()).abs().max().item())
