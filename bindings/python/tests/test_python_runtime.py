@@ -561,6 +561,7 @@ def test_metal_mps_fused_kernels_parity():
             layer = _make_seed_vq_linear(
                 64, 48, mode=mode, group_size=64, use_fwht=use_fwht, fwht_block_size=64, fwht_seed=17, seed=201
             ).eval().to(dev)
+            layer.scales[0].zero_()  # The first output must be exactly its bias.
             for m_rows, dt, tol in ((1, torch.float16, 2e-3), (1, torch.float32, 1e-3), (4, torch.float32, 1e-3), (12, torch.float16, 2e-3)):
                 x = torch.randn(m_rows, 64, dtype=dt, device=dev)
                 with torch.no_grad():
@@ -568,6 +569,7 @@ def test_metal_mps_fused_kernels_parity():
                     y_ref = layer(x)
                     set_fused_kernels(True)
                     y_fused = layer(x)
+                assert torch.equal(y_fused[:, 0], layer.bias[0].to(dt).expand(m_rows))
                 max_diff = float((y_fused.float() - y_ref.float()).abs().max().item())
                 assert max_diff < tol, (
                     f"MPS SeedVQLinear mode={mode} fwht={use_fwht} M={m_rows} dt={dt} max_diff={max_diff}"

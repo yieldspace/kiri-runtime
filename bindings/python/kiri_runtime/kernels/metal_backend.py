@@ -80,7 +80,7 @@ kernel void e8_k2_linear_impl(
     for (uint b = lane; b < n_blocks; b += 32u) {
         uint code = uint(crow[b]);
         uint g = b / g_blk;
-        float sc = load_scale_clamped(scales, row * n_g + g, scale_dt);
+        float sc = load_scalar_typed(scales, row * n_g + g, scale_dt);
         device const float* atom = lut_f32 + code * 8u;
         uint base = b * 8u;
         float dot = 0.0f;
