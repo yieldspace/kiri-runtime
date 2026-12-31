@@ -29,9 +29,7 @@
 #endif
 
 #include "kiri_common.hpp"
-#if !defined(__wasm__)
 #include "kiri_runtime.h"
-#endif
 
 #if defined(__wasm__) && defined(__wasm_simd128__)
 #define KIRI_WASM_SIMD128 1
@@ -47,7 +45,7 @@
 #define KIRI_NEON 0
 #endif
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
 #define KIRI_AVX2 1
 #include <immintrin.h>
 #else
@@ -57,6 +55,26 @@
 #elif defined(_MSC_VER) && defined(_M_ARM64)
 #include <intrin.h>
 #endif
+#endif
+
+// Keep the translation unit at its baseline ISA for portable builds. Only
+// explicitly targeted helpers may execute AVX instructions after the OS check.
+#if defined(KIRI_RUNTIME_AVX2) && !KIRI_AVX2 && (defined(__x86_64__) || defined(_M_X64)) && !defined(__wasm__)
+#define KIRI_AUTO_AVX2 1
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#if defined(__GNUC__) || defined(__clang__)
+#define KIRI_AVX_TARGET __attribute__((target("avx2,fma,f16c")))
+#else
+#define KIRI_AVX_TARGET __declspec(noinline)
+#endif
+#else
+#define KIRI_AUTO_AVX2 0
+#define KIRI_AVX_TARGET
 #endif
 
 #if defined(__APPLE__) && !defined(__wasm__)
@@ -193,7 +211,8 @@ static BlockHeader* grow_heap(uint32_t need) {
     uint32_t deficit = extend_tail
         ? (need - g_tail->size)
         : (need + static_cast<uint32_t>(sizeof(BlockHeader)));
-    uint32_t pages = (deficit + 65535u) / 65536u;
+    uint32_t pages = 1u + (deficit - 1u) / 65536u;
+    if (__builtin_wasm_memory_size(0) + pages >= 65536u) return nullptr;
     if (pages == 0u) pages = 1u;
 
     int prev_pages = __builtin_wasm_memory_grow(0, pages);
@@ -345,6 +364,32 @@ void operator delete[](void* p, size_t) noexcept {
 #endif // defined(__wasm__)
 
 namespace kiri_cpu {
+
+#if KIRI_AUTO_AVX2
+static bool detect_avx2() {
+    // OSXSAVE and XCR0 must permit XMM/YMM state even when CPUID reports AVX.
+    constexpr unsigned required = (1u << 12) | (1u << 27) | (1u << 28) | (1u << 29);
+#if defined(_MSC_VER)
+    int regs[4];
+    __cpuid(regs, 0);
+    if (regs[0] < 7) return false;
+    __cpuidex(regs, 1, 0);
+    if ((regs[2] & required) != required || (_xgetbv(0) & 6) != 6) return false;
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1u << 5)) != 0;
+#else
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || (c & required) != required) return false;
+    __asm__("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+    if ((a & 6) != 6) return false;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 5));
+#endif
+}
+
+static const bool use_avx2 = detect_avx2();
+#else
+static constexpr bool use_avx2 = KIRI_AVX2;
+#endif
 
 #if defined(__wasm__)
 KIRI_INLINE void kiri_memcpy(void* dst, const void* src, size_t n) {
@@ -522,6 +567,36 @@ KIRI_INLINE void write_val_f32(void* ptr, int dtype, size_t idx, float v) {
     }
 }
 
+#if (KIRI_AVX2 && (defined(__F16C__) || defined(_MSC_VER))) || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void load_f16_avx2(
+    const uint16_t* s, float* dst, size_t n, float min_scale = 0.0f
+) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
+        const __m256 x = _mm256_cvtph_ps(h);
+        // Pass x second so a NaN remains a NaN, as in the scalar clamp.
+        _mm256_storeu_ps(dst + i, min_scale > 0.0f ? _mm256_max_ps(_mm256_set1_ps(min_scale), x) : x);
+    }
+    for (; i < n; ++i) {
+        float x = f16_bits_to_f32(s[i]);
+        dst[i] = min_scale > 0.0f && x < min_scale ? min_scale : x;
+    }
+}
+#endif
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void load_bf16_avx2(
+    const uint16_t* s, float* dst, size_t n, size_t& i
+) {
+    for (; i + 8 <= n; i += 8) {
+        __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
+        __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16);
+        _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(u));
+    }
+}
+#endif
+
 static void convert_to_f32(const void* src, int dtype, float* dst, size_t n) {
     if (dtype == DT_F32) {
         kiri_memcpy(dst, src, n * sizeof(float));
@@ -542,11 +617,8 @@ static void convert_to_f32(const void* src, int dtype, float* dst, size_t n) {
             float16x4_t h0 = vreinterpret_f16_u16(vld1_u16(s + i));
             vst1q_f32(dst + i, vcvt_f32_f16(h0));
         }
-#elif KIRI_AVX2 && defined(__F16C__)
-        for (; i + 8 <= n; i += 8) {
-            __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
-            _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
-        }
+#elif (KIRI_AVX2 && (defined(__F16C__) || defined(_MSC_VER))) || KIRI_AUTO_AVX2
+        if (use_avx2) return load_f16_avx2(s, dst, n);
 #endif
         for (; i < n; ++i) dst[i] = f16_bits_to_f32(s[i]);
         return;
@@ -559,12 +631,8 @@ static void convert_to_f32(const void* src, int dtype, float* dst, size_t n) {
             uint32x4_t u = vshlq_n_u32(vmovl_u16(vld1_u16(s + i)), 16);
             vst1q_f32(dst + i, vreinterpretq_f32_u32(u));
         }
-#elif KIRI_AVX2
-        for (; i + 8 <= n; i += 8) {
-            __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s + i));
-            __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16);
-            _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(u));
-        }
+#elif KIRI_AVX2 || KIRI_AUTO_AVX2
+        if (use_avx2) load_bf16_avx2(s, dst, n, i);
 #endif
         for (; i < n; ++i) dst[i] = bf16_bits_to_f32(s[i]);
         return;
@@ -595,10 +663,16 @@ template <typename T>
 class KiriBuf {
 public:
     KiriBuf() = default;
-    // Intentionally trivially destructible for freestanding WASM (static ScratchBuf
-    // lives for the module lifetime, avoiding __cxa_atexit).
+    // The direct kernel fallback is module-local. Explicitly free buffers
+    // owned by a graph session without requiring __cxa_atexit.
+    void release() {
+        if (ptr_) kiri_wasm_free(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ptr_)));
+        ptr_ = nullptr;
+        cap_ = 0;
+    }
     KiriBuf(const KiriBuf&) = delete;
     KiriBuf& operator=(const KiriBuf&) = delete;
+    size_t capacity() const { return cap_; }
 
     T* ensure(size_t n) {
         if (cap_ < n) {
@@ -634,7 +708,8 @@ struct ScratchBuf {
     KiriBuf<float> bias_f32;
 };
 
-static ScratchBuf g_scratch;
+static ScratchBuf direct_scratch;
+static ScratchBuf* bound_scratch = nullptr;
 
 static inline float* ensure_vec(KiriBuf<float>& v, size_t n) {
     return v.ensure(n);
@@ -642,14 +717,15 @@ static inline float* ensure_vec(KiriBuf<float>& v, size_t n) {
 #else
 static int detect_default_threads() {
     if (const char* env = std::getenv("KIRI_CPU_THREADS")) {
-        int v = std::atoi(env);
-        if (v >= 1 && v <= 64) return v;
+        char* end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end && !*end && v >= 1 && v <= 64) return static_cast<int>(v);
     }
 #if defined(__APPLE__)
     int pcores = 0;
     size_t len = sizeof(pcores);
     if (sysctlbyname("hw.perflevel0.physicalcpu", &pcores, &len, nullptr, 0) == 0 && pcores > 0) {
-        return pcores;
+        return std::min(pcores, 64);
     }
 #endif
     unsigned hw = std::thread::hardware_concurrency();
@@ -684,7 +760,7 @@ public:
     template <typename Fn>
     void parallel_for(int total_items, int min_items_per_thread, Fn&& fn) {
         int nt = num_threads_.load(std::memory_order_relaxed);
-        if (nt <= 1 || total_items < min_items_per_thread * 2) {
+        if (nt <= 1 || total_items / 2 < min_items_per_thread) {
             fn(0, total_items);
             return;
         }
@@ -694,12 +770,20 @@ public:
             return;
         }
 
-        // Wait until this pool is free (nested calls run serially safely)
-        if (in_parallel_.exchange(true, std::memory_order_acquire)) {
+        // A resize must never retire a worker that is part of an outstanding
+        // job. Concurrent and nested submitters can do their own work serially.
+        if (in_parallel_.load(std::memory_order_acquire)) {
             fn(0, total_items);
             return;
         }
-
+        std::unique_lock<std::mutex> submit(api_mutex_, std::try_to_lock);
+        if (!submit.owns_lock()) {
+            fn(0, total_items);
+            return;
+        }
+        // Thread count could have changed between the fast path and the lock.
+        active = std::min(active, num_threads());
+        in_parallel_.store(true, std::memory_order_release);
         int n_workers = active - 1;
         struct WorkCtx {
             int total_items;
@@ -716,11 +800,11 @@ public:
             int end   = start + base + (tid < rem ? 1 : 0);
             if (start < end) (*c->fn)(start, end);
         };
-        active_workers_.store(n_workers, std::memory_order_relaxed);
-        remaining_.store(n_workers, std::memory_order_release);
-
-        uint64_t next_gen = gen_.load(std::memory_order_relaxed) + 1;
-        gen_.store(next_gen, std::memory_order_seq_cst);
+        remaining_.store(n_workers, std::memory_order_relaxed);
+        // Publish membership and generation atomically. An inactive worker may
+        // skip entire generations and must never join one using a newer count.
+        const uint64_t next_gen = (gen_.load(std::memory_order_relaxed) & ~worker_mask) + worker_mask + 1;
+        gen_.store(next_gen | static_cast<uint64_t>(n_workers), std::memory_order_seq_cst);
 
         // Full seq_cst ordering guarantees we never miss a worker entering cv_.wait on ARM64.
         if (sleeping_.load(std::memory_order_seq_cst) > 0) {
@@ -758,10 +842,15 @@ private:
         stop_.store(false, std::memory_order_release);
         sleeping_.store(0, std::memory_order_relaxed);
         uint64_t init_gen = gen_.load(std::memory_order_seq_cst);
-        workers_.reserve(static_cast<size_t>(std::max(0, count)));
-        for (int w = 0; w < count; ++w) {
-            int tid = w + 1;
-            workers_.emplace_back([this, tid, init_gen]() { worker_loop(tid, init_gen); });
+        try {
+            workers_.reserve(static_cast<size_t>(count));
+            for (int tid = 1; tid <= count; ++tid) {
+                workers_.emplace_back([this, tid, init_gen]() { worker_loop(tid, init_gen); });
+            }
+        } catch (...) {
+            // A partial pool cannot honour the requested participant count.
+            stop_workers();
+            num_threads_.store(1, std::memory_order_relaxed);
         }
     }
 
@@ -770,7 +859,7 @@ private:
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_.store(true, std::memory_order_release);
-            gen_.fetch_add(1, std::memory_order_seq_cst);
+            gen_.fetch_add(worker_mask + 1, std::memory_order_seq_cst);
         }
         cv_.notify_all();
         for (auto& t : workers_) {
@@ -804,7 +893,7 @@ private:
             seen_gen = gen_.load(std::memory_order_acquire);
             if (stop_.load(std::memory_order_acquire)) return;
 
-            if (tid <= active_workers_.load(std::memory_order_acquire)) {
+            if (tid <= static_cast<int>(seen_gen & worker_mask)) {
                 work_trampoline_(work_ctx_, tid);
                 remaining_.fetch_sub(1, std::memory_order_release);
             }
@@ -815,7 +904,7 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<bool> in_parallel_{false};
     std::atomic<uint64_t> gen_{0};
-    std::atomic<int> active_workers_{0};
+    static constexpr uint64_t worker_mask = 63;  // up to 64 threads including the caller
     std::atomic<int> remaining_{0};
     std::atomic<int> sleeping_{0};
     void (*work_trampoline_)(void*, int) = nullptr;
@@ -846,17 +935,75 @@ struct ScratchBuf {
     std::vector<float> zeros_f32;
     std::vector<float> bias_f32;
     std::vector<float> e8_w_chunk;
+    uint64_t* allocations = nullptr;
 };
 
-static thread_local ScratchBuf g_scratch;
+static thread_local ScratchBuf direct_scratch;
+static thread_local ScratchBuf* bound_scratch = nullptr;
 
 static inline float* ensure_vec(std::vector<float>& v, size_t n) {
-    if (v.size() < n) v.resize(n);
+    if (v.size() < n) {
+        if (bound_scratch && bound_scratch->allocations && n > v.capacity()) {
+            ++*bound_scratch->allocations;
+        }
+        v.resize(n);
+    }
     return v.data();
 }
 #endif // defined(__wasm__)
 
 // ---------------------------------------------------------------------------
+// Standalone C calls reuse their local buffers. A graph binds the
+// preallocated session buffers only for the duration of its run.
+static ScratchBuf& active_scratch() {
+    return bound_scratch ? *bound_scratch : direct_scratch;
+}
+
+ScratchScope::ScratchScope(ScratchBuf* storage, uint64_t& allocations) noexcept
+    : previous(bound_scratch) {
+    bound_scratch = storage;
+#if !defined(__wasm__)
+    storage->allocations = &allocations;
+#else
+    (void)allocations;
+#endif
+}
+
+ScratchScope::~ScratchScope() {
+#if !defined(__wasm__)
+    bound_scratch->allocations = nullptr;
+#endif
+    bound_scratch = previous;
+}
+
+size_t scratch_bytes(const ScratchBuf& sb) noexcept {
+    size_t elements = sb.x_f32.capacity() + sb.x_rot_f32.capacity() +
+        sb.x_even.capacity() + sb.x_odd.capacity() + sb.x_gsum.capacity() +
+        sb.out_f32.capacity() + sb.scales_f32.capacity() +
+        sb.zeros_f32.capacity() + sb.bias_f32.capacity();
+#if !defined(__wasm__)
+    elements += sb.e8_w_chunk.capacity();
+#endif
+    return elements * sizeof(float);
+}
+
+void free_scratch(ScratchBuf* sb) noexcept {
+#if defined(__wasm__)
+    if (sb) {
+        sb->x_f32.release();
+        sb->x_rot_f32.release();
+        sb->x_even.release();
+        sb->x_odd.release();
+        sb->x_gsum.release();
+        sb->out_f32.release();
+        sb->scales_f32.release();
+        sb->zeros_f32.release();
+        sb->bias_f32.release();
+    }
+#endif
+    delete sb;
+}
+
 // Exact E8 Conway-Sloane Decode (k=3, 4 LUTs + k=5, 6 exact integer math)
 // ---------------------------------------------------------------------------
 
@@ -1347,8 +1494,8 @@ KIRI_INLINE void load_u8x16_split_to_f32x4x4(
 }
 #endif
 
-#if KIRI_AVX2
-KIRI_INLINE float hsum_m256(__m256 v) {
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+KIRI_AVX_TARGET KIRI_INLINE float hsum_m256(__m256 v) {
     __m128 hi = _mm256_extractf128_ps(v, 1);
     __m128 lo = _mm256_castps256_ps128(v);
     __m128 s = _mm_add_ps(lo, hi);
@@ -1358,7 +1505,7 @@ KIRI_INLINE float hsum_m256(__m256 v) {
     return _mm_cvtss_f32(_mm_add_ss(s2, sh));
 }
 
-KIRI_INLINE __m256 load_i8x8_to_m256(const int8_t* p) {
+KIRI_AVX_TARGET KIRI_INLINE __m256 load_i8x8_to_m256(const int8_t* p) {
     __m128i q8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
     __m256i q32 = _mm256_cvtepi8_epi32(q8);
     return _mm256_cvtepi32_ps(q32);
@@ -1437,6 +1584,11 @@ static void load_params_f32(
     const void* bias, int b_dtype, size_t n_b, float* dst_b
 ) {
     if (scales && dst_s) {
+#if (KIRI_AVX2 && (defined(__F16C__) || defined(_MSC_VER))) || KIRI_AUTO_AVX2
+        if (s_dtype == DT_F16 && do_clamp && use_avx2) {
+            load_f16_avx2(static_cast<const uint16_t*>(scales), dst_s, n_sc, min_s);
+        } else
+#endif
         if (s_dtype == DT_F32 && !do_clamp) {
             kiri_memcpy(dst_s, scales, n_sc * sizeof(float));
         } else {
@@ -1468,6 +1620,87 @@ static void load_params_f32(
 //   symmetric: q = nibble - 8, w = q * s
 //   asymmetric: q = nibble, w = (q - zp) * s -> s * (sum(x*q) - zp * x_gsum)
 // ---------------------------------------------------------------------------
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+// Reduce the same lane pairs as hsum_m256 for four independent rows.
+KIRI_AVX_TARGET KIRI_INLINE __m128 hsum_four_avx2(const __m256 v[4]) {
+    __m128 s[4];
+    for (int i = 0; i < 4; ++i)
+        s[i] = _mm_add_ps(_mm256_castps256_ps128(v[i]), _mm256_extractf128_ps(v[i], 1));
+    return _mm_hadd_ps(_mm_hadd_ps(s[0], s[1]), _mm_hadd_ps(s[2], s[3]));
+}
+
+// Process all groups of four output rows with one dispatch. Packed W4 shares
+// even/odd inputs across rows; W8 uses the input in its original order.
+template <bool W4, bool SYM>
+static KIRI_AVX_TARGET void quant_gemv_rows4_avx2(
+    int row_bytes, int group_bytes, int n_g, const void* weights,
+    const float* sc, const float* zp, const float* bias,
+    const float* x, const float* x_odd, const float* x_gsum, float* out
+) {
+    const auto* q = static_cast<const uint8_t*>(weights);
+    // The caller checks that the row and group sizes are multiples of eight bytes.
+    __m128 totals = bias ? _mm_loadu_ps(bias) : _mm_setzero_ps();
+    int p = 0;
+    for (int gi = 0; gi < n_g; ++gi) {
+        const int end = p + kiri_min(group_bytes, row_bytes - p);
+        __m256 v[4] = {};
+        for (; p < end; p += 8) {
+            __m256 xe = _mm256_loadu_ps(x + p);
+            for (int r = 0; r < 4; ++r) {
+                const uint8_t* src = q + static_cast<size_t>(r) * row_bytes + p;
+                if constexpr (W4) {
+                    const __m128i mask = _mm_set1_epi8(15);
+                    __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src));
+                    __m128i lo = _mm_and_si128(raw, mask);
+                    __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+                    if constexpr (SYM) {
+                        lo = _mm_sub_epi8(lo, _mm_set1_epi8(8));
+                        hi = _mm_sub_epi8(hi, _mm_set1_epi8(8));
+                    }
+                    v[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), xe, v[r]);
+                    v[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)),
+                                           _mm256_loadu_ps(x_odd + p), v[r]);
+                } else {
+                    __m256 w = load_i8x8_to_m256(reinterpret_cast<const int8_t*>(src));
+                    v[r] = _mm256_fmadd_ps(w, xe, v[r]);
+                }
+            }
+        }
+        __m128 sums = hsum_four_avx2(v);
+        if constexpr (!SYM) {
+            __m128 z = _mm_setr_ps(zp[gi], zp[n_g + gi], zp[2 * n_g + gi], zp[3 * n_g + gi]);
+            sums = _mm_sub_ps(sums, _mm_mul_ps(z, _mm_set1_ps(x_gsum[gi])));
+        }
+        __m128 scales = _mm_setr_ps(sc[gi], sc[n_g + gi], sc[2 * n_g + gi], sc[3 * n_g + gi]);
+        totals = _mm_fmadd_ps(sums, scales, totals);
+    }
+    _mm_storeu_ps(out, totals);
+}
+
+template <bool SYM>
+static KIRI_AVX_TARGET inline void w4_dot_avx2(
+    const uint8_t* row_p, const float* x_even, const float* x_odd, int& p, int pe, float& acc
+) {
+    __m256 acc0 = _mm256_setzero_ps();
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m256i eight = _mm256_set1_epi32(8);
+    for (; p + 8 <= pe; p += 8) {
+        __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row_p + p));
+        __m128i lo_u = _mm_and_si128(raw, m0f);
+        __m128i hi_u = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+        __m256i lo32 = _mm256_cvtepu8_epi32(lo_u);
+        __m256i hi32 = _mm256_cvtepu8_epi32(hi_u);
+        if constexpr (SYM) {
+            lo32 = _mm256_sub_epi32(lo32, eight);
+            hi32 = _mm256_sub_epi32(hi32, eight);
+        }
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo32), _mm256_loadu_ps(x_even + p), acc0);
+        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi32), _mm256_loadu_ps(x_odd + p), acc0);
+    }
+    acc += hsum_m256(acc0);
+}
+#endif
 
 template <bool SYM>
 KIRI_INLINE void w4_group_dot_1x1(
@@ -1551,24 +1784,8 @@ KIRI_INLINE void w4_group_dot_1x1(
         }
     }
     acc += hsum_f32x4(vaddq_f32(acc0, acc1));
-#elif KIRI_AVX2
-    __m256 acc0 = _mm256_setzero_ps();
-    const __m128i m0f = _mm_set1_epi8(0x0F);
-    const __m256i eight = _mm256_set1_epi32(8);
-    for (; p + 8 <= pe; p += 8) {
-        __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row_p + p));
-        __m128i lo_u = _mm_and_si128(raw, m0f);
-        __m128i hi_u = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
-        __m256i lo32 = _mm256_cvtepu8_epi32(lo_u);
-        __m256i hi32 = _mm256_cvtepu8_epi32(hi_u);
-        if constexpr (SYM) {
-            lo32 = _mm256_sub_epi32(lo32, eight);
-            hi32 = _mm256_sub_epi32(hi32, eight);
-        }
-        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(lo32), _mm256_loadu_ps(x_even + p), acc0);
-        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(hi32), _mm256_loadu_ps(x_odd + p), acc0);
-    }
-    acc += hsum_m256(acc0);
+#elif KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2) w4_dot_avx2<SYM>(row_p, x_even, x_odd, p, pe, acc);
 #elif KIRI_WASM_SIMD128
     v128_t acc0 = wasm_f32x4_splat(0.0f);
     v128_t acc1 = wasm_f32x4_splat(0.0f);
@@ -1625,6 +1842,15 @@ static void w4_gemv_rows4(
     const float* KIRI_RESTRICT x_gsum,
     float* KIRI_RESTRICT out
 ) {
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2 && ((K | g) & 15) == 0) {
+        const size_t row = static_cast<size_t>(n0);
+        quant_gemv_rows4_avx2<true, SYM>(
+            K_packed, g / 2, n_g, qp + row * K_packed, sc + row * n_g,
+            SYM ? nullptr : zp + row * n_g, bias ? bias + n0 : nullptr, x_even, x_odd, x_gsum, out + n0);
+        return;
+    }
+#endif
     const uint8_t* p0 = qp + static_cast<size_t>(n0 + 0) * K_packed;
     const uint8_t* p1 = qp + static_cast<size_t>(n0 + 1) * K_packed;
     const uint8_t* p2 = qp + static_cast<size_t>(n0 + 2) * K_packed;
@@ -1898,6 +2124,18 @@ static void w4_gemm_4x4(
 // W8 INT8 Kernels
 // ---------------------------------------------------------------------------
 
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void w8_dot_avx2(
+    const int8_t* row_q, const float* x_row, int& j, int c1, float& acc
+) {
+    __m256 acc0 = _mm256_setzero_ps();
+    for (; j + 8 <= c1; j += 8) {
+        acc0 = _mm256_fmadd_ps(load_i8x8_to_m256(row_q + j), _mm256_loadu_ps(x_row + j), acc0);
+    }
+    acc += hsum_m256(acc0);
+}
+#endif
+
 KIRI_INLINE void w8_group_dot_1x1(
     const int8_t* KIRI_RESTRICT row_q,
     const float* KIRI_RESTRICT x_row,
@@ -1925,12 +2163,8 @@ KIRI_INLINE void w8_group_dot_1x1(
         acc1 = vfmaq_f32(acc1, w1, vld1q_f32(x_row + j + 4));
     }
     acc += hsum_f32x4(vaddq_f32(acc0, acc1));
-#elif KIRI_AVX2
-    __m256 acc0 = _mm256_setzero_ps();
-    for (; j + 8 <= c1; j += 8) {
-        acc0 = _mm256_fmadd_ps(load_i8x8_to_m256(row_q + j), _mm256_loadu_ps(x_row + j), acc0);
-    }
-    acc += hsum_m256(acc0);
+#elif KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2) w8_dot_avx2(row_q, x_row, j, c1, acc);
 #elif KIRI_WASM_SIMD128
     v128_t acc0 = wasm_f32x4_splat(0.0f);
     v128_t acc1 = wasm_f32x4_splat(0.0f);
@@ -1956,6 +2190,15 @@ static void w8_gemv_rows4(
     const float* KIRI_RESTRICT x_gsum,
     float* KIRI_RESTRICT out
 ) {
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2 && ((K | g) & 7) == 0) {
+        const size_t row = static_cast<size_t>(n0);
+        quant_gemv_rows4_avx2<false, SYM>(
+            K, g, n_g, qw + row * K, sc + row * n_g,
+            SYM ? nullptr : zp + row * n_g, bias ? bias + n0 : nullptr, x_row, nullptr, x_gsum, out + n0);
+        return;
+    }
+#endif
     const int8_t* r0 = qw + static_cast<size_t>(n0 + 0) * K;
     const int8_t* r1 = qw + static_cast<size_t>(n0 + 1) * K;
     const int8_t* r2 = qw + static_cast<size_t>(n0 + 2) * K;
@@ -2181,6 +2424,21 @@ KIRI_INLINE float e8_dot_block_tail(const int8_t* u4, const float* x_blk, int ac
     return s;
 }
 
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+template <int K_LVL>
+static KIRI_AVX_TARGET inline void e8_dot_avx2(
+    const uint8_t* row, const int8_t* lut, const float* x_row, int b0, int fb1, int B, float& a
+) {
+    __m256 acc0 = _mm256_setzero_ps();
+    for (int b = b0; b < fb1; ++b) {
+        int8_t tmp[8];
+        const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
+        acc0 = _mm256_fmadd_ps(load_i8x8_to_m256(u4), _mm256_loadu_ps(x_row + b * 8), acc0);
+    }
+    a = hsum_m256(acc0);
+}
+#endif
+
 template <int K_LVL>
 static void e8_gemv_row1(
     int n, int K, int B, int row_bytes, int g_blk, int n_g,
@@ -2252,14 +2510,6 @@ static void e8_gemv_row1(
             acc1 = vfmaq_f32(acc1, w1, vld1q_f32(xp + 4));
         }
         a = hsum_f32x4(vaddq_f32(acc0, acc1));
-#elif KIRI_AVX2
-        __m256 acc0 = _mm256_setzero_ps();
-        for (int b = b0; b < fb1; ++b) {
-            int8_t tmp[8];
-            const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
-            acc0 = _mm256_fmadd_ps(load_i8x8_to_m256(u4), _mm256_loadu_ps(x_row + b * 8), acc0);
-        }
-        a = hsum_m256(acc0);
 #elif KIRI_WASM_SIMD128
         v128_t acc0 = wasm_f32x4_splat(0.0f);
         v128_t acc1 = wasm_f32x4_splat(0.0f);
@@ -2274,10 +2524,17 @@ static void e8_gemv_row1(
         }
         a = hsum_v128_f32(wasm_f32x4_add(acc0, acc1));
 #else
-        for (int b = b0; b < fb1; ++b) {
-            int8_t tmp[8];
-            const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
-            a += e8_dot_block_tail(u4, x_row + b * 8, 8);
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+        if (use_avx2) {
+            e8_dot_avx2<K_LVL>(row, lut, x_row, b0, fb1, B, a);
+        } else
+#endif
+        {
+            for (int b = b0; b < fb1; ++b) {
+                int8_t tmp[8];
+                const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
+                a += e8_dot_block_tail(u4, x_row + b * 8, 8);
+            }
         }
 #endif
         if (tail > 0 && b1 == B) {
@@ -2291,6 +2548,27 @@ static void e8_gemv_row1(
 }
 
 // MR=4 GEMV for E8 (4 output rows simultaneously sharing x loads)
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+template <int K_LVL>
+static KIRI_AVX_TARGET inline void e8_dot4_avx2(
+    const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
+    const int8_t* lut, const float* x_row, int b0, int fb1, int B,
+    float& a0, float& a1, float& a2, float& a3
+) {
+    __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+    __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+    for (int b = b0; b < fb1; ++b) {
+        __m256 xv = _mm256_loadu_ps(x_row + b * 8);
+        int8_t tmp[8];
+        v0 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r0, b, B, lut, tmp)), xv, v0);
+        v1 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r1, b, B, lut, tmp)), xv, v1);
+        v2 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r2, b, B, lut, tmp)), xv, v2);
+        v3 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r3, b, B, lut, tmp)), xv, v3);
+    }
+    a0 = hsum_m256(v0); a1 = hsum_m256(v1); a2 = hsum_m256(v2); a3 = hsum_m256(v3);
+}
+#endif
+
 template <int K_LVL>
 static void e8_gemv_rows4(
     int n0, int K, int B, int row_bytes, int g_blk, int n_g,
@@ -2426,18 +2704,6 @@ static void e8_gemv_rows4(
         a1 = hsum_f32x4(vaddq_f32(v1a, v1b));
         a2 = hsum_f32x4(vaddq_f32(v2a, v2b));
         a3 = hsum_f32x4(vaddq_f32(v3a, v3b));
-#elif KIRI_AVX2
-        __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
-        __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
-        for (int b = b0; b < fb1; ++b) {
-            __m256 xv = _mm256_loadu_ps(x_row + b * 8);
-            int8_t tmp[8];
-            v0 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r0, b, B, lut, tmp)), xv, v0);
-            v1 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r1, b, B, lut, tmp)), xv, v1);
-            v2 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r2, b, B, lut, tmp)), xv, v2);
-            v3 = _mm256_fmadd_ps(load_i8x8_to_m256(e8_decode_block_ptr<K_LVL>(r3, b, B, lut, tmp)), xv, v3);
-        }
-        a0 = hsum_m256(v0); a1 = hsum_m256(v1); a2 = hsum_m256(v2); a3 = hsum_m256(v3);
 #elif KIRI_WASM_SIMD128
         v128_t v0a = wasm_f32x4_splat(0.0f), v0b = wasm_f32x4_splat(0.0f);
         v128_t v1a = wasm_f32x4_splat(0.0f), v1b = wasm_f32x4_splat(0.0f);
@@ -2467,13 +2733,20 @@ static void e8_gemv_rows4(
         a2 = hsum_v128_f32(wasm_f32x4_add(v2a, v2b));
         a3 = hsum_v128_f32(wasm_f32x4_add(v3a, v3b));
 #else
-        for (int b = b0; b < fb1; ++b) {
-            int8_t tmp[8];
-            const float* xp = x_row + b * 8;
-            a0 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r0, b, B, lut, tmp), xp, 8);
-            a1 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r1, b, B, lut, tmp), xp, 8);
-            a2 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r2, b, B, lut, tmp), xp, 8);
-            a3 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r3, b, B, lut, tmp), xp, 8);
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+        if (use_avx2) {
+            e8_dot4_avx2<K_LVL>(r0, r1, r2, r3, lut, x_row, b0, fb1, B, a0, a1, a2, a3);
+        } else
+#endif
+        {
+            for (int b = b0; b < fb1; ++b) {
+                int8_t tmp[8];
+                const float* xp = x_row + b * 8;
+                a0 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r0, b, B, lut, tmp), xp, 8);
+                a1 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r1, b, B, lut, tmp), xp, 8);
+                a2 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r2, b, B, lut, tmp), xp, 8);
+                a3 += e8_dot_block_tail(e8_decode_block_ptr<K_LVL>(r3, b, B, lut, tmp), xp, 8);
+            }
         }
 #endif
         if (tail > 0 && b1 == B) {
@@ -2498,6 +2771,40 @@ static void e8_gemv_rows4(
 // MR=4, NR=4 GEMM tile for E8 (decode each 8-element block ONCE for 4 batch rows!)
 // Spill-free micro-panel GEMM: multiply decoded float weights w_tile[nb][len]
 // against X[m0..m0+mb-1][c0..c0+len-1], accumulating into acc[mb][nb].
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void panel_dot_avx2(
+    const float w_tile[4][128], int nb, int len,
+    const float* KIRI_RESTRICT x_f32, int m0, int mb, int K, int c0, float acc[32][4]
+) {
+    if (nb == 4 && !(len & 7)) {
+        for (int mr = 0; mr < mb; ++mr) {
+            const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
+            __m256 v[4] = {};
+            for (int j = 0; j < len; j += 8) {
+                __m256 x = _mm256_loadu_ps(xr + j);
+                for (int r = 0; r < 4; ++r)
+                    v[r] = _mm256_fmadd_ps(_mm256_loadu_ps(w_tile[r] + j), x, v[r]);
+            }
+            _mm_storeu_ps(acc[mr], _mm_add_ps(_mm_loadu_ps(acc[mr]), hsum_four_avx2(v)));
+        }
+        return;
+    }
+    for (int mr = 0; mr < mb; ++mr) {
+        const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
+        for (int nr = 0; nr < nb; ++nr) {
+            __m256 v = _mm256_setzero_ps();
+            int j = 0;
+            for (; j + 8 <= len; j += 8) {
+                v = _mm256_fmadd_ps(_mm256_loadu_ps(w_tile[nr] + j), _mm256_loadu_ps(xr + j), v);
+            }
+            float s = hsum_m256(v);
+            for (; j < len; ++j) s += w_tile[nr][j] * xr[j];
+            acc[mr][nr] += s;
+        }
+    }
+}
+#endif
+
 KIRI_INLINE void panel_dot_accum(
     const float w_tile[4][128], int nb, int len,
     const float* KIRI_RESTRICT x_f32, int m0, int mb, int K, int c0,
@@ -2568,20 +2875,6 @@ KIRI_INLINE void panel_dot_accum(
             acc[mr][nr] += s;
         }
     }
-#elif KIRI_AVX2
-    for (int mr = 0; mr < mb; ++mr) {
-        const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
-        for (int nr = 0; nr < nb; ++nr) {
-            __m256 v = _mm256_setzero_ps();
-            int j = 0;
-            for (; j + 8 <= len; j += 8) {
-                v = _mm256_fmadd_ps(_mm256_loadu_ps(w_tile[nr] + j), _mm256_loadu_ps(xr + j), v);
-            }
-            float s = hsum_m256(v);
-            for (; j < len; ++j) s += w_tile[nr][j] * xr[j];
-            acc[mr][nr] += s;
-        }
-    }
 #elif KIRI_WASM_SIMD128
     for (int mr = 0; mr < mb; ++mr) {
         const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
@@ -2597,16 +2890,54 @@ KIRI_INLINE void panel_dot_accum(
         }
     }
 #else
-    for (int mr = 0; mr < mb; ++mr) {
-        const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
-        for (int nr = 0; nr < nb; ++nr) {
-            float s = 0.0f;
-            for (int j = 0; j < len; ++j) s += w_tile[nr][j] * xr[j];
-            acc[mr][nr] += s;
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2) {
+        panel_dot_avx2(w_tile, nb, len, x_f32, m0, mb, K, c0, acc);
+    } else
+#endif
+    {
+        for (int mr = 0; mr < mb; ++mr) {
+            const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
+            for (int nr = 0; nr < nb; ++nr) {
+                float s = 0.0f;
+                for (int j = 0; j < len; ++j) s += w_tile[nr][j] * xr[j];
+                acc[mr][nr] += s;
+            }
         }
     }
 #endif
 }
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+template <bool SYM>
+static KIRI_AVX_TARGET inline void unpack_w4_avx2(const uint8_t* src, float* dst, int count) {
+    for (int t = 0; t < count; t += 16) {
+        __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + t / 2));
+        __m128i q = _mm_and_si128(_mm_unpacklo_epi8(raw, _mm_srli_epi16(raw, 4)), _mm_set1_epi8(15));
+        if constexpr (SYM) q = _mm_sub_epi8(q, _mm_set1_epi8(8));
+        _mm256_storeu_ps(dst + t, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)));
+        _mm256_storeu_ps(dst + t + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8))));
+    }
+}
+#endif
+
+template <bool SYM>
+KIRI_INLINE void unpack_w4_tile(const uint8_t* src, float* dst, int first, int count) {
+    int t = 0;
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2 && !(first & 1) && count >= 16) {
+        t = count & ~15;
+        unpack_w4_avx2<SYM>(src + first / 2, dst, t);
+    }
+#endif
+    for (; t < count; ++t) {
+        int j = first + t;
+        uint8_t b = src[j >> 1];
+        int q = (j & 1) ? b >> 4 : b & 15;
+        dst[t] = static_cast<float>(SYM ? q - 8 : q);
+    }
+}
+
 
 // Decode-once-per-tile GEMM for W4: unpack each group of 4 rows ONCE into L1 w_tile[4][128]
 template <bool SYM>
@@ -2635,13 +2966,7 @@ static void w4_gemm_tile_n4(
             // Fast path: whole group fits in 2KB L1 w_tile, single scale mul per (m, nr)
             for (int nr = 0; nr < nb; ++nr) {
                 const uint8_t* rp = qp + static_cast<size_t>(n0 + nr) * K_packed;
-                for (int t = 0; t < g_len; ++t) {
-                    int j = c0 + t;
-                    uint8_t b = rp[j >> 1];
-                    int q = (j & 1) ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
-                    if constexpr (SYM) q -= 8;
-                    w_tile[nr][t] = static_cast<float>(q);
-                }
+                unpack_w4_tile<SYM>(rp, w_tile[nr], c0, g_len);
             }
             float acc[32][4] = {};
             panel_dot_accum(w_tile, nb, g_len, x_f32, 0, M, K, c0, acc);
@@ -2666,13 +2991,7 @@ static void w4_gemm_tile_n4(
                     int len = kc1 - kc0;
                     for (int nr = 0; nr < nb; ++nr) {
                         const uint8_t* rp = qp + static_cast<size_t>(n0 + nr) * K_packed;
-                        for (int t = 0; t < len; ++t) {
-                            int j = kc0 + t;
-                            uint8_t b = rp[j >> 1];
-                            int q = (j & 1) ? static_cast<int>(b >> 4) : static_cast<int>(b & 0x0Fu);
-                            if constexpr (SYM) q -= 8;
-                            w_tile[nr][t] = static_cast<float>(q);
-                        }
+                        unpack_w4_tile<SYM>(rp, w_tile[nr], kc0, len);
                     }
                     panel_dot_accum(w_tile, nb, len, x_f32, m0, mb, K, kc0, acc);
                 }
@@ -2853,6 +3172,27 @@ static void e8_gemm_tile_n4(
 // Zero bit-unpacking, zero int8->f32 widening, direct L1 SIMD FMA!
 // ---------------------------------------------------------------------------
 
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void e8_k2_dot_avx2(
+    const uint8_t* row, const float* lut_f32, const float* x_row, int b0, int fb1, float& a
+) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int b = b0;
+    for (; b + 1 < fb1; b += 2) {
+        acc0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(row[b]) << 3)),
+                               _mm256_loadu_ps(x_row + b * 8), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(row[b + 1]) << 3)),
+                               _mm256_loadu_ps(x_row + (b + 1) * 8), acc1);
+    }
+    for (; b < fb1; ++b) {
+        acc0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(row[b]) << 3)),
+                               _mm256_loadu_ps(x_row + b * 8), acc0);
+    }
+    a = hsum_m256(_mm256_add_ps(acc0, acc1));
+}
+#endif
+
 static void e8_k2_gemv_row1(
     int n, int K, int B, int row_bytes, int g_blk, int n_g,
     const uint8_t* KIRI_RESTRICT codes,
@@ -2892,21 +3232,6 @@ static void e8_k2_gemv_row1(
             acc1 = vfmaq_f32(acc1, vld1q_f32(w + 4), vld1q_f32(xp + 4));
         }
         a = hsum_f32x4(vaddq_f32(acc0, acc1));
-#elif KIRI_AVX2
-        __m256 acc0 = _mm256_setzero_ps();
-        __m256 acc1 = _mm256_setzero_ps();
-        int b = b0;
-        for (; b + 1 < fb1; b += 2) {
-            acc0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(row[b]) << 3)),
-                                   _mm256_loadu_ps(x_row + b * 8), acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(row[b + 1]) << 3)),
-                                   _mm256_loadu_ps(x_row + (b + 1) * 8), acc1);
-        }
-        for (; b < fb1; ++b) {
-            acc0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(row[b]) << 3)),
-                                   _mm256_loadu_ps(x_row + b * 8), acc0);
-        }
-        a = hsum_m256(_mm256_add_ps(acc0, acc1));
 #elif KIRI_WASM_SIMD128
         v128_t acc0 = wasm_f32x4_splat(0.0f);
         v128_t acc1 = wasm_f32x4_splat(0.0f);
@@ -2918,10 +3243,17 @@ static void e8_k2_gemv_row1(
         }
         a = hsum_v128_f32(wasm_f32x4_add(acc0, acc1));
 #else
-        for (int b = b0; b < fb1; ++b) {
-            const float* w = lut_f32 + (static_cast<uint32_t>(row[b]) << 3);
-            const float* xp = x_row + b * 8;
-            for (int i = 0; i < 8; ++i) a += w[i] * xp[i];
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+        if (use_avx2) {
+            e8_k2_dot_avx2(row, lut_f32, x_row, b0, fb1, a);
+        } else
+#endif
+        {
+            for (int b = b0; b < fb1; ++b) {
+                const float* w = lut_f32 + (static_cast<uint32_t>(row[b]) << 3);
+                const float* xp = x_row + b * 8;
+                for (int i = 0; i < 8; ++i) a += w[i] * xp[i];
+            }
         }
 #endif
         if (tail > 0 && b1 == B) {
@@ -2933,6 +3265,38 @@ static void e8_k2_gemv_row1(
     }
     out[n] = tot;
 }
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void e8_k2_dot4_avx2(
+    const uint8_t* r0, const uint8_t* r1, const uint8_t* r2, const uint8_t* r3,
+    const float* lut_f32, const float* x_row, int b0, int fb1,
+    float& a0, float& a1, float& a2, float& a3
+) {
+    __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+    __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+    int b = b0;
+    for (; b + 1 < fb1; b += 2) {
+        __m256 xa = _mm256_loadu_ps(x_row + b * 8);
+        __m256 xb = _mm256_loadu_ps(x_row + (b + 1) * 8);
+        v0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r0[b]) << 3)), xa, v0);
+        v1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r1[b]) << 3)), xa, v1);
+        v2 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r2[b]) << 3)), xa, v2);
+        v3 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r3[b]) << 3)), xa, v3);
+        v0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r0[b + 1]) << 3)), xb, v0);
+        v1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r1[b + 1]) << 3)), xb, v1);
+        v2 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r2[b + 1]) << 3)), xb, v2);
+        v3 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r3[b + 1]) << 3)), xb, v3);
+    }
+    for (; b < fb1; ++b) {
+        __m256 xv = _mm256_loadu_ps(x_row + b * 8);
+        v0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r0[b]) << 3)), xv, v0);
+        v1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r1[b]) << 3)), xv, v1);
+        v2 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r2[b]) << 3)), xv, v2);
+        v3 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r3[b]) << 3)), xv, v3);
+    }
+    a0 = hsum_m256(v0); a1 = hsum_m256(v1); a2 = hsum_m256(v2); a3 = hsum_m256(v3);
+}
+#endif
 
 static void e8_k2_gemv_rows4(
     int n0, int K, int B, int row_bytes, int g_blk, int n_g,
@@ -3019,30 +3383,6 @@ static void e8_k2_gemv_rows4(
         a1 = hsum_f32x4(vaddq_f32(v1a, v1b));
         a2 = hsum_f32x4(vaddq_f32(v2a, v2b));
         a3 = hsum_f32x4(vaddq_f32(v3a, v3b));
-#elif KIRI_AVX2
-        __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
-        __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
-        int b = b0;
-        for (; b + 1 < fb1; b += 2) {
-            __m256 xa = _mm256_loadu_ps(x_row + b * 8);
-            __m256 xb = _mm256_loadu_ps(x_row + (b + 1) * 8);
-            v0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r0[b]) << 3)), xa, v0);
-            v1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r1[b]) << 3)), xa, v1);
-            v2 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r2[b]) << 3)), xa, v2);
-            v3 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r3[b]) << 3)), xa, v3);
-            v0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r0[b + 1]) << 3)), xb, v0);
-            v1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r1[b + 1]) << 3)), xb, v1);
-            v2 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r2[b + 1]) << 3)), xb, v2);
-            v3 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r3[b + 1]) << 3)), xb, v3);
-        }
-        for (; b < fb1; ++b) {
-            __m256 xv = _mm256_loadu_ps(x_row + b * 8);
-            v0 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r0[b]) << 3)), xv, v0);
-            v1 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r1[b]) << 3)), xv, v1);
-            v2 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r2[b]) << 3)), xv, v2);
-            v3 = _mm256_fmadd_ps(_mm256_load_ps(lut_f32 + (static_cast<uint32_t>(r3[b]) << 3)), xv, v3);
-        }
-        a0 = hsum_m256(v0); a1 = hsum_m256(v1); a2 = hsum_m256(v2); a3 = hsum_m256(v3);
 #elif KIRI_WASM_SIMD128
         v128_t v0a = wasm_f32x4_splat(0.0f), v0b = wasm_f32x4_splat(0.0f);
         v128_t v1a = wasm_f32x4_splat(0.0f), v1b = wasm_f32x4_splat(0.0f);
@@ -3070,15 +3410,22 @@ static void e8_k2_gemv_rows4(
         a2 = hsum_v128_f32(wasm_f32x4_add(v2a, v2b));
         a3 = hsum_v128_f32(wasm_f32x4_add(v3a, v3b));
 #else
-        for (int b = b0; b < fb1; ++b) {
-            const float* xp = x_row + b * 8;
-            const float* w0 = lut_f32 + (static_cast<uint32_t>(r0[b]) << 3);
-            const float* w1 = lut_f32 + (static_cast<uint32_t>(r1[b]) << 3);
-            const float* w2 = lut_f32 + (static_cast<uint32_t>(r2[b]) << 3);
-            const float* w3 = lut_f32 + (static_cast<uint32_t>(r3[b]) << 3);
-            for (int i = 0; i < 8; ++i) {
-                float xv = xp[i];
-                a0 += w0[i] * xv; a1 += w1[i] * xv; a2 += w2[i] * xv; a3 += w3[i] * xv;
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+        if (use_avx2) {
+            e8_k2_dot4_avx2(r0, r1, r2, r3, lut_f32, x_row, b0, fb1, a0, a1, a2, a3);
+        } else
+#endif
+        {
+            for (int b = b0; b < fb1; ++b) {
+                const float* xp = x_row + b * 8;
+                const float* w0 = lut_f32 + (static_cast<uint32_t>(r0[b]) << 3);
+                const float* w1 = lut_f32 + (static_cast<uint32_t>(r1[b]) << 3);
+                const float* w2 = lut_f32 + (static_cast<uint32_t>(r2[b]) << 3);
+                const float* w3 = lut_f32 + (static_cast<uint32_t>(r3[b]) << 3);
+                for (int i = 0; i < 8; ++i) {
+                    float xv = xp[i];
+                    a0 += w0[i] * xv; a1 += w1[i] * xv; a2 += w2[i] * xv; a3 += w3[i] * xv;
+                }
             }
         }
 #endif
@@ -3226,6 +3573,17 @@ static void dispatch_e8(
     }
 }
 
+#if (KIRI_AVX2 && (defined(__F16C__) || defined(_MSC_VER))) || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void store_f16_avx2(
+    const float* src, uint16_t* d, size_t n, size_t& i
+) {
+    for (; i + 8 <= n; i += 8) {
+        __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d + i), h);
+    }
+}
+#endif
+
 static void store_out_from_f32(const float* src, void* dst, int dtype, size_t n) {
     if (dtype == DT_F32) {
         kiri_memcpy(dst, src, n * sizeof(float));
@@ -3240,11 +3598,8 @@ static void store_out_from_f32(const float* src, void* dst, int dtype, size_t n)
             float16x4_t h1 = vcvt_f16_f32(vld1q_f32(src + i + 4));
             vst1q_u16(d + i, vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
         }
-#elif KIRI_AVX2 && defined(__F16C__)
-        for (; i + 8 <= n; i += 8) {
-            __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(d + i), h);
-        }
+#elif (KIRI_AVX2 && (defined(__F16C__) || defined(_MSC_VER))) || KIRI_AUTO_AVX2
+        if (use_avx2) store_f16_avx2(src, d, n, i);
 #endif
         for (; i < n; ++i) d[i] = f32_to_f16_bits(src[i]);
         return;
@@ -3282,6 +3637,18 @@ KIRI_INLINE void fwht_in_place_f32(float* buf, int block_size) {
     }
 }
 
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void dot_avx2(
+    const float* a, const float* b, int& j, int n, float& acc
+) {
+    __m256 v0 = _mm256_setzero_ps();
+    for (; j + 8 <= n; j += 8) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), v0);
+    }
+    acc = hsum_m256(v0);
+}
+#endif
+
 KIRI_INLINE float f32_dot(const float* KIRI_RESTRICT a, const float* KIRI_RESTRICT b, int n) {
     int j = 0;
     float acc = 0.0f;
@@ -3293,12 +3660,8 @@ KIRI_INLINE float f32_dot(const float* KIRI_RESTRICT a, const float* KIRI_RESTRI
         v1 = vfmaq_f32(v1, vld1q_f32(a + j + 4), vld1q_f32(b + j + 4));
     }
     acc = hsum_f32x4(vaddq_f32(v0, v1));
-#elif KIRI_AVX2
-    __m256 v0 = _mm256_setzero_ps();
-    for (; j + 8 <= n; j += 8) {
-        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), v0);
-    }
-    acc = hsum_m256(v0);
+#elif KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2) dot_avx2(a, b, j, n, acc);
 #elif KIRI_WASM_SIMD128
     v128_t v0 = wasm_f32x4_splat(0.0f);
     v128_t v1 = wasm_f32x4_splat(0.0f);
@@ -3312,6 +3675,28 @@ KIRI_INLINE float f32_dot(const float* KIRI_RESTRICT a, const float* KIRI_RESTRI
     return acc;
 }
 
+bool prepare_scratch(ScratchBuf*& storage, const ScratchPlan& plan) {
+    (void)get_pool();
+    if (plan.uses_e8) {
+        (void)ensure_e8_lut_k2_f32();
+        (void)ensure_e8_lut_k3();
+        (void)ensure_e8_lut_k4();
+    }
+    storage = new ScratchBuf();
+    auto reserve = [](auto& buf, uint64_t n) {
+        return n == 0 || (n <= SIZE_MAX / sizeof(float) && ensure_vec(buf, static_cast<size_t>(n)));
+    };
+    auto& sb = *storage;
+#if KIRI_HAS_CBLAS && !defined(__wasm__)
+    if (!reserve(sb.e8_w_chunk, plan.e8_chunk)) return false;
+#endif
+    return reserve(sb.x_f32, plan.input) && reserve(sb.x_rot_f32, plan.rotated) &&
+           reserve(sb.x_even, plan.split) && reserve(sb.x_odd, plan.split) &&
+           reserve(sb.x_gsum, plan.sums) && reserve(sb.out_f32, plan.output) &&
+           reserve(sb.scales_f32, plan.scales) && reserve(sb.zeros_f32, plan.zeros) &&
+           reserve(sb.bias_f32, plan.bias);
+}
+
 } // namespace kiri_cpu
 
 // ---------------------------------------------------------------------------
@@ -3320,30 +3705,43 @@ KIRI_INLINE float f32_dot(const float* KIRI_RESTRICT a, const float* KIRI_RESTRI
 
 extern "C" {
 
-KIRI_EXPORT void kiri_cpu_init(void) {
+KIRI_EXPORT uint32_t kiri_cpu_features(void) {
+    uint32_t features = 0;
+    if (KIRI_HAS_CBLAS) features |= KIRI_CPU_CBLAS;
+#if defined(KIRI_USE_ACCELERATE)
+    features |= KIRI_CPU_ACCELERATE;
+#endif
+    if (kiri_cpu::use_avx2) features |= KIRI_CPU_AVX2_FMA;
+    if (KIRI_NEON) features |= KIRI_CPU_NEON;
+    if (KIRI_WASM_SIMD128) features |= KIRI_CPU_WASM_SIMD128;
+    if (KIRI_AUTO_AVX2) features |= KIRI_CPU_RUNTIME_AVX2;
+    return features;
+}
+
+KIRI_EXPORT void kiri_cpu_init(void) KIRI_ABI_TRY {
     (void)kiri_cpu::get_pool();
     (void)kiri_cpu::ensure_e8_lut_k2_f32();
     (void)kiri_cpu::ensure_e8_lut_k3();
     (void)kiri_cpu::ensure_e8_lut_k4();
-}
+} KIRI_CATCH_VOID
 
-KIRI_EXPORT int kiri_cpu_num_threads(void) {
+KIRI_EXPORT int kiri_cpu_num_threads(void) KIRI_ABI_TRY {
     return kiri_cpu::get_pool().num_threads();
-}
+} KIRI_CATCH_STATUS
 
-KIRI_EXPORT void kiri_cpu_set_num_threads(int n) {
+KIRI_EXPORT void kiri_cpu_set_num_threads(int n) KIRI_ABI_TRY {
     kiri_cpu::get_pool().set_num_threads(n);
-}
+} KIRI_CATCH_VOID
 
 KIRI_EXPORT void kiri_cpu_reserve_scratch(
     size_t max_mk, size_t max_mn, size_t max_n_sc, size_t max_n
-) {
+) KIRI_ABI_TRY {
     using namespace kiri_cpu;
     (void)get_pool();
     (void)ensure_e8_lut_k2_f32();
     (void)ensure_e8_lut_k3();
     (void)ensure_e8_lut_k4();
-    ScratchBuf& sb = g_scratch;
+    ScratchBuf& sb = active_scratch();
     if (max_mk > 0) {
         ensure_vec(sb.x_f32, max_mk);
         ensure_vec(sb.x_rot_f32, max_mk);
@@ -3361,18 +3759,18 @@ KIRI_EXPORT void kiri_cpu_reserve_scratch(
     if (max_n > 0) {
         ensure_vec(sb.bias_f32, max_n);
     }
-}
+} KIRI_CATCH_VOID
 
-KIRI_EXPORT void kiri_cpu_reserve_e8_chunk(size_t max_k) {
+KIRI_EXPORT void kiri_cpu_reserve_e8_chunk(size_t max_k) KIRI_ABI_TRY {
 #if !defined(__wasm__)
     using namespace kiri_cpu;
     if (max_k > 0) {
-        ensure_vec(g_scratch.e8_w_chunk, static_cast<size_t>(256) * max_k);
+        ensure_vec(active_scratch().e8_w_chunk, static_cast<size_t>(256) * max_k);
     }
 #else
     (void)max_k;
 #endif
-}
+} KIRI_CATCH_VOID
 
 KIRI_EXPORT int kiri_cpu_w4_linear(
     int M, int N, int K,
@@ -3383,7 +3781,7 @@ KIRI_EXPORT int kiri_cpu_w4_linear(
     const void* bias, int b_dtype,
     void* out,
     int group_size, int symmetric
-) {
+) KIRI_ABI_TRY {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (!x || !qweight_packed || !scales || !out) return -1;
 
@@ -3395,12 +3793,13 @@ KIRI_EXPORT int kiri_cpu_w4_linear(
     int K_packed = K_half;
     float min_s = (s_dtype == DT_F16) ? KIRI_MIN_SCALE_F16 : KIRI_MIN_SCALE_F32;
 
-    ScratchBuf& sb = g_scratch;
+    ScratchBuf& sb = active_scratch();
     const float* x_f32_ptr = nullptr;
     if (x_dtype == DT_F32) {
         x_f32_ptr = static_cast<const float*>(x);
     } else {
         float* xf = ensure_vec(sb.x_f32, static_cast<size_t>(M) * K);
+        if (!xf) return KIRI_ERR_OOM;
         convert_to_f32(x, x_dtype, xf, static_cast<size_t>(M) * K);
         x_f32_ptr = xf;
     }
@@ -3410,12 +3809,14 @@ KIRI_EXPORT int kiri_cpu_w4_linear(
     if (M == 1) {
         x_even = ensure_vec(sb.x_even, static_cast<size_t>(M) * K_half);
         x_odd  = ensure_vec(sb.x_odd,  static_cast<size_t>(M) * K_half);
+        if (!x_even || !x_odd) return KIRI_ERR_OOM;
         prepare_x_split_w4(x_f32_ptr, M, K, x_even, x_odd);
     }
 
     float* x_gsum = nullptr;
     if (!sym) {
         x_gsum = ensure_vec(sb.x_gsum, static_cast<size_t>(M) * n_g);
+        if (!x_gsum) return KIRI_ERR_OOM;
         compute_x_group_sums(x_f32_ptr, M, K, g, n_g, x_gsum);
     }
 
@@ -3423,6 +3824,7 @@ KIRI_EXPORT int kiri_cpu_w4_linear(
     float* sc_f32 = ensure_vec(sb.scales_f32, n_sc);
     float* zp_f32 = sym ? nullptr : ensure_vec(sb.zeros_f32, n_sc);
     float* b_f32  = bias ? ensure_vec(sb.bias_f32, static_cast<size_t>(N)) : nullptr;
+    if (!sc_f32 || (!sym && !zp_f32) || (bias && !b_f32)) return KIRI_ERR_OOM;
     load_params_f32(scales, s_dtype, n_sc, min_s, true, sc_f32,
                     sym ? nullptr : zeros, z_dtype, sym ? 0 : n_sc, zp_f32,
                     bias, b_dtype, bias ? static_cast<size_t>(N) : 0, b_f32);
@@ -3430,6 +3832,7 @@ KIRI_EXPORT int kiri_cpu_w4_linear(
     float* out_f32 = (x_dtype == DT_F32)
         ? static_cast<float*>(out)
         : ensure_vec(sb.out_f32, static_cast<size_t>(M) * N);
+    if (!out_f32) return KIRI_ERR_OOM;
 
     ThreadPool& pool = get_pool();
     if (M == 1) {
@@ -3501,7 +3904,7 @@ KIRI_EXPORT int kiri_cpu_w4_linear(
         store_out_from_f32(out_f32, out, x_dtype, static_cast<size_t>(M) * N);
     }
     return 0;
-}
+} KIRI_CATCH_STATUS
 
 static int kiri_cpu_w8_linear_impl(
     int M, int N, int K,
@@ -3522,12 +3925,13 @@ static int kiri_cpu_w8_linear_impl(
     int n_g = (K + g - 1) / g;
     float min_s = (s_dtype == DT_F16) ? KIRI_MIN_SCALE_F16 : KIRI_MIN_SCALE_F32;
 
-    ScratchBuf& sb = g_scratch;
+    ScratchBuf& sb = active_scratch();
     const float* x_f32_ptr = nullptr;
     if (x_dtype == DT_F32) {
         x_f32_ptr = static_cast<const float*>(x);
     } else {
         float* xf = ensure_vec(sb.x_f32, static_cast<size_t>(M) * K);
+        if (!xf) return KIRI_ERR_OOM;
         convert_to_f32(x, x_dtype, xf, static_cast<size_t>(M) * K);
         x_f32_ptr = xf;
     }
@@ -3535,6 +3939,7 @@ static int kiri_cpu_w8_linear_impl(
     float* x_gsum = nullptr;
     if (!sym) {
         x_gsum = ensure_vec(sb.x_gsum, static_cast<size_t>(M) * n_g);
+        if (!x_gsum) return KIRI_ERR_OOM;
         compute_x_group_sums(x_f32_ptr, M, K, g, n_g, x_gsum);
     }
 
@@ -3542,6 +3947,7 @@ static int kiri_cpu_w8_linear_impl(
     float* sc_f32 = ensure_vec(sb.scales_f32, n_sc);
     float* zp_f32 = sym ? nullptr : ensure_vec(sb.zeros_f32, n_sc);
     float* b_f32  = bias ? ensure_vec(sb.bias_f32, static_cast<size_t>(N)) : nullptr;
+    if (!sc_f32 || (!sym && !zp_f32) || (bias && !b_f32)) return KIRI_ERR_OOM;
     load_params_f32(scales, s_dtype, n_sc, min_s, true, sc_f32,
                     sym ? nullptr : zeros, z_dtype, sym ? 0 : n_sc, zp_f32,
                     bias, b_dtype, bias ? static_cast<size_t>(N) : 0, b_f32);
@@ -3549,6 +3955,7 @@ static int kiri_cpu_w8_linear_impl(
     float* out_f32 = (x_dtype == DT_F32)
         ? static_cast<float*>(out)
         : ensure_vec(sb.out_f32, static_cast<size_t>(M) * N);
+    if (!out_f32) return KIRI_ERR_OOM;
 
     ThreadPool& pool = get_pool();
     if (M == 1) {
@@ -3630,13 +4037,12 @@ KIRI_EXPORT int kiri_cpu_w8_linear(
     const void* bias, int b_dtype,
     void* out,
     int group_size
-) {
+) KIRI_ABI_TRY {
     return kiri_cpu_w8_linear_impl(
         M, N, K, x, x_dtype, qweight, scales, s_dtype, nullptr, KIRI_DT_NONE, bias, b_dtype, out, group_size, 1
     );
-}
+} KIRI_CATCH_STATUS
 
-#if defined(__wasm__)
 KIRI_EXPORT int kiri_cpu_w8_linear_ex(
     int M, int N, int K,
     const void* x, int x_dtype,
@@ -3646,12 +4052,11 @@ KIRI_EXPORT int kiri_cpu_w8_linear_ex(
     const void* bias, int b_dtype,
     void* out,
     int group_size, int symmetric
-) {
+) KIRI_ABI_TRY {
     return kiri_cpu_w8_linear_impl(
         M, N, K, x, x_dtype, qweight, scales, s_dtype, zeros, z_dtype, bias, b_dtype, out, group_size, symmetric
     );
-}
-#endif
+} KIRI_CATCH_STATUS
 
 KIRI_EXPORT int kiri_cpu_e8_linear(
     int M, int N, int K,
@@ -3661,7 +4066,7 @@ KIRI_EXPORT int kiri_cpu_e8_linear(
     const void* bias, int b_dtype,
     void* out,
     int k, int group_blocks
-) {
+) KIRI_ABI_TRY {
     if (M <= 0 || N <= 0 || K <= 0) return 0;
     if (!x || !codes || !scales || !out) return -1;
     if (k < 2 || k > 6) return -2;
@@ -3673,12 +4078,13 @@ KIRI_EXPORT int kiri_cpu_e8_linear(
     int bits_per_block = 4 * k;
     int row_bytes = (B * bits_per_block + 7) / 8;
 
-    ScratchBuf& sb = g_scratch;
+    ScratchBuf& sb = active_scratch();
     const float* x_f32_ptr = nullptr;
     if (x_dtype == DT_F32) {
         x_f32_ptr = static_cast<const float*>(x);
     } else {
         float* xf = ensure_vec(sb.x_f32, static_cast<size_t>(M) * K);
+        if (!xf) return KIRI_ERR_OOM;
         convert_to_f32(x, x_dtype, xf, static_cast<size_t>(M) * K);
         x_f32_ptr = xf;
     }
@@ -3689,6 +4095,7 @@ KIRI_EXPORT int kiri_cpu_e8_linear(
             b_f32 = static_cast<const float*>(bias);
         } else {
             float* bf = ensure_vec(sb.bias_f32, static_cast<size_t>(N));
+            if (!bf) return KIRI_ERR_OOM;
             convert_to_f32(bias, b_dtype, bf, static_cast<size_t>(N));
             b_f32 = bf;
         }
@@ -3697,6 +4104,7 @@ KIRI_EXPORT int kiri_cpu_e8_linear(
     float* out_f32 = (x_dtype == DT_F32)
         ? static_cast<float*>(out)
         : ensure_vec(sb.out_f32, static_cast<size_t>(M) * N);
+    if (!out_f32) return KIRI_ERR_OOM;
 
 #if KIRI_HAS_CBLAS && !defined(__wasm__)
     // L2-hot Chunked Dequant (chunk_n = 256) + BLAS-3 cblas_sgemm hybrid path for M >= 16.
@@ -3754,6 +4162,7 @@ KIRI_EXPORT int kiri_cpu_e8_linear(
 
     size_t n_sc = static_cast<size_t>(N) * n_g;
     float* sc_f32 = ensure_vec(sb.scales_f32, n_sc);
+    if (!sc_f32) return KIRI_ERR_OOM;
     load_params_f32(scales, s_dtype, n_sc, 0.0f, false, sc_f32,
                     nullptr, DT_NONE, 0, nullptr,
                     nullptr, DT_NONE, 0, nullptr);
@@ -3787,7 +4196,7 @@ KIRI_EXPORT int kiri_cpu_e8_linear(
         store_out_from_f32(out_f32, out, x_dtype, static_cast<size_t>(M) * N);
     }
     return 0;
-}
+} KIRI_CATCH_STATUS
 
 } // extern "C"
 
@@ -3799,6 +4208,18 @@ KIRI_INLINE float load_one_scale_f32(const void* scales, int s_dtype, size_t idx
     if (s_dtype == DT_BF16) return bf16_bits_to_f32(static_cast<const uint16_t*>(scales)[idx]);
     return 1.0f;
 }
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET inline void dequant_k2_avx2(
+    const uint8_t* row, const float* lut, float* dst, int b0, int fb1, float sc
+) {
+    const __m256 vsc = _mm256_set1_ps(sc);
+    for (int b = b0; b < fb1; ++b) {
+        const float* w = lut + (static_cast<size_t>(row[b]) << 3);
+        _mm256_storeu_ps(dst + (b << 3), _mm256_mul_ps(_mm256_load_ps(w), vsc));
+    }
+}
+#endif
 
 static void e8_dequant_rows_k2_impl(
     const uint8_t* KIRI_RESTRICT codes,
@@ -3828,12 +4249,6 @@ static void e8_dequant_rows_k2_impl(
                     vst1q_f32(d,     vmulq_f32(vld1q_f32(w),     vsc));
                     vst1q_f32(d + 4, vmulq_f32(vld1q_f32(w + 4), vsc));
                 }
-#elif KIRI_AVX2
-                const __m256 vsc = _mm256_set1_ps(sc);
-                for (int b = b0; b < fb1; ++b) {
-                    const float* w = lut + (static_cast<size_t>(row[b]) << 3);
-                    _mm256_storeu_ps(dst + (b << 3), _mm256_mul_ps(_mm256_load_ps(w), vsc));
-                }
 #elif KIRI_WASM_SIMD128
                 const v128_t vsc = wasm_f32x4_splat(sc);
                 for (int b = b0; b < fb1; ++b) {
@@ -3843,10 +4258,17 @@ static void e8_dequant_rows_k2_impl(
                     wasm_v128_store(d + 4, wasm_f32x4_mul(wasm_v128_load(w + 4), vsc));
                 }
 #else
-                for (int b = b0; b < fb1; ++b) {
-                    const float* w = lut + (static_cast<size_t>(row[b]) << 3);
-                    float* d = dst + (b << 3);
-                    for (int i = 0; i < 8; ++i) d[i] = w[i] * sc;
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+                if (use_avx2) {
+                    dequant_k2_avx2(row, lut, dst, b0, fb1, sc);
+                } else
+#endif
+                {
+                    for (int b = b0; b < fb1; ++b) {
+                        const float* w = lut + (static_cast<size_t>(row[b]) << 3);
+                        float* d = dst + (b << 3);
+                        for (int i = 0; i < 8; ++i) d[i] = w[i] * sc;
+                    }
                 }
 #endif
                 if (tail > 0 && b1 == B) {
@@ -3863,6 +4285,20 @@ static void e8_dequant_rows_k2_impl(
         run_range(0, valid_n);
     }
 }
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+template <int K_LVL>
+static KIRI_AVX_TARGET inline void dequant_kn_avx2(
+    const uint8_t* row, const int8_t* lut, float* dst, int b0, int fb1, int B, float sc
+) {
+    const __m256 vsc = _mm256_set1_ps(sc);
+    for (int b = b0; b < fb1; ++b) {
+        int8_t tmp[8];
+        const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
+        _mm256_storeu_ps(dst + (b << 3), _mm256_mul_ps(load_i8x8_to_m256(u4), vsc));
+    }
+}
+#endif
 
 template <int K_LVL>
 static void e8_dequant_rows_kn_impl(
@@ -3896,13 +4332,6 @@ static void e8_dequant_rows_kn_impl(
                     vst1q_f32(d,     vmulq_f32(w0, vsc));
                     vst1q_f32(d + 4, vmulq_f32(w1, vsc));
                 }
-#elif KIRI_AVX2
-                const __m256 vsc = _mm256_set1_ps(sc);
-                for (int b = b0; b < fb1; ++b) {
-                    int8_t tmp[8];
-                    const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
-                    _mm256_storeu_ps(dst + (b << 3), _mm256_mul_ps(load_i8x8_to_m256(u4), vsc));
-                }
 #elif KIRI_WASM_SIMD128
                 const v128_t vsc = wasm_f32x4_splat(sc);
                 for (int b = b0; b < fb1; ++b) {
@@ -3915,11 +4344,18 @@ static void e8_dequant_rows_kn_impl(
                     wasm_v128_store(d + 4, wasm_f32x4_mul(w1, vsc));
                 }
 #else
-                for (int b = b0; b < fb1; ++b) {
-                    int8_t tmp[8];
-                    const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
-                    float* d = dst + (b << 3);
-                    for (int i = 0; i < 8; ++i) d[i] = static_cast<float>(u4[i]) * sc;
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+                if (use_avx2) {
+                    dequant_kn_avx2<K_LVL>(row, lut, dst, b0, fb1, B, sc);
+                } else
+#endif
+                {
+                    for (int b = b0; b < fb1; ++b) {
+                        int8_t tmp[8];
+                        const int8_t* u4 = e8_decode_block_ptr<K_LVL>(row, b, B, lut, tmp);
+                        float* d = dst + (b << 3);
+                        for (int i = 0; i < 8; ++i) d[i] = static_cast<float>(u4[i]) * sc;
+                    }
                 }
 #endif
                 if (tail > 0 && b1 == B) {
@@ -3948,7 +4384,7 @@ KIRI_EXPORT int kiri_cpu_e8_dequant_rows(
     float* dst_f32,
     int n_start, int chunk_n, int N, int K,
     int k_level, int group_blocks
-) {
+) KIRI_ABI_TRY {
     if (n_start < 0 || N < 0) return -2;
     if (chunk_n <= 0 || K <= 0 || n_start >= N) return 0;
     if (!codes || !scales || !dst_f32) return -1;
@@ -3982,13 +4418,13 @@ KIRI_EXPORT int kiri_cpu_e8_dequant_rows(
         default:
             return -2;
     }
-}
+} KIRI_CATCH_STATUS
 
 KIRI_EXPORT int kiri_cpu_fwht_block(
     const void* x, const int8_t* signs, void* y,
     int M, int stride_in, int stride_out, int n_head,
     int block_size, int inverse, int x_dtype
-) {
+) KIRI_ABI_TRY {
     if (M <= 0 || n_head <= 0) return 0;
     if (!x || !signs || !y) return -1;
     if (x_dtype != KIRI_DT_F32 && x_dtype != KIRI_DT_F16 && x_dtype != KIRI_DT_BF16) {
@@ -4101,7 +4537,7 @@ KIRI_EXPORT int kiri_cpu_fwht_block(
         process_rows(0, M);
     }
     return 0;
-}
+} KIRI_CATCH_STATUS
 
 static int kiri_cpu_lrq_u_add_impl(
     const void* h, const void* u_weight, const void* u_scales,
@@ -4120,7 +4556,7 @@ static int kiri_cpu_lrq_u_add_impl(
     if (R > 0 && (u_mode == KIRI_U_MODE_W4 || u_mode == KIRI_U_MODE_W8) && !u_scales) return -1;
 
     using namespace kiri_cpu;
-    ScratchBuf& sb = g_scratch;
+    ScratchBuf& sb = active_scratch();
     float* b_f32 = bias ? ensure_vec(sb.bias_f32, static_cast<size_t>(N)) : nullptr;
     if (bias) {
         if (!b_f32) return -1;
@@ -4298,7 +4734,7 @@ KIRI_EXPORT int kiri_cpu_lrq_u_add(
     const void* u_scales, int us_dtype,
     void* out, int out_dtype,
     int group_size
-) {
+) KIRI_ABI_TRY {
     int u_mode = (u_scales == nullptr)
         ? KIRI_U_MODE_LINEAR
         : (u_is_int8 ? KIRI_U_MODE_W8 : KIRI_U_MODE_W4);
@@ -4307,7 +4743,7 @@ KIRI_EXPORT int kiri_cpu_lrq_u_add(
         M, N, r, u_mode, group_size, 1,
         h_dtype, us_dtype, KIRI_DT_NONE, KIRI_DT_NONE, out_dtype
     );
-}
+} KIRI_CATCH_STATUS
 
 #if defined(__wasm__)
 KIRI_EXPORT int kiri_cpu_lrq_u_add_ex(
@@ -4316,13 +4752,13 @@ KIRI_EXPORT int kiri_cpu_lrq_u_add_ex(
     int M, int N, int R,
     int u_mode, int u_group_size, int u_symmetric,
     int x_dtype, int u_s_dtype, int u_z_dtype, int b_dtype
-) {
+) KIRI_ABI_TRY {
     return kiri_cpu_lrq_u_add_impl(
         h, u_weight, u_scales, u_zeros, bias, y,
         M, N, R, u_mode, u_group_size, u_symmetric,
         x_dtype, u_s_dtype, u_z_dtype, b_dtype, x_dtype
     );
-}
+} KIRI_CATCH_STATUS
 #endif
 
 static int kiri_cpu_fwht_e8_linear_impl(
@@ -4343,7 +4779,7 @@ static int kiri_cpu_fwht_e8_linear_impl(
     if ((K % block_size) != 0) return -3;
 
     using namespace kiri_cpu;
-    ScratchBuf& sb = g_scratch;
+    ScratchBuf& sb = active_scratch();
     float* x_rot = ensure_vec(sb.x_rot_f32, static_cast<size_t>(M) * static_cast<size_t>(K));
     if (!x_rot) return -1;
 
@@ -4422,13 +4858,13 @@ KIRI_EXPORT int kiri_cpu_fwht_e8_linear(
     const void* bias, int b_dtype,
     void* out,
     int k_level, int group_blocks
-) {
+) KIRI_ABI_TRY {
     return kiri_cpu_fwht_e8_linear_impl(
         x, fwht_signs, codes, scales, bias, out,
         M, N, K, k_level, group_blocks, fwht_block_size,
         x_dtype, s_dtype, b_dtype
     );
-}
+} KIRI_CATCH_STATUS
 
 } // extern "C"
 

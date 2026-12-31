@@ -6,7 +6,7 @@
     <title>KIRI Runtime — Dedicated Inference Runtime for KIRI-Optimized Models</title>
     <meta
       name="description"
-      content="The standalone, zero-allocation inference runtime built specifically to execute models optimized by KIRI Optimizer — across C/C++20, Rust, NumPy-only Python, and Web browsers (Core WebGPU & 526 KB zero-import WASM)."
+      content="Run models exported by KIRI Optimizer with preallocated activation memory in C/C++20, Rust, NumPy-only Python, and browsers using Core WebGPU or 611 KiB zero-import WASM."
     />
     <link rel="stylesheet" href="./style.css" />
   </head>
@@ -43,8 +43,8 @@
       <section class="hero-section">
         <div class="hero-eyebrow">
           <span class="pill accent">Built for KIRI Optimizer</span>
-          <span class="pill ok"><span class="dot"></span>Zero Runtime Allocations</span>
-          <span class="pill violet">526 KB · 0-Import WASM</span>
+          <span class="pill ok"><span class="dot"></span>Static Activation Arena</span>
+          <span class="pill violet">611 KiB · 0-Import WASM</span>
           <span class="pill">Apache-2.0 Open Source</span>
         </div>
 
@@ -54,12 +54,12 @@
         </h1>
 
         <p class="hero-lead">
-          <strong>KIRI Runtime</strong> is the standalone, zero-allocation execution engine built specifically
+          <strong>KIRI Runtime</strong> is a standalone inference engine built specifically
           to run models compressed and optimized by <strong>KIRI Optimizer</strong>
           (<em>Keep Invariant Rotated Intervention</em>). Take any optimized
           <code>kiri_graph.json</code> + <code>model.safetensors</code> bundle and execute its fused
           quantized &amp; structural kernels natively across <strong>C/C++20, Rust, NumPy-only Python, and
-          Web browsers</strong> — with zero optimizer dependencies and zero heap allocations during inference.
+          Web browsers</strong>. The engine preallocates activation memory and runs independently of the optimizer.
         </p>
 
         <div class="hero-cta">
@@ -83,10 +83,10 @@
           </div>
           <div class="stat-item">
             <div class="stat-num emerald">0</div>
-            <div class="stat-label">Heap allocations or GC pauses inside <code>run()</code> via pre-planned static arenas</div>
+            <div class="stat-label">Arena resizes within the configured shape limits</div>
           </div>
           <div class="stat-item">
-            <div class="stat-num violet">526 KB</div>
+            <div class="stat-num violet">611 KiB</div>
             <div class="stat-label">Freestanding WASM32+SIMD128 binary (0 imports) + Core WGSL WebGPU</div>
           </div>
           <div class="stat-item">
@@ -160,8 +160,8 @@
             </p>
             <ul class="pipeline-list">
               <li>Direct execution of KIRI-optimized formats</li>
-              <li><code>run_alloc_count == 0</code> static arena execution</li>
-              <li>WebGPU · 526 KB WASM · C/C++20 · Rust · Python</li>
+              <li>Static arena with per-run allocation counters</li>
+              <li>WebGPU · 611 KiB WASM · C/C++20 · Rust · Python</li>
             </ul>
           </article>
         </div>
@@ -173,8 +173,8 @@
           <span class="section-kicker">Purpose-Built Runtime</span>
           <h2>Engineered specifically for KIRI-optimized representations</h2>
           <p>
-            Generic inference engines force compressed models back into dense float buffers or pull in
-            gigabytes of framework runtime. KIRI Runtime executes KIRI Optimizer outputs natively end-to-end.
+            KIRI Runtime reads the optimized graph and its shared <code>.safetensors</code> weights
+            directly, so you can deploy the bundle independently of KIRI Optimizer.
           </p>
         </div>
 
@@ -184,28 +184,28 @@
             <h3>Fused KIRI-Optimized Kernels</h3>
             <p>
               Executes KIRI Optimizer's quantized and factorized operators directly — including E8
-              lattice, W4/W8, FWHT transforms, and low-rank residual (LRQ) paths — without
-              materializing dense FP16/FP32 weight matrices in memory.
+              lattice, W4/W8, FWHT transforms, and low-rank residual (LRQ) paths — with
+              reusable working memory for decoding blocks of weights.
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-icon emerald">◫</div>
-            <h3>Static Activation Arena (Zero Allocs)</h3>
+            <h3>Static Activation Arena</h3>
             <p>
               Tensor lifetimes in the exported Graph IR are planned once at load time into a single
-              aligned contiguous buffer (FP32 or FP16). Forward passes run with
-              <code>run_alloc_count == 0</code> across dynamic shapes and stateful KV-caches.
+              aligned contiguous buffer (FP32 or FP16). Forward passes reuse that buffer as
+              sequence lengths change within the configured limits.
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-icon violet">⚡</div>
-            <h3>Core WebGPU + 526 KB WASM Fallback</h3>
+            <h3>Core WebGPU + 611 KiB WASM Fallback</h3>
             <p>
               Runs KIRI-optimized bundles directly on browser GPUs using standard Core WGSL
               (<code>requiredFeatures: []</code>, 3D tiling for 150k+ vocab) and falls back
-              automatically to a freestanding 526 KB WASM32+SIMD128 binary with 0 host imports.
+              automatically to a freestanding 611 KiB WASM32+SIMD128 binary with 0 host imports.
             </p>
           </article>
 
@@ -229,7 +229,8 @@
           <p>
             Each model below was compressed and exported by <strong>KIRI Optimizer</strong>, then
             executed directly by <strong>KIRI Runtime</strong> in Chrome (Apple Silicon M4, Core
-            WebGPU + 0-import WASM) with zero server round-trips and zero runtime heap allocations.
+            WebGPU + 0-import WASM). The last-run counter tracks WASM allocator calls or WebGPU
+            buffer creation. It excludes JavaScript and driver memory.
           </p>
         </div>
 
@@ -249,7 +250,7 @@
               <div><dt>Optimized Bundle</dt><dd class="emerald">309 MB</dd></div>
               <div><dt>Static Arena</dt><dd>28.0 MB</dd></div>
               <div><dt>Chrome WebGPU</dt><dd class="emerald">~12 tok/s</dd></div>
-              <div><dt>Heap Allocs</dt><dd class="emerald">0</dd></div>
+              <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
             </dl>
           </article>
 
@@ -268,7 +269,7 @@
               <div><dt>WebGPU RTF</dt><dd class="emerald">0.360×</dd></div>
               <div><dt>Chunk Latency</dt><dd>415 ms avg</dd></div>
               <div><dt>Static Arena</dt><dd>47.1 MB</dd></div>
-              <div><dt>Heap Allocs</dt><dd class="emerald">0</dd></div>
+              <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
             </dl>
           </article>
         </div>
@@ -305,7 +306,7 @@
             <div class="demo-frame-title">
               <span class="pill accent">KIRI-Optimized Bundle</span>
               <strong>Qwen3-0.6B on KIRI Runtime</strong>
-              <span class="demo-frame-sub">Optimized 1.2 GB → 309 MB (3.9× smaller) · Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Offline Cacheable</span>
+              <span class="demo-frame-sub">Optimized 1.2 GB → 309 MB (3.9× smaller) · Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Local Model Cache</span>
             </div>
             <div class="demo-frame-badges">
               <span id="badge-offline" class="pill">Not Cached</span>
@@ -331,9 +332,9 @@
               <div id="hud-ops" class="hud-sub">0 ops compiled</div>
             </div>
             <div class="hud-card">
-              <div class="hud-label">Runtime Allocs</div>
+              <div class="hud-label">Last Run Allocs</div>
               <div id="hud-allocs" class="hud-value emerald">0</div>
-              <div id="hud-allocs-sub" class="hud-sub">Zero malloc in run()</div>
+              <div id="hud-allocs-sub" class="hud-sub">WASM / GPU buffers</div>
             </div>
             <div class="hud-card">
               <div class="hud-label">Model Weights</div>
@@ -446,7 +447,8 @@
                   Click <strong>Load Model</strong> above (or select any local folder exported by
                   <strong>KIRI Optimizer</strong>) to load <code>kiri_graph.json</code>,
                   <code>model.safetensors</code>, and <code>tokenizer.json</code> directly into
-                  KIRI Runtime's WebGPU or WASM engine. Once cached, it works completely offline.
+                  KIRI Runtime's WebGPU or WASM engine. “Model Cached” means the browser saved all
+                  three files locally.
                 </p>
               </div>
             </div>
@@ -495,7 +497,7 @@
                 <td><strong>Browser (CPU)</strong></td>
                 <td>Freestanding WASM32+SIMD128</td>
                 <td>None (0 host imports)</td>
-                <td>526 KB single binary, automatic fallback from WebGPU</td>
+                <td>Single WASM binary, automatic fallback from WebGPU</td>
               </tr>
               <tr>
                 <td><strong>Native C / C++20</strong></td>
@@ -547,7 +549,7 @@
 const bundle = await KiriBundleSession.load(
   "./kiri_graph.json",
   "./model.safetensors",
-  { backend: "auto" } // WebGPU with automatic 526 KB WASM fallback
+  { backend: "auto" } // WebGPU with automatic WASM fallback
 );
 
 await bundle.runPipeline(
@@ -580,7 +582,7 @@ fn main() -> Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
     let mut sess = Session::load("kiri_graph.json", "model.safetensors")?;
     let input = [0.5_f32, -0.25, 1.0, -0.75];
     sess.set_input_f32("x", &amp;input, &amp;[1, 4])?;
-    sess.run()?; // zero heap allocations
+    sess.run()?;
     let out = sess.get_output_f32("y")?;
     println!("y = {:?}", out);
     Ok(())
@@ -595,13 +597,20 @@ int main(void) {
     const float input[4] = {0.5f, -0.25f, 1.0f, -0.75f};
     const int64_t shape[2] = {1, 4};
 
-    kiri_session_set_input_f32(sess, "x", input, shape, 2);
-    kiri_session_run(sess); // zero runtime heap allocations
+    if (!sess) return 1;
+    if (kiri_session_set_input_f32(sess, "x", input, shape, 2) != KIRI_OK ||
+        kiri_session_run(sess) != KIRI_OK) {
+        kiri_session_free(sess);
+        return 1;
+    }
 
     const float* out = NULL;
     int64_t out_shape[KIRI_MAX_RANK];
     int out_ndim = 0;
-    kiri_session_get_output_f32(sess, "y", &amp;out, out_shape, &amp;out_ndim);
+    if (kiri_session_get_output_f32(sess, "y", &amp;out, out_shape, &amp;out_ndim) != KIRI_OK) {
+        kiri_session_free(sess);
+        return 1;
+    }
     printf("y[0] = %.6f\n", out[0]);
     kiri_session_free(sess);
     return 0;

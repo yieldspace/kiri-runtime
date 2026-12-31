@@ -32,7 +32,6 @@ from kiri_runtime.layers.seed_vq import (
     SeedVQConv1d,
     SeedVQLinear,
     SeedVQSpec,
-    materialize_vq_caches,
     set_vq_runtime_mode,
 )
 from kiri_runtime.layers.structural import (
@@ -48,6 +47,7 @@ from kiri_runtime.layers.structural import (
     SubBlockBypass,
     VocabRemapWrapper,
     get_module_by_path,
+    get_parent_and_attr,
     set_module_by_path,
 )
 
@@ -580,11 +580,27 @@ def _materialize_meta_module(
             device="meta",
         )
     elif t == "QuantizedEmbedding":
+        # Legacy checkpoints store scaling precision but no logical output
+        # dtype. Preserve the architecture's embedding dtype when available.
+        parent, attr = get_parent_and_attr(model, path)
+        original = getattr(parent, attr, None)
+        if desc.get("output_dtype") is not None:
+            dtype_name = str(desc["output_dtype"]).removeprefix("torch.")
+            output_dtype = getattr(torch, dtype_name, None)
+            if not isinstance(output_dtype, torch.dtype) or not output_dtype.is_floating_point:
+                raise ValueError(f"Invalid embedding output_dtype {dtype_name!r} for {path!r}")
+        elif isinstance(original, nn.Embedding):
+            output_dtype = original.weight.dtype
+        else:
+            output_dtype = original.output_dtype if isinstance(original, QuantizedEmbedding) else torch.float32
         with torch.device("meta"):
             mod = QuantizedEmbedding(
                 int(desc["num_embeddings"]),
                 int(desc["embedding_dim"]),
                 padding_idx=desc.get("padding_idx"),
+                bits=desc["bits"],
+                group_size=desc["group_size"],
+                output_dtype=output_dtype,
             )
     elif t == "AffineBypassFFN":
         orig_mod = get_module_by_path(model, path)
@@ -712,6 +728,9 @@ def _is_quantized_owner(mod: nn.Module) -> bool:
 
 
 def _cast_float_non_scale(model: nn.Module, target_dtype: torch.dtype) -> None:
+    for module in model.modules():
+        if isinstance(module, QuantizedEmbedding):
+            module.output_dtype = target_dtype
     param_groups: Dict[int, List[Tuple[nn.Module, str, nn.Parameter]]] = {}
     for name, param in model.named_parameters(recurse=True, remove_duplicate=False):
         if param is None or not param.is_floating_point():
@@ -805,22 +824,78 @@ def _apply_rebuild_rules(model: nn.Module, rules: Sequence[Dict[str, Any]]) -> N
 def _load_safetensors_all(ckpt_dir: Path, shards: Optional[Sequence[str]] = None) -> Dict[str, torch.Tensor]:
     from safetensors.torch import load_file
 
+    def unique_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"Duplicate checkpoint index key {key!r}: {obj[key]!r}, {value!r}")
+            obj[key] = value
+        return obj
+
     index_path = ckpt_dir / INDEX_FILENAME
+    weight_map = None
+    if index_path.exists():
+        idx = json.loads(index_path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+        weight_map = idx.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map or not all(isinstance(v, str) for v in weight_map.values()):
+            raise ValueError(f"Invalid weight_map in {index_path}")
     if shards:
         shard_files = list(shards)
-    elif index_path.exists():
-        idx = json.loads(index_path.read_text(encoding="utf-8"))
-        shard_files = sorted(set(idx.get("weight_map", {}).values()))
+    elif weight_map:
+        shard_files = sorted(set(weight_map.values()))
     else:
         shard_files = [DEFAULT_SAFETENSORS_FILENAME]
 
     merged: Dict[str, torch.Tensor] = {}
+    owners = {}
     for fname in shard_files:
         fp = ckpt_dir / fname
-        if not fp.exists():
+        if not fp.is_file():
             raise FileNotFoundError(f"Missing checkpoint shard: {fp}")
-        merged.update(load_file(str(fp), device="cpu"))
+        for key, value in load_file(str(fp), device="cpu").items():
+            if key in owners:
+                raise ValueError(f"Duplicate tensor {key!r} in shards {owners[key]!r} and {fname!r}")
+            owners[key] = fname
+            merged[key] = value
+    if weight_map is not None:
+        for key in owners.keys() | weight_map.keys():
+            if weight_map.get(key) != owners.get(key):
+                raise ValueError(f"Checkpoint index mismatch for {key!r}: expected {weight_map.get(key)!r}, found {owners.get(key)!r}")
     return merged
+
+
+def _embedding_layout(path, desc, tensors, tied):
+    def tensor(suffix):
+        key = f"{path}.{suffix}" if path else suffix
+        return tensors.get(tied.get(key, key))
+
+    spec = desc.get("spec") or {}
+    packed, plain, scales = tensor("qweight_packed"), tensor("qweight"), tensor("scales")
+    bits = int(desc.get("bits", spec.get("bits", 4 if packed is not None else 8)))
+    rows, width = int(desc["num_embeddings"]), int(desc["embedding_dim"])
+    q = packed if bits == 4 else plain
+    if (bits not in (4, 8) or q is None or (packed is not None and plain is not None)
+            or q.dtype != (torch.uint8 if bits == 4 else torch.int8)
+            or q.shape != (rows, (width + 1) // 2 if bits == 4 else width)
+            or scales is None or not scales.is_floating_point() or scales.ndim != 2
+            or scales.shape[0] != rows or not 1 <= scales.shape[1] <= width):
+        raise ValueError(f"Invalid {bits}-bit embedding weight or scales for {path!r}")
+    groups = scales.shape[1]
+    group_size = desc.get("group_size", spec.get("group_size"))
+    if group_size is None:
+        # Legacy checkpoints may lack group_size. The number of groups
+        # determines it only when the range of valid widths is a singleton.
+        low = (width + groups - 1) // groups
+        high = width if groups == 1 else (width - 1) // (groups - 1)
+        if low != high:
+            raise ValueError(f"Ambiguous embedding group_size for {path!r}. Specify it in {STRUCTURE_FILENAME}")
+        group_size = low
+    group_size = int(group_size)
+    if group_size <= 0 or group_size > width:
+        group_size = width
+    if (width + group_size - 1) // group_size != groups:
+        raise ValueError(f"Embedding group_size does not match scales for {path!r}")
+    return {**desc, "bits": bits, "group_size": group_size}
 
 
 def load_carved(
@@ -858,15 +933,6 @@ def load_carved(
     phase2.sort(key=lambda kv: (0 if kv[1]["type"] != "CompactLMHead" else 1, kv[0].count("."), kv[0]))
     phase3.sort(key=lambda kv: (kv[0].count("."), kv[0]))
 
-    shared_basis_tables: Dict[str, SharedBasisTable] = {}
-    for path, desc in phase1 + phase2 + phase3:
-        _materialize_meta_module(model, path, desc, shared_basis_tables)
-
-    for path, patches in structure.get("attr_patches", {}).items():
-        mod = model if not path else get_module_by_path(model, path)
-        for attr, val in patches.items():
-            setattr(mod, attr, val)
-
     comp_archive = structure.get("compressed_archive")
     if comp_archive:
         if _ARCHIVE_LOADER is None:
@@ -879,6 +945,17 @@ def load_carved(
         raw_sd = _ARCHIVE_LOADER(arch_path)
     else:
         raw_sd = _load_safetensors_all(ckpt, structure.get("shards"))
+
+    shared_basis_tables: Dict[str, SharedBasisTable] = {}
+    for path, desc in phase1 + phase2 + phase3:
+        if desc["type"] == "QuantizedEmbedding":
+            desc = _embedding_layout(path, desc, raw_sd, structure.get("tied_weights", {}))
+        _materialize_meta_module(model, path, desc, shared_basis_tables)
+
+    for path, patches in structure.get("attr_patches", {}).items():
+        mod = model if not path else get_module_by_path(model, path)
+        for attr, val in patches.items():
+            setattr(mod, attr, val)
 
     np_sd: Dict[str, torch.Tensor] = {}
     load_sd: Dict[str, torch.Tensor] = {}
@@ -900,6 +977,15 @@ def load_carved(
         if dup_key in model_sd_keys:
             canon_t = _get_tensor_by_state_key(model, canon_key)
             _set_tensor_by_state_key(model, dup_key, canon_t)
+
+    # Meta construction skips CompactLMHead.__init__. Validate the actual
+    # remap buffers after loading and restoring ties, before inference.
+    for path, desc in phase2:
+        if desc["type"] == "CompactLMHead" and desc.get("shared_embedding_path"):
+            head = get_module_by_path(model, path)
+            ref = head.bias_param if head.bias_param is not None else head.shared_embedding.weight
+            width = int(desc.get("in_features", head.shared_embedding.weight.shape[1]))
+            head._bind_shared(width, ref.dtype, ref.device)
 
     for full_name, buf_t in np_sd.items():
         parts = full_name.split(".")
@@ -947,8 +1033,6 @@ def load_carved(
 
     if has_seed_vq:
         set_vq_runtime_mode(model, vq_runtime_mode)
-        if vq_runtime_mode == "materialized":
-            materialize_vq_caches(model)
 
     for _lp, lmod in model.named_modules():
         if isinstance(lmod, LICMCachedLinear):

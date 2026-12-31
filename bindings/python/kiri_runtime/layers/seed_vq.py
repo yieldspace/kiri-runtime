@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ._cache import autocast_enabled, versions
+
 from kiri_runtime.kernels import fused_e8_linear, fused_fwht_block, fused_fwht_e8_linear
 from kiri_runtime.layers.quant import dct_sign_orthogonal
 
@@ -485,7 +487,7 @@ def reset_fwht_cache_stats() -> None:
 @contextmanager
 def shared_fwht_scope():
     tls = _get_fwht_tls()
-    scope: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor]] = {}
+    scope: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor, int]] = {}
     tls.scopes.append(scope)
     try:
         yield
@@ -499,7 +501,6 @@ def _make_fwht_cache_key(
     seed: int,
     block_size: int,
     inverse: bool,
-    in_scope: bool,
 ) -> Optional[Tuple[Any, ...]]:
     if (
         x.requires_grad
@@ -508,17 +509,15 @@ def _make_fwht_cache_key(
         or torch.onnx.is_in_onnx_export()
     ):
         return None
-    try:
-        ver = int(x._version)
-    except RuntimeError:
-        if not in_scope:
-            return None
-        ver = -1
+    if x.is_inference() or autocast_enabled(x):
+        return None
+    ver = int(x._version)
     return (
         x.device,
         int(x.data_ptr()),
         tuple(x.shape),
         tuple(x.stride()),
+        x.is_neg(),
         x.dtype,
         ver,
         int(seed),
@@ -629,31 +628,23 @@ def fwht_transform(
 
     tls = _get_fwht_tls()
     active_scope = tls.scopes[-1] if tls.scopes else None
-    key = _make_fwht_cache_key(x, seed, block_size, inverse, in_scope=(active_scope is not None))
+    key = _make_fwht_cache_key(x, seed, block_size, inverse)
     if key is None:
         return _fwht_transform_uncached(x, seed=seed, inverse=inverse, block_size=block_size)
 
-    if active_scope is not None:
-        entry = active_scope.get(key)
-        if entry is not None:
-            tls.hits += 1
-            return entry[1]
-        tls.misses += 1
-        y = _fwht_transform_uncached(x, seed=seed, inverse=inverse, block_size=block_size)
-        active_scope[key] = (x, y)
-        return y
-
-    ring = tls.ring
-    entry = ring.get(key)
-    if entry is not None:
-        ring.move_to_end(key)
+    cache = active_scope if active_scope is not None else tls.ring
+    entry = cache.get(key)
+    if entry is not None and entry[1]._version == entry[2]:
+        if active_scope is None:
+            cache.move_to_end(key)
         tls.hits += 1
         return entry[1]
     tls.misses += 1
     y = _fwht_transform_uncached(x, seed=seed, inverse=inverse, block_size=block_size)
-    ring[key] = (x, y)
-    if len(ring) > _SHARED_FWHT_CAPACITY:
-        ring.popitem(last=False)
+    if not y.is_inference():
+        cache[key] = (x, y, y._version)
+        if active_scope is None and len(cache) > _SHARED_FWHT_CAPACITY:
+            cache.popitem(last=False)
     return y
 
 
@@ -1053,7 +1044,32 @@ def _decode_codes_matrix(codes_int: torch.Tensor, spec: SeedVQSpec, dtype: torch
 # 6. Zero-Codebook Inference Modules: `SeedVQLinear` & `SeedVQConv1d`
 # ---------------------------------------------------------------------------
 
-class SeedVQLinear(nn.Module):
+class _SeedVQBase(nn.Module):
+    def _packed_version(self):
+        return versions(self.buffers(recurse=False))
+
+    def _effective_scales(self) -> torch.Tensor:
+        if self.spec.scale_quant != "uint8_row":
+            return self.scales
+        key = versions((self.scale_row, self.scales))
+        if key is None or self._scales_fp16_cache is None or key != self._scale_key:
+            self._scales_fp16_cache = unpack_row_uint8_scales(self.scale_row, self.scales)
+            self._scale_key = key
+        return self._scales_fp16_cache
+
+    def _refresh_materialized(self) -> None:
+        key = self._packed_version()
+        if key is None or self._cached_weight is None or key != self._weight_key:
+            dtype = self._cached_weight.dtype if self._cached_weight is not None else None
+            self.materialize_cache(dtype=dtype)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._scales_fp16_cache = None
+        self._cached_weight = None
+        super()._load_from_state_dict(*args, **kwargs)
+
+
+class SeedVQLinear(_SeedVQBase):
     """Packed zero-codebook E8 / Seed-VQ inference drop-in replacement for `nn.Linear`."""
 
     use_fused_kernels: bool = True
@@ -1131,13 +1147,6 @@ class SeedVQLinear(nn.Module):
         self._cached_weight: Optional[torch.Tensor] = None
         self._scales_fp16_cache: Optional[torch.Tensor] = None
 
-    def _effective_scales(self) -> torch.Tensor:
-        if self.spec.scale_quant == "uint8_row":
-            if self._scales_fp16_cache is None or self._scales_fp16_cache.device != self.scales.device:
-                self._scales_fp16_cache = unpack_row_uint8_scales(self.scale_row, self.scales)
-            return self._scales_fp16_cache
-        return self.scales
-
     def physical_bytes(self) -> int:
         total = 0
         for b in self.buffers(recurse=False):
@@ -1167,6 +1176,7 @@ class SeedVQLinear(nn.Module):
     def materialize_cache(self, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         w = self.dequantize_weight(dtype=dtype)
         self._cached_weight = w
+        self._weight_key = self._packed_version()
         self.runtime_mode = "materialized"
         return w
 
@@ -1255,7 +1265,8 @@ class SeedVQLinear(nn.Module):
             if out is not None:
                 return out
 
-        if self.runtime_mode == "materialized" and self._cached_weight is not None:
+        if self.runtime_mode == "materialized":
+            self._refresh_materialized()
             w = self._cached_weight if self._cached_weight.dtype == x.dtype else self._cached_weight.to(x.dtype)
         else:
             w = self.dequantize_weight(dtype=x.dtype)
@@ -1274,7 +1285,7 @@ class SeedVQLinear(nn.Module):
 E8VQLinear = SeedVQLinear
 
 
-class SeedVQConv1d(nn.Module):
+class SeedVQConv1d(_SeedVQBase):
     """Packed zero-codebook E8 / Seed-VQ inference drop-in replacement for `nn.Conv1d`."""
 
     use_fused_kernels: bool = True
@@ -1363,13 +1374,6 @@ class SeedVQConv1d(nn.Module):
         self._cached_weight: Optional[torch.Tensor] = None
         self._scales_fp16_cache: Optional[torch.Tensor] = None
 
-    def _effective_scales(self) -> torch.Tensor:
-        if self.spec.scale_quant == "uint8_row":
-            if self._scales_fp16_cache is None or self._scales_fp16_cache.device != self.scales.device:
-                self._scales_fp16_cache = unpack_row_uint8_scales(self.scale_row, self.scales)
-            return self._scales_fp16_cache
-        return self.scales
-
     def physical_bytes(self) -> int:
         total = 0
         for b in self.buffers(recurse=False):
@@ -1412,6 +1416,7 @@ class SeedVQConv1d(nn.Module):
         u = self._decode_unit_vectors(dtype=calc_dt)
         w2d = self._assemble_weight_2d(u, self._effective_scales(), dtype=out_dt)
         self._cached_weight = w2d
+        self._weight_key = self._packed_version()
         self.runtime_mode = "materialized"
         return w2d.reshape(self.out_channels, self.in_channels // max(1, self.groups), self.kernel_size)
 
@@ -1477,7 +1482,8 @@ class SeedVQConv1d(nn.Module):
             )
             if out is not None:
                 return out.transpose(1, 2)
-        if self.runtime_mode == "materialized" and self._cached_weight is not None:
+        if self.runtime_mode == "materialized":
+            self._refresh_materialized()
             w2d = self._cached_weight if self._cached_weight.dtype == x.dtype else self._cached_weight.to(x.dtype)
         else:
             u = self._decode_unit_vectors(

@@ -56,7 +56,8 @@ typedef enum KiriStatus {
     KIRI_ERR_PARSE        = -4,
     KIRI_ERR_SHAPE        = -5,
     KIRI_ERR_OOM          = -6,
-    KIRI_ERR_NOT_FOUND    = -7
+    KIRI_ERR_NOT_FOUND    = -7,
+    KIRI_ERR_INTERNAL     = -8
 } KiriStatus;
 
 /* =========================================================================
@@ -64,6 +65,18 @@ typedef enum KiriStatus {
  * ========================================================================= */
 
 KIRI_RT_API int  kiri_runtime_abi_version(void);
+/* Active CPU implementation in this library, not all features of the host.
+ * KIRI_CPU_RUNTIME_AVX2 denotes a build that selects AVX2 at run time.
+ * KIRI_CPU_AVX2_FMA is set only when the AVX2 kernels are active. */
+typedef enum KiriCpuFeature {
+    KIRI_CPU_CBLAS        = 1 << 0,
+    KIRI_CPU_ACCELERATE   = 1 << 1,
+    KIRI_CPU_AVX2_FMA     = 1 << 2,
+    KIRI_CPU_NEON         = 1 << 3,
+    KIRI_CPU_WASM_SIMD128 = 1 << 4,
+    KIRI_CPU_RUNTIME_AVX2 = 1 << 5
+} KiriCpuFeature;
+KIRI_RT_API uint32_t kiri_cpu_features(void);
 KIRI_RT_API void kiri_cpu_init(void);
 KIRI_RT_API int  kiri_cpu_num_threads(void);
 KIRI_RT_API void kiri_cpu_set_num_threads(int n);
@@ -91,6 +104,17 @@ KIRI_RT_API int kiri_cpu_w8_linear(
     const void* bias, int b_dtype,
     void* out,
     int group_size
+);
+
+KIRI_RT_API int kiri_cpu_w8_linear_ex(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const int8_t* qweight,
+    const void* scales, int s_dtype,
+    const void* zeros, int z_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int group_size, int symmetric
 );
 
 KIRI_RT_API int kiri_cpu_e8_linear(
@@ -150,12 +174,13 @@ typedef struct KiriArenaStats {
     uint32_t num_ops;            /* Number of ops in the compiled graph */
     uint32_t num_tensors;        /* Number of activation tensors in the graph */
     uint32_t num_slots;          /* Number of arena memory slots after interval coloring */
-    uint64_t run_alloc_count;    /* Heap allocations performed during last kiri_session_run (must be 0) */
+    uint64_t run_alloc_count;    /* Last run: native kernel scratch growths, or WASM allocator calls.
+                                   Excludes caller, BLAS, and OS allocations. */
 } KiriArenaStats;
 
 /**
  * Load a KIRI Graph IR model from disk (`kiri_graph.json` + zero-copy mmap `model.safetensors`).
- * Returns NULL on error (check stderr or use kiri_session_load_memory).
+ * Returns NULL on error (read kiri_session_last_error(NULL) on this thread).
  */
 KIRI_RT_API KiriSession* kiri_session_load(
     const char* graph_json_path,
@@ -165,6 +190,7 @@ KIRI_RT_API KiriSession* kiri_session_load(
 /**
  * Load a KIRI Graph IR model directly from in-memory buffers (ideal for WASM / embedded / tests).
  * Note: `weights_buf` must remain valid for the lifetime of the session if `copy_weights == 0`.
+ * Individual tensors with unaligned storage are copied to satisfy their dtype alignment.
  */
 KIRI_RT_API KiriSession* kiri_session_load_memory(
     const uint8_t* graph_json,
@@ -181,8 +207,15 @@ KIRI_RT_API int kiri_session_arena_stats(
     KiriArenaStats* out_stats
 );
 
+/* Temporary buffers reserved by this session, excluding activations, weights,
+ * persistent caches, allocator overhead and memory owned by third parties. */
+KIRI_RT_API size_t kiri_session_scratch_bytes(const KiriSession* sess);
+
 KIRI_RT_API int kiri_session_num_inputs(const KiriSession* sess);
 KIRI_RT_API int kiri_session_num_outputs(const KiriSession* sess);
+/* Maximum number of elements copied when set_input receives a NULL shape.
+ * Returns zero if the input does not exist. */
+KIRI_RT_API size_t kiri_session_input_numel(const KiriSession* sess, const char* name);
 KIRI_RT_API const char* kiri_session_input_name(const KiriSession* sess, int idx);
 KIRI_RT_API const char* kiri_session_output_name(const KiriSession* sess, int idx);
 
@@ -208,6 +241,26 @@ KIRI_RT_API int kiri_session_set_input_f16(
     int ndim
 );
 
+KIRI_RT_API int kiri_session_set_input_i8(
+    KiriSession* sess, const char* name, const int8_t* data,
+    const int64_t* shape, int ndim
+);
+
+KIRI_RT_API int kiri_session_set_input_u8(
+    KiriSession* sess, const char* name, const uint8_t* data,
+    const int64_t* shape, int ndim
+);
+
+KIRI_RT_API int kiri_session_set_input_bf16(
+    KiriSession* sess, const char* name, const uint16_t* data,
+    const int64_t* shape, int ndim
+);
+
+KIRI_RT_API int kiri_session_set_input_i32(
+    KiriSession* sess, const char* name, const int32_t* data,
+    const int64_t* shape, int ndim
+);
+
 KIRI_RT_API int kiri_session_set_input_i64(
     KiriSession* sess,
     const char* name,
@@ -217,19 +270,33 @@ KIRI_RT_API int kiri_session_set_input_i64(
 );
 
 /**
- * Execute the full KIRI Graph IR inside the static activation arena (ZERO mallocs!).
+ * Execute the full graph inside the preallocated activation arena. Inputs
+ * persist across runs. If execution fails after writing a stateful cache,
+ * call kiri_session_reset_state() before retrying.
  */
 KIRI_RT_API int kiri_session_run(KiriSession* sess);
 
 /**
  * Reset all persistent stateful cache positions (KV-cache / streaming conv cache / LICM)
- * to 0 in O(1) without reallocating memory.
+ * to 0 without reallocating memory or clearing the full cache buffers.
  */
 KIRI_RT_API int kiri_session_reset_state(KiriSession* sess);
 
 /**
+ * Copy a successful result into caller-owned memory. Pass NULL for dst to
+ * query the current shape (out_shape needs KIRI_MAX_RANK slots) without
+ * linearizing a KV cache. A non-NULL dst must not overlap session storage.
+ * An undersized dst is rejected without writing any tensor data.
+ */
+KIRI_RT_API int kiri_session_copy_output(
+    const KiriSession* sess, const char* name, KiriDType dtype,
+    void* dst, size_t dst_bytes, int64_t* out_shape, int* out_ndim
+);
+
+/**
  * Obtain a zero-copy read-only pointer into the static arena output slot.
- * Pointer stays valid until the next `kiri_session_run()` or `kiri_session_free()`.
+ * Outputs are available after a successful run, until the next successful
+ * input setter, run, reset or free. A KV output is linearized on first read.
  */
 KIRI_RT_API int kiri_session_get_output_f32(
     const KiriSession* sess,
@@ -253,6 +320,26 @@ KIRI_RT_API int kiri_session_get_output_i64(
     const int64_t** out_ptr,
     int64_t* out_shape,
     int* out_ndim
+);
+
+KIRI_RT_API int kiri_session_get_output_bf16(
+    const KiriSession* sess, const char* name,
+    const uint16_t** out_ptr, int64_t* out_shape, int* out_ndim
+);
+
+KIRI_RT_API int kiri_session_get_output_i32(
+    const KiriSession* sess, const char* name,
+    const int32_t** out_ptr, int64_t* out_shape, int* out_ndim
+);
+
+KIRI_RT_API int kiri_session_get_output_i8(
+    const KiriSession* sess, const char* name,
+    const int8_t** out_ptr, int64_t* out_shape, int* out_ndim
+);
+
+KIRI_RT_API int kiri_session_get_output_u8(
+    const KiriSession* sess, const char* name,
+    const uint8_t** out_ptr, int64_t* out_shape, int* out_ndim
 );
 
 KIRI_RT_API const char* kiri_session_last_error(const KiriSession* sess);

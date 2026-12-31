@@ -14,11 +14,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import codecs
+import hashlib
 import json
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
+import unicodedata
+import urllib.parse
 import urllib.request
 from typing import Dict, List, Sequence, Tuple
 
@@ -37,12 +42,11 @@ DEFAULT_CACHE_DIR = Path.home() / ".cache" / "kiri-runtime" / "qwen3-0.6b-kiri"
 BUNDLE_FILES = ("kiri_graph.json", "model.safetensors", "tokenizer.json")
 
 
-def _download_file(url: str, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
+def _download_file(url: str, dest: Path) -> str | None:
     req = urllib.request.Request(url, headers={"User-Agent": "kiri-runtime-example/0.1"})
     t0 = time.perf_counter()
-    with urllib.request.urlopen(req) as resp, tmp.open("wb") as fh:
+    with urllib.request.urlopen(req) as resp, dest.open("wb") as fh:
+        commit = resp.headers.get("X-Repo-Commit")
         total = int(resp.headers.get("Content-Length") or 0)
         done = 0
         while True:
@@ -61,10 +65,24 @@ def _download_file(url: str, dest: Path) -> None:
                 )
     if total > 0:
         print("", flush=True)
-    tmp.replace(dest)
+        if done != total:
+            raise IOError(f"Incomplete download of {dest.name}: {done}/{total} bytes")
+    if not done:
+        raise IOError(f"Empty download of {dest.name}")
+    return commit
 
 
-def ensure_bundle(model_dir: Path | None, repo_id: str) -> Path:
+def _bundle_manifest(directory: Path, repo: str, revision: str) -> dict:
+    files = {}
+    for name in BUNDLE_FILES:
+        info = (directory / name).stat()
+        if not info.st_size or not (directory / name).is_file():
+            raise IOError(f"Missing or empty {name}")
+        files[name] = [info.st_size, info.st_mtime_ns]
+    return {"repo": repo, "revision": revision, "files": files}
+
+
+def ensure_bundle(model_dir: Path | None, repo_id: str, revision: str = "main") -> Path:
     if model_dir is not None:
         p = model_dir.expanduser().resolve()
         missing = [f for f in BUNDLE_FILES if not (p / f).is_file()]
@@ -72,37 +90,118 @@ def ensure_bundle(model_dir: Path | None, repo_id: str) -> Path:
             raise FileNotFoundError(f"Missing {missing} in {p}")
         return p
 
-    cache_dir = DEFAULT_CACHE_DIR
-    base_url = f"https://huggingface.co/{repo_id}/resolve/main"
-    for fname in BUNDLE_FILES:
-        target = cache_dir / fname
-        if not target.is_file():
-            print(f"[kiri-runtime] Fetching {repo_id}/{fname} -> {target}", flush=True)
-            _download_file(f"{base_url}/{fname}", target)
+    if revision in ("", ".", "..") or any(p in ("", ".", "..") for p in repo_id.split("/")):
+        raise ValueError("Expected a Hugging Face repo ID and revision")
+    key = hashlib.sha256(json.dumps([repo_id, revision]).encode()).hexdigest()
+    cache_dir = DEFAULT_CACHE_DIR / key
+
+    def complete() -> bool:
+        try:
+            saved = json.loads((cache_dir / "manifest.json").read_text(encoding="utf-8"))
+            return saved == _bundle_manifest(cache_dir, repo_id, revision)
+        except (OSError, ValueError):
+            return False
+
+    if complete():
+        return cache_dir
+
+    # Stage the entire snapshot privately. Readers never see a mix of old
+    # and new files, even if a transfer fails or another process wins.
+    DEFAULT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=DEFAULT_CACHE_DIR) as tmp:
+        stage = Path(tmp) / "bundle"
+        stage.mkdir()
+        commit = None
+        for name in BUNDLE_FILES:
+            ref = urllib.parse.quote(commit or revision, safe="")
+            url = f"https://huggingface.co/{urllib.parse.quote(repo_id)}/resolve/{ref}/{name}"
+            print(f"[kiri-runtime] Fetching {repo_id}@{revision}/{name}", flush=True)
+            resolved = _download_file(url, stage / name)
+            if resolved and commit and resolved != commit:
+                raise IOError(f"Inconsistent Hugging Face revision for {name}")
+            commit = resolved or commit
+        manifest = _bundle_manifest(stage, repo_id, revision)
+        (stage / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            if cache_dir.exists():
+                if complete():
+                    return cache_dir
+                cache_dir.rename(Path(tmp) / "incomplete")
+            stage.rename(cache_dir)
+        except OSError:
+            if not complete():
+                raise
     return cache_dir
 
 
-class _PurePythonBPE:
-    """Zero-dependency fallback Hugging Face `tokenizer.json` Byte-Level BPE tokenizer."""
+# ByteLevel maps all 256 bytes to printable Unicode characters before BPE.
+_BYTE_TO_CHAR = {b: chr(b) for b in (*range(33, 127), *range(161, 173), *range(174, 256))}
+_HIDDEN = [b for b in range(256) if b not in _BYTE_TO_CHAR]
+_BYTE_TO_CHAR.update({b: chr(256 + i) for i, b in enumerate(_HIDDEN)})
+_CHAR_TO_BYTE = {char: b for b, char in _BYTE_TO_CHAR.items()}
 
+_QWEN_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+
+
+def _validate_tokenizer(doc: dict) -> None:
+    model = doc["model"]
+    if (model.get("type", "BPE") != "BPE" or model.get("dropout") or model.get("byte_fallback")
+            or model.get("continuing_subword_prefix") or model.get("end_of_word_suffix")
+            or model.get("ignore_merges") or (doc.get("decoder") or {}).get("type", "ByteLevel") != "ByteLevel"):
+        raise ValueError("Expected a Qwen ByteLevel BPE tokenizer")
+    if doc.get("normalizer") is not None and doc["normalizer"] != {"type": "NFC"}:
+        raise ValueError("Only NFC or no normalization is supported")
+    # Small vocab-only fixtures use the Qwen split by default.
+    if "pre_tokenizer" in doc:
+        pre = doc["pre_tokenizer"] or {}
+        steps = pre.get("pretokenizers", [])
+        if pre.get("type") != "Sequence" or len(steps) != 2:
+            raise ValueError("Expected Qwen Split + ByteLevel pre_tokenizer")
+        split, byte = steps
+        pattern = split.get("pattern", {}).get("Regex", "")
+        pattern = pattern.replace("?+", "?").replace("++", "+").replace(r"\s*[\r\n]|", r"\s*[\r\n]+|")
+        if (split.get("type") != "Split" or split.get("behavior") != "Isolated" or split.get("invert")
+                or pattern != _QWEN_SPLIT or byte.get("type") != "ByteLevel"
+                or byte.get("add_prefix_space", True) or byte.get("use_regex", True)):
+            raise ValueError("Unsupported Qwen pre_tokenizer settings")
+
+
+def _token_bytes(tokenizer, tid: int) -> bytes:
+    token = tokenizer.id_to_token(int(tid))
+    if token is None:
+        raise ValueError(f"Unknown token ID {tid}")
+    try:
+        return bytes(_CHAR_TO_BYTE[ch] for ch in token)
+    except KeyError:
+        # ByteLevel decodes tokens outside the byte alphabet as literal UTF-8.
+        return token.encode("utf-8")
+
+
+def _pretoken_class(ch: str) -> str:
+    # Python re has no \p{L} or \p{N}. Match an equal-length class string
+    # and slice the original by offsets, preserving apostrophe contractions.
+    if ch.isascii():
+        return "!" if "\x1c" <= ch <= "\x1f" else ch
+    category = unicodedata.category(ch)[0]
+    return "a" if category == "L" else "0" if category == "N" else ch
+
+
+class _PurePythonBPE:
+    """Zero-dependency fallback for the Qwen Hugging Face tokenizer.json."""
+
+    _b2c = _BYTE_TO_CHAR
     _PRETOKEN_RE = re.compile(
-        r"'(?:[sS]|[tT]|[rR][eE]|[vV][eE]|[mM]|[lL][lL]|[dD])"
-        r"|[^\r\nA-Za-z0-9]?(?:[A-Za-z]+|[\u3040-\u30ff\u3400-\u9fff\uff00-\uffef]+)"
-        r"|[0-9]| ?[^\sA-Za-z0-9\u3040-\u30ff\u3400-\u9fff]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        _QWEN_SPLIT.replace(r"\p{L}\p{N}", "A-Za-z0-9")
+        .replace(r"\p{L}", "[A-Za-z]").replace(r"\p{N}", "[0-9]")
     )
 
     def __init__(self, path: Path) -> None:
         doc = json.loads(path.read_text(encoding="utf-8"))
-        bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
-        cs = bs[:]
-        n = 0
-        for b in range(256):
-            if b not in bs:
-                bs.append(b)
-                cs.append(256 + n)
-                n += 1
-        self._b2c = {b: chr(c) for b, c in zip(bs, cs)}
-        self._c2b = {chr(c): b for b, c in zip(bs, cs)}
+        _validate_tokenizer(doc)
+        self._nfc = doc.get("normalizer") is not None
 
         self._enc: Dict[str, int] = {k: int(v) for k, v in doc["model"]["vocab"].items()}
         self._dec: Dict[int, str] = {int(v): k for k, v in doc["model"]["vocab"].items()}
@@ -110,13 +209,14 @@ class _PurePythonBPE:
         special_strs: List[str] = []
         for entry in doc.get("added_tokens", []):
             content = entry.get("content")
-            if isinstance(content, str):
-                tid = int(entry["id"])
-                self._enc[content] = tid
-                self._dec[tid] = content
-                special_strs.append(content)
-                if entry.get("special"):
-                    self._special_ids.add(tid)
+            if not isinstance(content, str) or not content or any(entry.get(k) for k in ("lstrip", "rstrip", "single_word")):
+                raise ValueError("Unsupported added token")
+            tid = int(entry["id"])
+            self._enc[content] = tid
+            self._dec[tid] = content
+            special_strs.append(content)
+            if entry.get("special"):
+                self._special_ids.add(tid)
         special_strs.sort(key=len, reverse=True)
         self._special_re = re.compile("(" + "|".join(re.escape(s) for s in special_strs) + ")") if special_strs else None
 
@@ -150,7 +250,8 @@ class _PurePythonBPE:
                     nxt.append(word[i])
                     i += 1
             word = nxt
-        self._cache[token] = word
+        if len(self._cache) < 65536:
+            self._cache[token] = word
         return word
 
     def encode(self, text: str):
@@ -162,12 +263,17 @@ class _PurePythonBPE:
             if self._special_re and part in self._enc and self._special_re.fullmatch(part):
                 ids.append(self._enc[part])
                 continue
-            for piece in self._PRETOKEN_RE.findall(part):
+            if self._nfc:
+                part = unicodedata.normalize("NFC", part)
+            classes = "".join(map(_pretoken_class, part))
+            for match in self._PRETOKEN_RE.finditer(classes):
+                piece = part[match.start():match.end()]
                 bstr = "".join(self._b2c[b] for b in piece.encode("utf-8"))
                 for bt in self._bpe(bstr):
                     tid = self._enc.get(bt)
-                    if tid is not None:
-                        ids.append(tid)
+                    if tid is None:
+                        raise ValueError(f"BPE token missing from vocabulary: {bt!r}")
+                    ids.append(tid)
 
         class _Enc:
             def __init__(self, x: List[int]) -> None:
@@ -175,32 +281,17 @@ class _PurePythonBPE:
 
         return _Enc(ids)
 
+    def id_to_token(self, tid: int) -> str | None:
+        return self._dec.get(tid)
+
+    def token_to_id(self, token: str) -> int | None:
+        return self._enc.get(token)
+
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
-        out: List[str] = []
-        buf = bytearray()
-        for raw_id in ids:
-            tid = int(raw_id)
-            tok = self._dec.get(tid)
-            if tok is None:
-                continue
-            if tid in self._special_ids:
-                if not skip_special_tokens:
-                    if buf:
-                        out.append(buf.decode("utf-8", errors="replace"))
-                        buf.clear()
-                    out.append(tok)
-                continue
-            bs = [self._c2b[ch] for ch in tok if ch in self._c2b]
-            if bs:
-                buf.extend(bs)
-            else:
-                if buf:
-                    out.append(buf.decode("utf-8", errors="replace"))
-                    buf.clear()
-                out.append(tok)
-        if buf:
-            out.append(buf.decode("utf-8", errors="replace"))
-        return "".join(out)
+        return b"".join(
+            _token_bytes(self, tid) for tid in ids
+            if not skip_special_tokens or tid not in self._special_ids
+        ).decode("utf-8", errors="replace")
 
 
 def _load_tokenizer(path: Path):
@@ -223,6 +314,33 @@ def format_qwen3_chatml(messages: Sequence[Dict[str, str]], *, thinking: bool) -
     return "".join(parts)
 
 
+class _PromptError(ValueError):
+    pass
+
+
+def _fit_prompt(tokenizer, messages, thinking, max_tokens, max_seq_len):
+    if max_tokens <= 0 or max_seq_len <= 0:
+        raise _PromptError("max_tokens and max_seq_len must be positive")
+    if not messages or messages[-1]["role"] != "user":
+        raise _PromptError("Expected a user message")
+    system = messages[:1] if messages[0]["role"] == "system" else []
+    recent = list(messages[len(system):][-5:])  # Two complete turns and the current question
+    if recent[0]["role"] == "assistant":
+        recent.pop(0)
+    while True:
+        prompt = format_qwen3_chatml([*system, *recent], thinking=thinking)
+        ids = tokenizer.encode(prompt).ids
+        room = max_seq_len - len(ids)
+        if room >= max_tokens or len(recent) <= 1:
+            if room <= 0:
+                raise _PromptError(
+                    f"Prompt needs {len(ids)} tokens including chat markers. "
+                    f"Shorten it to leave room for a reply in the {max_seq_len}-token context."
+                )
+            return ids, min(max_tokens, room)
+        recent = recent[2:]
+
+
 def run_turn(
     sess: BundleSession,
     tokenizer,
@@ -234,34 +352,32 @@ def run_turn(
     top_p: float,
     top_k: int,
 ) -> str:
-    prompt_str = format_qwen3_chatml(messages, thinking=thinking)
-    prompt_ids = tokenizer.encode(prompt_str).ids
-    stop_ids = {151645, 151643}
-
+    prompt_ids, max_tokens = _fit_prompt(
+        tokenizer, messages, thinking, max_tokens, int(sess.metadata.get("max_seq_len", 512))
+    )
+    stop_ids = {
+        tokenizer.token_to_id("<|im_end|>"),
+        tokenizer.token_to_id("<|endoftext|>"),
+    } - {None}
     emitted_ids: List[int] = []
-    prev_text = ""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     t0 = time.perf_counter()
     first_tok_ms: float | None = None
     last_tps = 0.0
 
     def on_token(tok_id: int, info: Dict[str, object]) -> None:
-        nonlocal prev_text, first_tok_ms, last_tps
+        nonlocal first_tok_ms, last_tps
         if tok_id in stop_ids:
             return
         if first_tok_ms is None:
             first_tok_ms = (time.perf_counter() - t0) * 1000.0
         tps = info.get("tok_per_sec")
-        if isinstance(tps, (int, float)) and tps > 0:
+        if emitted_ids and isinstance(tps, (int, float)) and tps > 0:
             last_tps = float(tps)
         emitted_ids.append(int(tok_id))
-        cur_text = tokenizer.decode(emitted_ids, skip_special_tokens=False)
-        # Wait for multi-byte UTF-8 sequences split across BPE tokens before flushing
-        if cur_text.endswith("\ufffd"):
-            return
-        delta = cur_text[len(prev_text) :]
+        delta = decoder.decode(_token_bytes(tokenizer, tok_id))
         if delta:
             print(delta, end="", flush=True)
-            prev_text = cur_text
 
     sess.run_pipeline(
         {"input_ids": np.asarray([prompt_ids], dtype=np.int64)},
@@ -272,7 +388,7 @@ def run_turn(
         stop_ids=list(stop_ids),
         on_token=on_token,
     )
-    print("", flush=True)
+    print(decoder.decode(b"", final=True), flush=True)
 
     stats = sess.arena_stats()
     elapsed_s = max(time.perf_counter() - t0, 1e-6)
@@ -290,6 +406,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run Qwen3-0.6B locally with kiri-runtime (no PyTorch required)")
     ap.add_argument("--model-dir", type=Path, default=None, help="Local bundle directory (optional; auto-downloads from HF if omitted)")
     ap.add_argument("--repo", default=DEFAULT_REPO, help=f"Hugging Face repo ID (default: {DEFAULT_REPO})")
+    ap.add_argument("--revision", default="main", help="Hugging Face branch, tag or commit (default: main)")
     ap.add_argument("--prompt", default="Which is larger: 9.11 or 9.9? Explain concisely.", help="Single-turn prompt")
     ap.add_argument("--interactive", action="store_true", help="Start an interactive multi-turn chat loop")
     ap.add_argument("--no-think", action="store_true", help="Disable Qwen3 <think> reasoning trace for instant replies")
@@ -298,8 +415,10 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=40)
     args = ap.parse_args()
+    if args.max_tokens <= 0:
+        ap.error("--max-tokens must be positive")
 
-    bundle_dir = ensure_bundle(args.model_dir, args.repo)
+    bundle_dir = ensure_bundle(args.model_dir, args.repo, args.revision)
     tokenizer = _load_tokenizer(bundle_dir / "tokenizer.json")
 
     t_load = time.perf_counter()
@@ -312,17 +431,24 @@ def main() -> int:
             file=sys.stderr,
         )
 
-        if not args.interactive:
-            run_turn(
+        def reply_to(messages):
+            return run_turn(
                 sess,
                 tokenizer,
-                [{"role": "user", "content": args.prompt}],
+                messages,
                 thinking=not args.no_think,
                 max_tokens=args.max_tokens,
                 temperature=args.temperature,
                 top_p=args.top_p,
                 top_k=args.top_k,
             )
+
+        if not args.interactive:
+            try:
+                reply_to([{"role": "user", "content": args.prompt}])
+            except _PromptError as exc:
+                print(exc, file=sys.stderr)
+                return 2
             return 0
 
         history: List[Dict[str, str]] = []
@@ -342,19 +468,15 @@ def main() -> int:
                 sess.reset_state()
                 print("(conversation cleared)\n")
                 continue
-            history.append({"role": "user", "content": user_text})
+            user = {"role": "user", "content": user_text}
             print("Qwen3> ", end="", flush=True)
-            reply = run_turn(
-                sess,
-                tokenizer,
-                history[-6:],
-                thinking=not args.no_think,
-                max_tokens=args.max_tokens,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                top_k=args.top_k,
-            )
-            history.append({"role": "assistant", "content": reply})
+            try:
+                reply = reply_to([*history, user])
+            except _PromptError as exc:
+                print(exc)
+                continue
+            history.extend([user, {"role": "assistant", "content": reply}])
+            history = history[-4:]
     return 0
 
 

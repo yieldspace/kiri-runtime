@@ -1,3 +1,5 @@
+import type { KiriWasmRuntime, KiriWasmSource } from "./wasm_runtime.js";
+
 export type KiriDType = -1 | 0 | 1 | 2 | 3;
 export type KiriUMode = 0 | 1 | 2;
 export type KiriBufferSource = ArrayBuffer | ArrayBufferView;
@@ -15,6 +17,9 @@ export declare const KIRI_U_MODE: Readonly<{
   W8: 1;
   LINEAR: 2;
 }>;
+
+export declare function kernelGrid(gx: number, gy: number, limit: number): [number, number, number];
+export declare function checkedGPU<T>(device: GPUDevice, submit: () => T): Promise<Awaited<T>>;
 
 export interface KiriGpuCacheStats {
   hits: number;
@@ -85,7 +90,7 @@ export interface KiriE8LinearGpuOptions {
   outBuf?: GPUBuffer | null;
   uniformBuf?: GPUBuffer | null;
   encoder?: GPUCommandEncoder | null;
-  kLevel?: 3 | 4 | 5 | 6;
+  kLevel?: 2 | 3 | 4 | 5 | 6;
   groupBlocks?: number;
   useLut?: boolean;
   xDtype?: KiriDType;
@@ -177,7 +182,7 @@ export interface KiriE8LinearOptions {
   codes: KiriBufferSource;
   scales: KiriBufferSource;
   bias?: KiriBufferSource | null;
-  kLevel?: 3 | 4 | 5 | 6;
+  kLevel?: 2 | 3 | 4 | 5 | 6;
   groupBlocks?: number;
   useLut?: boolean;
   xDtype?: KiriDType;
@@ -240,14 +245,15 @@ export interface KiriE8LrqLinearOptions extends KiriE8LinearOptions {
 export interface LoadKiriWebGPUOptions {
   wgslSource?: string;
   wgslUrl?: string | URL;
+  powerPreference?: "high-performance" | "low-power";
   adapter?: GPUAdapter;
   device?: GPUDevice;
   fwhtCacheCapacity?: number;
 }
 
-export interface LoadKiriWebRuntimeOptions extends LoadKiriWebGPUOptions {
+export interface LoadKiriWebRuntimeOptions extends Pick<LoadKiriWebGPUOptions, "wgslSource" | "wgslUrl" | "fwhtCacheCapacity"> {
   prefer?: "webgpu" | "wasm";
-  wasmSource?: string | URL | ArrayBuffer | Uint8Array;
+  wasmSource?: KiriWasmSource;
 }
 
 export declare class KiriWebGPURuntime {
@@ -259,7 +265,7 @@ export declare class KiriWebGPURuntime {
     device: GPUDevice,
     adapter: GPUAdapter | null,
     wgslSource: string,
-    options?: { fwhtCacheCapacity?: number },
+    options?: { fwhtCacheCapacity?: number; ownsDevice?: boolean },
   );
   getPipelineNames(): string[];
   adapterInfo(): KiriAdapterInfo;
@@ -267,7 +273,7 @@ export declare class KiriWebGPURuntime {
   createStorageBuffer(byteSize: number, usage?: number): GPUBuffer;
   createUniformBuffer(words8: Uint32Array | number[]): GPUBuffer;
   readFloat32(gpuBuf: GPUBuffer, count: number): Promise<Float32Array>;
-  ensureE8Lut(kLevel: 3 | 4): GPUBuffer;
+  ensureE8Lut(kLevel: 2 | 3 | 4): GPUBuffer;
   w4LinearGpu(options: KiriW4LinearGpuOptions): KiriGpuKernelResult;
   w8LinearGpu(options: KiriW8LinearGpuOptions): KiriGpuKernelResult;
   e8LinearGpu(options: KiriE8LinearGpuOptions): KiriGpuKernelResult;
@@ -286,9 +292,12 @@ export declare class KiriWebGPURuntime {
 }
 
 export declare function loadKiriWebGPU(
-  options?: LoadKiriWebGPUOptions,
+  options?: LoadKiriWebGPUOptions | string | URL,
 ): Promise<KiriWebGPURuntime>;
 
 export declare function loadKiriWebRuntime(
+  options: LoadKiriWebRuntimeOptions & { prefer: "wasm" },
+): Promise<KiriWasmRuntime>;
+export declare function loadKiriWebRuntime(
   options?: LoadKiriWebRuntimeOptions,
-): Promise<KiriWebGPURuntime | Record<string, unknown>>;
+): Promise<KiriWebGPURuntime | KiriWasmRuntime>;

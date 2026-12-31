@@ -1,6 +1,6 @@
 # Qwen3-0.6B Example (`yieldspace/qwen3-0.6b-kiri`)
 
-Run **Qwen3-0.6B** compressed from **1.2 GB FP16 → 309 MB (3.9× smaller)** (151,936 vocabulary, Thinking Mode) locally with **zero PyTorch dependency** and **zero runtime heap allocations**.
+Run **Qwen3-0.6B** compressed from **1.2 GB FP16 → 309 MB (3.9× smaller)** (151,936 vocabulary, Thinking Mode) locally without PyTorch. The native runtime reuses its scratch buffers across inference steps.
 
 ## 1. Python (NumPy only — zero PyTorch required)
 
@@ -20,7 +20,9 @@ python3 examples/qwen3/run_qwen3.py --interactive
 python3 examples/qwen3/run_qwen3.py --model-dir /path/to/qwen3_0.6b_bundle --no-think --prompt "Hello!"
 ```
 
-## 2. Browser (Core WebGPU / 526 KB WASM)
+The CLI stores `kiri_graph.json`, `model.safetensors` and `tokenizer.json` together under `~/.cache/kiri-runtime/qwen3-0.6b-kiri/`, keyed by `--repo` and `--revision` (default `main`). A complete snapshot is reused on subsequent runs. To select a specific version, pass a commit hash to `--revision`. Use `--model-dir` to load an existing local bundle directly.
+
+## 2. Browser (Core WebGPU / WASM SIMD128)
 
 Try it directly on GitHub Pages at **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)**, or open the built-in interactive site locally:
 
@@ -29,4 +31,4 @@ python3 -m http.server 8000
 # Open http://127.0.0.1:8000/site/#demo
 ```
 
-Click **Load Model** to fetch `https://huggingface.co/yieldspace/qwen3-0.6b-kiri/resolve/main` directly into your browser's WebGPU engine (cached locally via the Cache API for offline use).
+Click **Load Model** to fetch `https://huggingface.co/yieldspace/qwen3-0.6b-kiri/resolve/main`. **Model Cached** appears after the browser saves and reads back all three files. The open page can then reload that snapshot offline. Switching backends reads the model again from the browser cache, the selected folder or the original URL if necessary.

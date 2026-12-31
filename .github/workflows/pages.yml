@@ -31,7 +31,7 @@ jobs:
           rm -rf _site
           mkdir -p _site/runtime
           cp -r site/. _site/
-          cp bindings/web/src/*.mjs _site/runtime/
+          cp bindings/web/src/*.mjs bindings/web/src/kernels.wgsl _site/runtime/
           cp bindings/web/dist/kiri_runtime.wasm _site/runtime/kiri_runtime.wasm
           ls -la _site _site/runtime
 

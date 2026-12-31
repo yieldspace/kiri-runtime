@@ -96,7 +96,7 @@ function wrapOutput(bytes, dtype, rawOutput) {
 function hashBytes(u8) {
   let h = 0x811c9dc5;
   const len = u8.byteLength;
-  const step = len > 16384 ? Math.max(1, len >>> 12) : 1;
+  const step = len > 16384 ? Math.floor(len / 4096) : 1;
   for (let i = 0; i < len; i += step) {
     h ^= u8[i];
     h = Math.imul(h, 0x01000193);
@@ -114,6 +114,17 @@ function hashBytes(u8) {
  * @param {Uint8Array} b
  * @returns {boolean}
  */
+function validateFwht({ x, signs, M, strideIn, strideOut, nHead, blockSize, xDtype }) {
+  if (![M, strideIn, strideOut, nHead, blockSize].every(n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff) ||
+      ![KIRI_DT.F32, KIRI_DT.F16, KIRI_DT.BF16].includes(xDtype) ||
+      ![16, 32, 64, 128, 256, 512, 1024].includes(blockSize) || nHead % blockSize ||
+      nHead > strideIn || nHead > strideOut || M * strideOut * dtypeBytes(xDtype) > 0x7fffffff) {
+    throw new RangeError("Invalid FWHT dimensions or dtype");
+  }
+  if (M && nHead && (toBytes(x).byteLength < ((M - 1) * strideIn + nHead) * dtypeBytes(xDtype) ||
+      toBytes(signs).byteLength < nHead)) throw new RangeError("Insufficient FWHT input or signs");
+}
+
 function bytesEqual(a, b) {
   const len = a.byteLength;
   if (len !== b.byteLength) {
@@ -121,7 +132,7 @@ function bytesEqual(a, b) {
   }
   // Compare 32-bit words when aligned for speed.
   if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
-    const words = len >>> 2;
+    const words = Math.floor(len / 4);
     const ua = new Uint32Array(a.buffer, a.byteOffset, words);
     const ub = new Uint32Array(b.buffer, b.byteOffset, words);
     for (let i = 0; i < words; i++) {
@@ -129,7 +140,7 @@ function bytesEqual(a, b) {
         return false;
       }
     }
-    for (let i = words << 2; i < len; i++) {
+    for (let i = words * 4; i < len; i++) {
       if (a[i] !== b[i]) {
         return false;
       }
@@ -231,6 +242,8 @@ export class SharedFwhtCache {
         e.byteLength === bl &&
         e.M === meta.M &&
         e.K === meta.K &&
+        e.strideOut === meta.strideOut &&
+        (meta.signs ? e.signs && bytesEqual(e.signs, meta.signs) : !e.signs) &&
         e.nHead === meta.nHead &&
         e.seed === meta.seed &&
         e.blockSize === meta.blockSize &&
@@ -260,14 +273,16 @@ export class SharedFwhtCache {
       byteLength: xBytes.byteLength,
       M: meta.M,
       K: meta.K,
+      strideOut: meta.strideOut,
+      signs: meta.signs ? new Uint8Array(meta.signs) : null,
       nHead: meta.nHead,
       seed: meta.seed,
       blockSize: meta.blockSize,
       inverse: meta.inverse,
       xDtype: meta.xDtype,
       cacheKey: meta.cacheKey,
-      xCopy: xBytes.slice(),
-      yCopy: yBytes.slice(),
+      xCopy: new Uint8Array(xBytes),
+      yCopy: new Uint8Array(yBytes),
     };
     if (scope.entries.length < this.capacity) {
       scope.entries.push(entry);
@@ -342,6 +357,7 @@ export class KiriWasmRuntime {
     if (bytes.byteLength === 0) {
       return 0;
     }
+    if (bytes.byteLength > 0xffffffff) throw new RangeError("Input exceeds WASM32 address space");
     const ptr = this.exports.kiri_wasm_alloc(bytes.byteLength) >>> 0;
     if (ptr === 0) {
       throw new Error(`kiri_wasm_alloc(${bytes.byteLength}) returned null`);
@@ -360,7 +376,11 @@ export class KiriWasmRuntime {
    * @returns {number}
    */
   _allocOut(byteLength, zeroInit, tracker) {
-    if (byteLength <= 0) {
+    // Validate before the WebAssembly call narrows the byte count to u32.
+    if (!Number.isInteger(byteLength) || byteLength < 0 || byteLength > 0xffffffff) {
+      throw new RangeError(`Invalid WASM32 output size: ${byteLength}`);
+    }
+    if (byteLength === 0) {
       return 0;
     }
     const ptr = this.exports.kiri_wasm_alloc(byteLength) >>> 0;
@@ -690,6 +710,7 @@ export class KiriWasmRuntime {
     xDtype = KIRI_DT.F32,
     rawOutput = false,
   }) {
+    validateFwht({ x, signs, M, strideIn, strideOut, nHead, blockSize, xDtype });
     const effOutStride = strideOut | 0;
     const effHead = nHead | 0;
     const outBytes = M * effOutStride * dtypeBytes(xDtype);
@@ -733,10 +754,13 @@ export class KiriWasmRuntime {
     cacheKey = "",
     rawOutput = false,
   }) {
+    validateFwht({ x, signs, M, strideIn, strideOut, nHead, blockSize, xDtype });
     const xBytes = toBytes(x);
     const meta = {
       M: M | 0,
       K: strideIn | 0,
+      strideOut,
+      signs: toBytes(signs),
       nHead: nHead | 0,
       seed: seed | 0,
       blockSize: blockSize | 0,

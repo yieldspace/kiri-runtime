@@ -55,6 +55,14 @@ inline bool parse_dtype(StrView s, KiriDType& out) {
 
 inline constexpr size_t KIRI_ARENA_ALIGN = 64;
 
+// The byte range must leave space for alignment and allocator metadata, and
+// offsets must round-trip through both the IR's int64 and the host's size_t.
+inline constexpr uint64_t max_buffer_bytes() {
+    return (sizeof(size_t) == 4 ? 0xFFFF0000ULL : 0x7FFFFFFFFFFFFFFFULL) - 128;
+}
+
+inline constexpr int64_t max_index = 0x7fffffff;  // C kernel int indices
+
 inline size_t align_up(size_t n, size_t alignment = KIRI_ARENA_ALIGN) {
     if (n == 0) return 0;
     return (n + alignment - 1) & ~(alignment - 1);
@@ -67,6 +75,10 @@ inline size_t align_up(size_t n, size_t alignment = KIRI_ARENA_ALIGN) {
 namespace json {
 
 struct Value {
+    // In C++20 avoid aggregate initialization probing Pair<Str, Value> while
+    // Value is still incomplete (Clang with libstdc++).
+    Value() = default;
+
     enum class Type { Null, Bool, Int, Double, String, Array, Object };
 
     Type type = Type::Null;
@@ -92,7 +104,8 @@ struct Value {
     }
     int64_t as_int(int64_t def = 0) const {
         if (type == Type::Int) return int_val;
-        if (type == Type::Double) return static_cast<int64_t>(double_val);
+        if (type == Type::Double && double_val >= -0x1p63 && double_val < 0x1p63)
+            return static_cast<int64_t>(double_val);
         return def;
     }
     double as_double(double def = 0.0) const {
@@ -134,7 +147,7 @@ struct Value {
         out.clear();
         out.reserve(v->arr_val.size());
         for (const auto& elem : v->arr_val) {
-            if (!elem.is_number()) return false;
+            if (!elem.is_int()) return false;
             out.push_back(elem.as_int());
         }
         return true;
@@ -319,6 +332,8 @@ private:
                 out.double_val = static_cast<double>(iv);
                 return true;
             }
+            err = "Integer out of range at byte " + to_str(start);
+            return false;
         }
         double dv = 0.0;
         if (!parse_f64(tok, dv)) {
@@ -518,6 +533,53 @@ struct GraphIR {
 // Exact Static Arena Memory Planner (Greedy Best-Fit Interval Coloring)
 // =========================================================================
 
+// A fixed-key interval tree. Leaves are ordered by start, with one leaf per
+// tensor (including equal starts). A query visits only subtrees that may
+// intersect [lo, hi). Use byte ranges during validation and op indices when
+// placing tensors, where size order can revisit earlier lifetimes.
+class IntervalIndex {
+    size_t base = 1;
+    Vec<size_t> order, rank;
+    Vec<int64_t> first, last;
+
+    template<class Visitor>
+    bool visit(size_t node, int64_t lo, int64_t hi, const Visitor& match) const {
+        if (first[node] >= hi || last[node] <= lo) return false;
+        if (node >= base) return match(order[node - base]);
+        return visit(node * 2, lo, hi, match) || visit(node * 2 + 1, lo, hi, match);
+    }
+
+public:
+    template<class Start>
+    IntervalIndex(size_t count, const Start& start) : order(count), rank(count) {
+        while (base < count) base *= 2;
+        first.resize(2 * base, max_int64());
+        last.resize(2 * base, -1);
+        for (size_t i = 0; i < count; ++i) order[i] = i;
+        sort_range(order.begin(), order.end(), [&](size_t a, size_t b) { return start(a) < start(b); });
+        for (size_t i = 0; i < count; ++i) {
+            first[base + i] = start(order[i]);
+            rank[order[i]] = base + i;
+        }
+        for (size_t i = base - 1; i; --i) first[i] = first[i * 2];
+    }
+
+    void set_end(size_t idx, int64_t end) {
+        size_t node = rank[idx];
+        last[node] = end;
+        while ((node /= 2) != 0) {
+            const int64_t next = max_val(last[node * 2], last[node * 2 + 1]);
+            if (last[node] == next) break;
+            last[node] = next;
+        }
+    }
+
+    template<class Visitor>
+    bool overlaps(int64_t lo, int64_t hi, const Visitor& match) const {
+        return visit(1, lo, hi, match);
+    }
+};
+
 inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nullptr) {
     const size_t nt = graph.tensors.size();
     const int64_t num_ops = static_cast<int64_t>(graph.ops.size());
@@ -531,25 +593,34 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
             if (err) *err = "Unsupported dtype on tensor '" + t.name + "'";
             return false;
         }
-        int64_t nel = 1;
+        uint64_t nel = 1;
         for (int64_t d : t.shape) {
-            if (d < 0) {
-                if (err) *err = "Negative dimension on tensor '" + t.name + "'";
+            if (d <= 0 || static_cast<uint64_t>(d) > max_index / nel) {
+                if (err) *err = "Invalid or overflowing shape on tensor '" + t.name + "'";
                 return false;
             }
-            if (d > 0 && nel > max_int64() / d) {
-                if (err) *err = "Shape overflow on tensor '" + t.name + "'";
-                return false;
-            }
-            nel *= d;
+            nel *= static_cast<uint64_t>(d);
+        }
+        if (nel > max_buffer_bytes() / elem_sz) {
+            if (err) *err = "Tensor byte size overflow";
+            return false;
         }
         size_t computed_bytes = static_cast<size_t>(nel) * elem_sz;
-        if (t.bytes == 0) {
-            t.bytes = computed_bytes;
-        } else if (t.bytes < computed_bytes) {
+        if (t.bytes && t.bytes < computed_bytes) {
             if (err) *err = "Tensor '" + t.name + "' bytes smaller than shape*dtype";
             return false;
         }
+        if (!t.bytes) t.bytes = computed_bytes;
+        if (t.bytes > max_buffer_bytes() - naive_sum ||
+            (t.arena_offset >= 0 &&
+             (static_cast<uint64_t>(t.arena_offset) > max_buffer_bytes() - t.bytes ||
+              static_cast<size_t>(t.arena_offset) % elem_sz != 0))) {
+            if (err) *err = "Invalid or overflowing arena range for tensor '" + t.name + "'";
+            return false;
+        }
+        // The declared capacity may include padding. Never use it as a
+        // logical tensor size, or to force allocation of unused memory.
+        t.bytes = computed_bytes;
         naive_sum += t.bytes;
         if (t.arena_offset < 0) {
             needs_planning = true;
@@ -616,36 +687,31 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
     }
 
     if (!needs_planning) {
-        // Validate pre-assigned offsets: ensure non-negative, bounds, and no live overlaps
+        // Sweep births and retire a range only after the final consuming
+        // op. In-place aliases between a live input and its output conflict.
         size_t max_end = 0;
         Set<int64_t> unique_offsets;
-        for (size_t i = 0; i < nt; ++i) {
-            if (graph.tensors[i].arena_offset < 0) {
+        Vec<size_t> enter(nt), leave(nt);
+        for (size_t i = 0; i < nt; ++i) enter[i] = leave[i] = i;
+        sort_range(enter.begin(), enter.end(), [&](size_t a, size_t b) { return birth[a] < birth[b]; });
+        sort_range(leave.begin(), leave.end(), [&](size_t a, size_t b) { return death[a] < death[b]; });
+        IntervalIndex occupied(nt, [&](size_t i) { return graph.tensors[i].arena_offset; });
+        size_t next = 0;
+        for (size_t i : enter) {
+            while (next < nt && death[leave[next]] < birth[i]) occupied.set_end(leave[next++], -1);
+            const auto& t = graph.tensors[i];
+            const int64_t end = t.arena_offset + static_cast<int64_t>(t.bytes);
+            if (occupied.overlaps(t.arena_offset, end, [](size_t) { return true; })) {
                 needs_planning = true;
                 break;
             }
-            size_t start_i = static_cast<size_t>(graph.tensors[i].arena_offset);
-            size_t end_i = start_i + graph.tensors[i].bytes;
-            if (end_i > max_end) max_end = end_i;
-            unique_offsets.insert(graph.tensors[i].arena_offset);
-            for (size_t j = i + 1; j < nt; ++j) {
-                if (birth[i] <= death[j] && birth[j] <= death[i]) {
-                    size_t start_j = static_cast<size_t>(graph.tensors[j].arena_offset);
-                    size_t end_j = start_j + graph.tensors[j].bytes;
-                    if (start_i < end_j && start_j < end_i) {
-                        // Pre-assigned offsets collided; fall back to exact planner
-                        needs_planning = true;
-                        break;
-                    }
-                }
-            }
-            if (needs_planning) break;
+            occupied.set_end(i, end);
+            max_end = max_val(max_end, static_cast<size_t>(end));
+            unique_offsets.insert(t.arena_offset);
         }
-        if (!needs_planning) {
-            size_t aligned_peak = align_up(max_end);
-            if (graph.arena_bytes < aligned_peak) {
-                graph.arena_bytes = aligned_peak;
-            }
+        if (!needs_planning && max_end <= max_buffer_bytes() - (KIRI_ARENA_ALIGN - 1) &&
+            (max_end <= naive_sum || (max_end - naive_sum) / KIRI_ARENA_ALIGN < nt)) {
+            graph.arena_bytes = align_up(max_end);
             graph.num_slots = static_cast<uint32_t>(unique_offsets.size());
             return true;
         }
@@ -663,14 +729,7 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
         return graph.tensors[a].id < graph.tensors[b].id;
     });
 
-    struct Placed {
-        size_t idx;
-        size_t start;
-        size_t end;
-    };
-    Vec<Placed> placed;
-    placed.reserve(nt);
-
+    IntervalIndex placed(nt, [&](size_t i) { return birth[i]; });
     Vec<Pair<size_t, size_t>> conflicts;
     conflicts.reserve(nt);
 
@@ -688,11 +747,12 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
         const int64_t d_i = death[idx];
 
         conflicts.clear();
-        for (const auto& p : placed) {
-            if (birth[p.idx] <= d_i && b_i <= death[p.idx]) {
-                conflicts.emplace_back(p.start, p.end);
-            }
-        }
+        placed.overlaps(b_i, d_i + 1, [&](size_t i) {
+            const auto& t = graph.tensors[i];
+            const size_t start = static_cast<size_t>(t.arena_offset);
+            conflicts.emplace_back(start, start + align_up(t.bytes));
+            return false;
+        });
         sort_range(conflicts.begin(), conflicts.end());
 
         // Scan merged occupied byte intervals and pick the tightest gap >= sz
@@ -715,10 +775,14 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
 
         size_t chosen = (best_offset != max_size_t()) ? best_offset : cursor;
         chosen = align_up(chosen);
+        if (sz > max_buffer_bytes() || chosen > max_buffer_bytes() - sz) {
+            if (err) *err = "Aligned arena size overflow";
+            return false;
+        }
         size_t end_off = chosen + sz;
 
         graph.tensors[idx].arena_offset = static_cast<int64_t>(chosen);
-        placed.push_back(Placed{idx, chosen, end_off});
+        placed.set_end(idx, d_i + 1);
         unique_offsets.insert(static_cast<int64_t>(chosen));
         if (end_off > peak_bytes) peak_bytes = end_off;
     }
@@ -732,6 +796,10 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
 // Graph IR JSON Parser
 // =========================================================================
 
+inline bool valid_tensor_id(const json::Value& v) {
+    return v.is_int() && v.as_int() >= 0 && v.as_int() <= max_index;
+}
+
 inline bool parse_tensor_desc(
     const json::Value& obj,
     const Map<Str, int64_t>& max_dims,
@@ -743,7 +811,7 @@ inline bool parse_tensor_desc(
         return false;
     }
     const json::Value* id_v = obj.find("id");
-    if (!id_v || !id_v->is_number()) {
+    if (!id_v || !valid_tensor_id(*id_v)) {
         err = "Tensor missing integer 'id'";
         return false;
     }
@@ -767,7 +835,7 @@ inline bool parse_tensor_desc(
         for (const auto& elem : sym_v->arr_val) {
             if (elem.is_string()) {
                 out.sym_shape.push_back(elem.str_val);
-            } else if (elem.is_number()) {
+            } else if (elem.is_int()) {
                 out.sym_shape.emplace_back();
             } else {
                 err = "Tensor '" + out.name + "' 'sym_shape' elements must be strings or integers";
@@ -806,12 +874,53 @@ inline bool parse_tensor_desc(
     out.max_shape = out.shape;
 
     const json::Value* off_v = obj.find("arena_offset");
-    out.arena_offset = (off_v && off_v->is_number()) ? off_v->as_int(-1) : -1;
-
     const json::Value* bytes_v = obj.find("bytes");
-    out.bytes = (bytes_v && bytes_v->is_number() && bytes_v->as_int() >= 0)
-        ? static_cast<size_t>(bytes_v->as_int())
-        : 0;
+    if ((off_v && !off_v->is_null() && (!off_v->is_int() || off_v->as_int() < -1)) ||
+        (bytes_v && (!bytes_v->is_int() || bytes_v->as_int() < 0 ||
+                     static_cast<uint64_t>(bytes_v->as_int()) > max_buffer_bytes()))) {
+        err = "Invalid tensor offset or byte size on '" + out.name + "'";
+        return false;
+    }
+    out.arena_offset = off_v ? off_v->as_int(-1) : -1;
+    out.bytes = bytes_v ? static_cast<size_t>(bytes_v->as_int()) : 0;
+    return true;
+}
+
+// All attributes narrowed by a kernel must round-trip before compilation.
+// Slice endpoints are int64 and can be clipped against the actual input.
+inline bool valid_op_attrs(const Str& name, const json::Value& attrs) {
+    if (!attrs.is_object()) return false;
+    auto valid_int = [](const json::Value& v) {
+        return v.is_int() && v.as_int() >= -max_index - 1 && v.as_int() <= max_index;
+    };
+    const bool spatial = name == "conv2d" || name == "max_pool2d" || name == "avg_pool2d";
+    for (const auto& kv : attrs.obj_val) {
+        const Str& key = kv.first;
+        const json::Value& value = kv.second;
+        if (value.is_null() && (key == "divisor_override" || key == "length" || key == "win_length" ||
+                                key == "hop_length" || key == "max_len")) continue;
+        if (key == "perm" || key == "shape") {
+            if (!value.is_array() || value.arr_val.size() > KIRI_MAX_RANK) return false;
+            for (const auto& v : value.arr_val) if (!valid_int(v)) return false;
+        } else if (key == "kernel_size" || key == "dilation" || key == "stride" || key == "padding") {
+            if (value.is_array() && spatial) {
+                if (value.arr_val.size() != 2 || !valid_int(value.arr_val[0]) || !valid_int(value.arr_val[1])) return false;
+            } else if (!valid_int(value)) return false;
+        } else if (key == "start" || key == "end") {
+            if (!value.is_int() && !value.is_null()) return false;
+        } else if (key == "axis" || key == "dim" || key == "block_size" || key == "fwht_block_size" ||
+                   key == "group_blocks" || key == "group_size" || key == "groups" || key == "num_groups" ||
+                   key == "lrq_group_size" || key == "lrq_u_group_size" || key == "lrq_v_group_size" ||
+                   key == "part_index" || key == "part_count" || key == "chunks" || key == "split_size" ||
+                   key == "k" || key == "k_level" || key == "kernel_w" || key == "divisor_override" ||
+                   key == "stride_h" || key == "stride_w" || key == "padding_h" || key == "padding_w" ||
+                   key == "pad_h" || key == "pad_w" || key == "dil_h" || key == "dil_w" ||
+                   key == "kernel_h" || key == "output_padding" || key == "n_fft" || key == "hop_length" ||
+                   key == "win_length" || key == "rotary_dim" || key == "n_head" || key == "pos_offset" ||
+                   key == "offset" || key == "length" || key == "max_len" || key == "out_len") {
+            if (!valid_int(value)) return false;
+        }
+    }
     return true;
 }
 
@@ -834,15 +943,20 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
         graph.format = fmt->str_val;
     }
 
-    graph.version = static_cast<int>(root.get_int("version", 1));
-    if (graph.version != 1) {
-        err = "Unsupported kiri_graph_ir version: " + to_str(graph.version);
+    if (const json::Value* v = root.find("version"); v && (!v->is_int() || v->as_int() != 1)) {
+        err = "Invalid or unsupported graph version";
         return false;
     }
-
+    graph.version = 1;
     graph.name = root.get_string("name", "kiri_model");
     int64_t ab = root.get_int("arena_bytes", 0);
     int64_t nb = root.get_int("naive_bytes", 0);
+    if ((root.find("arena_bytes") && !root.find("arena_bytes")->is_int()) ||
+        (root.find("naive_bytes") && !root.find("naive_bytes")->is_int()) ||
+        static_cast<uint64_t>(ab) > max_buffer_bytes() || static_cast<uint64_t>(nb) > max_buffer_bytes()) {
+        err = "Invalid graph byte size";
+        return false;
+    }
     graph.arena_bytes = ab > 0 ? static_cast<size_t>(ab) : 0;
     graph.naive_bytes = nb > 0 ? static_cast<size_t>(nb) : 0;
 
@@ -853,7 +967,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
             return false;
         }
         for (const auto& kv : md_v->obj_val) {
-            if (!kv.second.is_number() || kv.second.as_int() <= 0) {
+            if (!kv.second.is_int() || kv.second.as_int() <= 0 || kv.second.as_int() > max_index) {
                 err = "'max_dims' entry '" + kv.first + "' must be a positive integer";
                 return false;
             }
@@ -867,12 +981,22 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     graph.output_ids.clear();
     graph.ops.clear();
 
-    auto register_tensor = [&](TensorDesc&& td) -> bool {
+    auto register_tensor = [&](TensorDesc&& td, bool io) -> bool {
         auto it = graph.id_to_index.find(td.id);
         if (it != graph.id_to_index.end()) {
             // Merge name/shape/sym_shape if already present
             TensorDesc& existing = graph.tensors[it->second];
-            if (existing.name.empty()) existing.name = td.name;
+            if (!io || existing.dtype != td.dtype || existing.shape.size() != td.shape.size() ||
+                existing.name != td.name) {
+                err = "Duplicate or inconsistent tensor ID " + to_str(td.id);
+                return false;
+            }
+            for (size_t i = 0; i < td.shape.size(); ++i) {
+                if (existing.shape[i] != td.shape[i]) {
+                    err = "Conflicting shape for tensor '" + td.name + "'";
+                    return false;
+                }
+            }
             if (existing.sym_shape.empty() && !td.sym_shape.empty()) existing.sym_shape = move_val(td.sym_shape);
             return true;
         }
@@ -891,7 +1015,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
         for (const auto& tv : tensors_v->arr_val) {
             TensorDesc td;
             if (!parse_tensor_desc(tv, graph.max_dims, td, err)) return false;
-            register_tensor(move_val(td));
+            if (!register_tensor(move_val(td), false)) return false;
         }
     }
 
@@ -902,13 +1026,13 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
             return false;
         }
         for (const auto& iv : inputs_v->arr_val) {
-            if (iv.is_number()) {
+            if (valid_tensor_id(iv)) {
                 graph.input_ids.push_back(static_cast<int32_t>(iv.as_int()));
             } else {
                 TensorDesc td;
                 if (!parse_tensor_desc(iv, graph.max_dims, td, err)) return false;
                 int32_t id = td.id;
-                register_tensor(move_val(td));
+                if (!register_tensor(move_val(td), true)) return false;
                 graph.input_ids.push_back(id);
             }
         }
@@ -921,13 +1045,13 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
             return false;
         }
         for (const auto& ov : outputs_v->arr_val) {
-            if (ov.is_number()) {
+            if (valid_tensor_id(ov)) {
                 graph.output_ids.push_back(static_cast<int32_t>(ov.as_int()));
             } else {
                 TensorDesc td;
                 if (!parse_tensor_desc(ov, graph.max_dims, td, err)) return false;
                 int32_t id = td.id;
-                register_tensor(move_val(td));
+                if (!register_tensor(move_val(td), true)) return false;
                 graph.output_ids.push_back(id);
             }
         }
@@ -958,7 +1082,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
                 return false;
             }
             for (const auto& x : in_v->arr_val) {
-                if (!x.is_number()) {
+                if (!valid_tensor_id(x)) {
                     err = "Op #" + to_str(i) + " input ID must be an integer";
                     return false;
                 }
@@ -971,7 +1095,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
                 return false;
             }
             for (const auto& x : out_v->arr_val) {
-                if (!x.is_number()) {
+                if (!valid_tensor_id(x)) {
                     err = "Op #" + to_str(i) + " output ID must be an integer";
                     return false;
                 }
@@ -990,6 +1114,10 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
             }
         }
         if (const json::Value* a_v = ov.find("attrs")) {
+            if (!valid_op_attrs(od.op, *a_v)) {
+                err = "Op #" + to_str(i) + " invalid attributes or integer out of range";
+                return false;
+            }
             od.attrs = *a_v;
         } else {
             od.attrs.type = json::Value::Type::Object;
@@ -997,33 +1125,51 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
         graph.ops.push_back(move_val(od));
     }
 
-    // Validate all referenced tensor IDs exist
-    for (int32_t id : graph.input_ids) {
-        if (!graph.find_tensor(id)) {
-            err = "Graph input references unknown tensor ID " + to_str(id);
+    // Arena lifetimes assume single assignment in execution order.
+    Vec<uint8_t> defined(graph.tensors.size(), 0);
+    Map<Str, int32_t> names;
+    auto check_io = [&](int32_t id, bool input) {
+        auto it = graph.id_to_index.find(id);
+        if (it == graph.id_to_index.end()) {
+            err = "Unknown graph I/O tensor " + to_str(id);
             return false;
         }
-    }
-    for (int32_t id : graph.output_ids) {
-        if (!graph.find_tensor(id)) {
-            err = "Graph output references unknown tensor ID " + to_str(id);
+        const Str& name = graph.tensors[it->second].name;
+        if (name.empty() || names.find(name) != names.end()) {
+            err = "Empty or duplicate graph I/O name '" + name + "'";
             return false;
         }
-    }
+        names[name] = id;
+        if (input) defined[it->second] = 1;
+        else if (!defined[it->second]) {
+            err = "Graph output '" + name + "' has no producer";
+            return false;
+        }
+        return true;
+    };
+    for (int32_t id : graph.input_ids) if (!check_io(id, true)) return false;
     for (size_t i = 0; i < graph.ops.size(); ++i) {
-        for (int32_t id : graph.ops[i].inputs) {
-            if (!graph.find_tensor(id)) {
-                err = "Op #" + to_str(i) + " references unknown input tensor ID " + to_str(id);
+        const auto& op = graph.ops[i];
+        if (op.inputs.empty() || op.outputs.size() != 1) {
+            err = "Op #" + to_str(i) + " requires inputs and exactly one output";
+            return false;
+        }
+        for (int32_t id : op.inputs) {
+            auto it = graph.id_to_index.find(id);
+            if (it == graph.id_to_index.end() || !defined[it->second]) {
+                err = "Op #" + to_str(i) + " references undefined input " + to_str(id);
                 return false;
             }
         }
-        for (int32_t id : graph.ops[i].outputs) {
-            if (!graph.find_tensor(id)) {
-                err = "Op #" + to_str(i) + " references unknown output tensor ID " + to_str(id);
-                return false;
-            }
+        auto it = graph.id_to_index.find(op.outputs[0]);
+        if (it == graph.id_to_index.end() || defined[it->second]) {
+            err = "Op #" + to_str(i) + " has an unknown or already assigned output";
+            return false;
         }
+        defined[it->second] = 1;
     }
+    names.clear();
+    for (int32_t id : graph.output_ids) if (!check_io(id, false)) return false;
 
     // Run exact static arena planner if any offset is missing or arena_bytes == 0
     if (!plan_static_arena(graph, false, &err)) {

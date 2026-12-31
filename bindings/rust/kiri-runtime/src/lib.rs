@@ -44,14 +44,12 @@ impl KiriError {
         .to_string();
 
         if let Some(s) = sess {
-            if !s.is_null() {
-                let err_ptr = unsafe { sys::kiri_session_last_error(s) };
-                if !err_ptr.is_null() {
-                    if let Ok(detail) = unsafe { CStr::from_ptr(err_ptr) }.to_str() {
-                        if !detail.is_empty() {
-                            msg = detail.to_string();
-                        }
-                    }
+            // A null session names the most recent load failure on this thread.
+            let err_ptr = unsafe { sys::kiri_session_last_error(s) };
+            if !err_ptr.is_null() {
+                let detail = unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy();
+                if !detail.is_empty() {
+                    msg = detail.into_owned();
                 }
             }
         }
@@ -117,6 +115,11 @@ pub fn abi_version() -> i32 {
     unsafe { sys::kiri_runtime_abi_version() }
 }
 
+/// Return the active CPU implementation flags (`sys::KIRI_CPU_*`).
+pub fn cpu_features() -> u32 {
+    unsafe { sys::kiri_cpu_features() }
+}
+
 /// Initialize CPU kernel lookup tables (idempotent, automatically called as needed).
 pub fn init() {
     unsafe { sys::kiri_cpu_init() }
@@ -176,6 +179,75 @@ fn path_to_cstring(p: &Path, label: &str) -> Result<CString, KiriError> {
     to_cstring(s, label)
 }
 
+// Use the same validation on every typed ABI boundary. Half and bfloat16
+// values use their native u16 bit patterns, with separate dtype checks in C.
+macro_rules! session_io {
+    ($ty:ty, $set:ident, $get:ident, $setter:ident, $getter:ident) => {
+        /// Copy an input to the arena. Pass `&[]` to use the graph's maximum
+        /// shape or an explicit, bounded runtime shape for dynamic dimensions.
+        pub fn $set(&mut self, name: &str, slice: &[$ty], shape: &[i64]) -> Result<(), KiriError> {
+            let (cname, shape_ptr, ndim) = self.checked_input(name, slice.len(), shape)?;
+            let rc =
+                unsafe { sys::$setter(self.raw, cname.as_ptr(), slice.as_ptr(), shape_ptr, ndim) };
+            if rc != 0 {
+                return Err(KiriError::from_status(
+                    rc,
+                    &format!("{}('{name}')", stringify!($set)),
+                    Some(self.raw),
+                ));
+            }
+            Ok(())
+        }
+
+        /// Borrow the last successful run's output and return its active shape.
+        pub fn $get(&self, name: &str) -> Result<(&[$ty], Vec<i64>), KiriError> {
+            let cname = to_cstring(name, "output name")?;
+            let mut data = ptr::null();
+            let mut dims = [0i64; sys::KIRI_MAX_RANK];
+            let mut rank = 0;
+            let rc = unsafe {
+                sys::$getter(
+                    self.raw,
+                    cname.as_ptr(),
+                    &mut data,
+                    dims.as_mut_ptr(),
+                    &mut rank,
+                )
+            };
+            if rc != 0 {
+                return Err(KiriError::from_status(
+                    rc,
+                    &format!("{}('{name}')", stringify!($get)),
+                    Some(self.raw),
+                ));
+            }
+            let invalid = || {
+                KiriError::new(
+                    sys::KiriStatus::ErrShape as i32,
+                    format!("invalid output for '{name}'"),
+                )
+            };
+            let shape = dims.get(..rank as usize).ok_or_else(invalid)?;
+            let count = shape
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(usize::try_from(d).ok()?))
+                .ok_or_else(invalid)?;
+            if count == 0 {
+                return Ok((&[], shape.to_vec()));
+            }
+            if data.is_null() || count > isize::MAX as usize / std::mem::size_of::<$ty>() {
+                return Err(invalid());
+            }
+            // The native getter checks dtype and bounds. The pinned output
+            // stays initialized until the next mutable borrow of the session.
+            Ok((
+                unsafe { std::slice::from_raw_parts(data, count) },
+                shape.to_vec(),
+            ))
+        }
+    };
+}
+
 impl KiriSession {
     /// Load a KIRI Graph IR model from disk (`kiri_graph.json` + zero-copy mmap `model.safetensors`).
     pub fn load(
@@ -186,13 +258,14 @@ impl KiriSession {
         let w = path_to_cstring(weights_path.as_ref(), "weights_path")?;
         let raw = unsafe { sys::kiri_session_load(g.as_ptr(), w.as_ptr()) };
         if raw.is_null() {
-            return Err(KiriError::new(
+            return Err(KiriError::from_status(
                 sys::KiriStatus::ErrIo as i32,
-                format!(
+                &format!(
                     "kiri_session_load failed for graph='{}', weights='{}'",
                     graph_path.as_ref().display(),
                     weights_path.as_ref().display()
                 ),
+                Some(raw),
             ));
         }
         Ok(Self { raw })
@@ -213,9 +286,10 @@ impl KiriSession {
             )
         };
         if raw.is_null() {
-            return Err(KiriError::new(
+            return Err(KiriError::from_status(
                 sys::KiriStatus::ErrParse as i32,
-                "kiri_session_load_memory failed to load graph or weights",
+                "kiri_session_load_memory",
+                Some(raw),
             ));
         }
         Ok(Self { raw })
@@ -259,185 +333,85 @@ impl KiriSession {
             .collect()
     }
 
-    /// Copy caller FP32 input data into the pre-allocated static arena input slot.
-    ///
-    /// Pass an empty `shape` slice (`&[]`) to validate against the static shape in `kiri_graph.json`,
-    /// or provide an explicit runtime shape (e.g. `&[seq_len, dim]`) for graphs with dynamic
-    /// symbolic dimensions (`sym_shape` bounded by `max_dims`). Dynamic sequence lengths can vary
-    /// freely across calls on the same loaded session with zero arena reallocations.
-    pub fn set_input_f32(
-        &mut self,
+    fn checked_input(
+        &self,
         name: &str,
-        slice: &[f32],
+        len: usize,
         shape: &[i64],
-    ) -> Result<(), KiriError> {
-        if !shape.is_empty() {
-            let expected = shape
-                .iter()
-                .try_fold(1usize, |acc, &d| {
-                    usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
-                })
-                .ok_or_else(|| {
-                    KiriError::new(
-                        sys::KiriStatus::ErrShape as i32,
-                        format!("invalid shape {:?} for input '{}'", shape, name),
-                    )
-                })?;
-            if expected != slice.len() {
-                return Err(KiriError::new(
-                    sys::KiriStatus::ErrShape as i32,
-                    format!(
-                        "input '{}' slice len {} does not match shape {:?} ({} elements)",
-                        name,
-                        slice.len(),
-                        shape,
-                        expected
-                    ),
-                ));
-            }
-        }
-
+    ) -> Result<(CString, *const i64, c_int), KiriError> {
         let cname = to_cstring(name, "input name")?;
-        let (shape_ptr, ndim) = if shape.is_empty() {
-            (ptr::null(), 0)
+        let (expected, shape_ptr) = if shape.is_empty() {
+            let count = unsafe { sys::kiri_session_input_numel(self.raw, cname.as_ptr()) };
+            (count, ptr::null())
         } else {
-            (shape.as_ptr(), shape.len() as c_int)
+            let count = shape
+                .iter()
+                .try_fold(1usize, |n, &d| {
+                    usize::try_from(d).ok().and_then(|u| n.checked_mul(u))
+                })
+                .unwrap_or(0);
+            (count, shape.as_ptr())
         };
-        let rc = unsafe {
-            sys::kiri_session_set_input_f32(
-                self.raw,
-                cname.as_ptr(),
-                slice.as_ptr(),
-                shape_ptr,
-                ndim,
-            )
-        };
-        if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                &format!("set_input_f32('{name}')"),
-                Some(self.raw),
+        if expected == 0 || expected != len || shape.len() > sys::KIRI_MAX_RANK {
+            return Err(KiriError::new(
+                sys::KiriStatus::ErrShape as i32,
+                format!(
+                    "invalid input '{name}' length {len} for shape {shape:?} (expected {expected})"
+                ),
             ));
         }
-        Ok(())
+        Ok((cname, shape_ptr, shape.len() as c_int))
     }
 
-    /// Copy caller FP16 (IEEE-754 `u16` bit patterns) input data into the static arena input slot.
-    ///
-    /// Supports both static shapes (`shape = &[]`) and dynamic runtime shapes bounded by `max_dims`.
-    pub fn set_input_f16(
-        &mut self,
-        name: &str,
-        slice: &[u16],
-        shape: &[i64],
-    ) -> Result<(), KiriError> {
-        if !shape.is_empty() {
-            let expected = shape
-                .iter()
-                .try_fold(1usize, |acc, &d| {
-                    usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
-                })
-                .ok_or_else(|| {
-                    KiriError::new(
-                        sys::KiriStatus::ErrShape as i32,
-                        format!("invalid shape {:?} for input '{}'", shape, name),
-                    )
-                })?;
-            if expected != slice.len() {
-                return Err(KiriError::new(
-                    sys::KiriStatus::ErrShape as i32,
-                    format!(
-                        "input '{}' slice len {} does not match shape {:?} ({} elements)",
-                        name,
-                        slice.len(),
-                        shape,
-                        expected
-                    ),
-                ));
-            }
-        }
-
-        let cname = to_cstring(name, "input name")?;
-        let (shape_ptr, ndim) = if shape.is_empty() {
-            (ptr::null(), 0)
-        } else {
-            (shape.as_ptr(), shape.len() as c_int)
-        };
-        let rc = unsafe {
-            sys::kiri_session_set_input_f16(
-                self.raw,
-                cname.as_ptr(),
-                slice.as_ptr(),
-                shape_ptr,
-                ndim,
-            )
-        };
-        if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                &format!("set_input_f16('{name}')"),
-                Some(self.raw),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Copy caller I64 input data into the pre-allocated static arena input slot.
-    pub fn set_input_i64(
-        &mut self,
-        name: &str,
-        slice: &[i64],
-        shape: &[i64],
-    ) -> Result<(), KiriError> {
-        if !shape.is_empty() {
-            let expected = shape
-                .iter()
-                .try_fold(1usize, |acc, &d| {
-                    usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
-                })
-                .ok_or_else(|| {
-                    KiriError::new(
-                        sys::KiriStatus::ErrShape as i32,
-                        format!("invalid shape {:?} for input '{}'", shape, name),
-                    )
-                })?;
-            if expected != slice.len() {
-                return Err(KiriError::new(
-                    sys::KiriStatus::ErrShape as i32,
-                    format!(
-                        "input '{}' slice len {} does not match shape {:?}",
-                        name,
-                        slice.len(),
-                        shape
-                    ),
-                ));
-            }
-        }
-
-        let cname = to_cstring(name, "input name")?;
-        let (shape_ptr, ndim) = if shape.is_empty() {
-            (ptr::null(), 0)
-        } else {
-            (shape.as_ptr(), shape.len() as c_int)
-        };
-        let rc = unsafe {
-            sys::kiri_session_set_input_i64(
-                self.raw,
-                cname.as_ptr(),
-                slice.as_ptr(),
-                shape_ptr,
-                ndim,
-            )
-        };
-        if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                &format!("set_input_i64('{name}')"),
-                Some(self.raw),
-            ));
-        }
-        Ok(())
-    }
+    session_io!(
+        f32,
+        set_input_f32,
+        output_f32,
+        kiri_session_set_input_f32,
+        kiri_session_get_output_f32
+    );
+    session_io!(
+        u16,
+        set_input_f16,
+        output_f16,
+        kiri_session_set_input_f16,
+        kiri_session_get_output_f16
+    );
+    session_io!(
+        u16,
+        set_input_bf16,
+        output_bf16,
+        kiri_session_set_input_bf16,
+        kiri_session_get_output_bf16
+    );
+    session_io!(
+        i8,
+        set_input_i8,
+        output_i8,
+        kiri_session_set_input_i8,
+        kiri_session_get_output_i8
+    );
+    session_io!(
+        u8,
+        set_input_u8,
+        output_u8,
+        kiri_session_set_input_u8,
+        kiri_session_get_output_u8
+    );
+    session_io!(
+        i32,
+        set_input_i32,
+        output_i32,
+        kiri_session_set_input_i32,
+        kiri_session_get_output_i32
+    );
+    session_io!(
+        i64,
+        set_input_i64,
+        output_i64,
+        kiri_session_set_input_i64,
+        kiri_session_get_output_i64
+    );
 
     /// Execute the compiled KIRI Graph IR inside the pre-allocated static arena (ZERO heap mallocs).
     pub fn run(&mut self) -> Result<(), KiriError> {
@@ -452,7 +426,7 @@ impl KiriSession {
         Ok(())
     }
 
-    /// Reset all persistent stateful KV/streaming cache positions to 0 in O(1) without reallocating.
+    /// Reset all persistent KV/streaming cache positions without reallocating.
     pub fn reset_state(&mut self) -> Result<(), KiriError> {
         let rc = unsafe { sys::kiri_session_reset_state(self.raw) };
         if rc != 0 {
@@ -480,162 +454,9 @@ impl KiriSession {
         self.run()
     }
 
-    /// Obtain a zero-copy borrowed read-only slice pointing directly into the static arena output slot,
-    /// along with its active runtime shape (reflecting any dynamic input dimensions).
-    ///
-    /// Rust's borrow checker ensures this slice cannot outlive the next `run(&mut self)` or `drop`.
-    pub fn output_f32(&self, name: &str) -> Result<(&[f32], Vec<i64>), KiriError> {
-        let cname = to_cstring(name, "output name")?;
-        let mut out_ptr: *const f32 = ptr::null();
-        let mut shape_buf = [0i64; sys::KIRI_MAX_RANK];
-        let mut ndim: c_int = 0;
-
-        let rc = unsafe {
-            sys::kiri_session_get_output_f32(
-                self.raw,
-                cname.as_ptr(),
-                &mut out_ptr,
-                shape_buf.as_mut_ptr(),
-                &mut ndim,
-            )
-        };
-        if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                &format!("output_f32('{name}')"),
-                Some(self.raw),
-            ));
-        }
-        let rank = (ndim.max(0) as usize).min(sys::KIRI_MAX_RANK);
-        let shape = shape_buf[..rank].to_vec();
-        let numel = shape
-            .iter()
-            .try_fold(1usize, |acc, &d| {
-                usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
-            })
-            .ok_or_else(|| {
-                KiriError::new(
-                    sys::KiriStatus::ErrShape as i32,
-                    format!("invalid output shape {:?} for '{name}'", shape),
-                )
-            })?;
-
-        let slice = if numel == 0 {
-            &[][..]
-        } else {
-            if out_ptr.is_null() {
-                return Err(KiriError::new(
-                    sys::KiriStatus::ErrInvalidArg as i32,
-                    format!("output_f32('{name}') returned null pointer"),
-                ));
-            }
-            unsafe { std::slice::from_raw_parts(out_ptr, numel) }
-        };
-        Ok((slice, shape))
-    }
-
-    /// Obtain a zero-copy borrowed read-only FP16 (`u16` bit patterns) slice pointing directly
-    /// into the static arena output slot, along with its active runtime shape.
-    pub fn output_f16(&self, name: &str) -> Result<(&[u16], Vec<i64>), KiriError> {
-        let cname = to_cstring(name, "output name")?;
-        let mut out_ptr: *const u16 = ptr::null();
-        let mut shape_buf = [0i64; sys::KIRI_MAX_RANK];
-        let mut ndim: c_int = 0;
-
-        let rc = unsafe {
-            sys::kiri_session_get_output_f16(
-                self.raw,
-                cname.as_ptr(),
-                &mut out_ptr,
-                shape_buf.as_mut_ptr(),
-                &mut ndim,
-            )
-        };
-        if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                &format!("output_f16('{name}')"),
-                Some(self.raw),
-            ));
-        }
-        let rank = (ndim.max(0) as usize).min(sys::KIRI_MAX_RANK);
-        let shape = shape_buf[..rank].to_vec();
-        let numel = shape
-            .iter()
-            .try_fold(1usize, |acc, &d| {
-                usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
-            })
-            .ok_or_else(|| {
-                KiriError::new(
-                    sys::KiriStatus::ErrShape as i32,
-                    format!("invalid output shape {:?} for '{name}'", shape),
-                )
-            })?;
-
-        let slice = if numel == 0 {
-            &[][..]
-        } else {
-            if out_ptr.is_null() {
-                return Err(KiriError::new(
-                    sys::KiriStatus::ErrInvalidArg as i32,
-                    format!("output_f16('{name}') returned null pointer"),
-                ));
-            }
-            unsafe { std::slice::from_raw_parts(out_ptr, numel) }
-        };
-        Ok((slice, shape))
-    }
-
-    /// Obtain a zero-copy borrowed read-only I64 slice pointing directly into the static arena
-    /// output slot (e.g., from `argmax`), along with its active runtime shape.
-    pub fn output_i64(&self, name: &str) -> Result<(&[i64], Vec<i64>), KiriError> {
-        let cname = to_cstring(name, "output name")?;
-        let mut out_ptr: *const i64 = ptr::null();
-        let mut shape_buf = [0i64; sys::KIRI_MAX_RANK];
-        let mut ndim: c_int = 0;
-
-        let rc = unsafe {
-            sys::kiri_session_get_output_i64(
-                self.raw,
-                cname.as_ptr(),
-                &mut out_ptr,
-                shape_buf.as_mut_ptr(),
-                &mut ndim,
-            )
-        };
-        if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                &format!("output_i64('{name}')"),
-                Some(self.raw),
-            ));
-        }
-        let rank = (ndim.max(0) as usize).min(sys::KIRI_MAX_RANK);
-        let shape = shape_buf[..rank].to_vec();
-        let numel = shape
-            .iter()
-            .try_fold(1usize, |acc, &d| {
-                usize::try_from(d).ok().and_then(|u| acc.checked_mul(u))
-            })
-            .ok_or_else(|| {
-                KiriError::new(
-                    sys::KiriStatus::ErrShape as i32,
-                    format!("invalid output shape {:?} for '{name}'", shape),
-                )
-            })?;
-
-        let slice = if numel == 0 {
-            &[][..]
-        } else {
-            if out_ptr.is_null() {
-                return Err(KiriError::new(
-                    sys::KiriStatus::ErrInvalidArg as i32,
-                    format!("output_i64('{name}') returned null pointer"),
-                ));
-            }
-            unsafe { std::slice::from_raw_parts(out_ptr, numel) }
-        };
-        Ok((slice, shape))
+    /// Temporary kernel and graph buffers reserved outside the activation arena.
+    pub fn scratch_bytes(&self) -> usize {
+        unsafe { sys::kiri_session_scratch_bytes(self.raw) }
     }
 
     /// Retrieve static arena memory planning and execution statistics.
@@ -653,6 +474,73 @@ impl KiriSession {
 // Safe Direct Fused Kernel Helpers (FP32)
 // =========================================================================
 
+// Native kernels use signed int loop indices and rounded tile counts. Check
+// all extents before arithmetic, casting, or allocating an output buffer.
+fn check_matrix(m: usize, n: usize, k: usize, group: usize) -> Result<(), KiriError> {
+    let limit = c_int::MAX as usize;
+    if m == 0
+        || n == 0
+        || k == 0
+        || group > limit
+        || k > limit / 4
+        || m > limit - 1024
+        || n > limit - 1024
+        || [m.checked_mul(k), n.checked_mul(k), m.checked_mul(n)]
+            .iter()
+            .any(|&v| v.unwrap_or(usize::MAX) > limit.min(isize::MAX as usize / 4))
+    {
+        return Err(KiriError::new(
+            -5,
+            "invalid or overflowing matrix dimensions",
+        ));
+    }
+    Ok(())
+}
+
+fn check_fwht(signs: &[i8], k: usize, block_size: usize) -> Result<(), KiriError> {
+    if signs.len() < k
+        || !(16..=1024).contains(&block_size)
+        || !block_size.is_power_of_two()
+        || k & (block_size - 1) != 0
+    {
+        return Err(KiriError::new(-5, "invalid FWHT signs or block size"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_e8(
+    x: &[f32],
+    codes: &[u8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    n: usize,
+    k: usize,
+    k_level: i32,
+    group_blocks: usize,
+) -> Result<(), KiriError> {
+    check_matrix(m, n, k, group_blocks)?;
+    if !(2..=6).contains(&k_level) {
+        return Err(KiriError::new(-5, "invalid E8 level"));
+    }
+    let blocks = k.div_ceil(8);
+    let row_bytes = (blocks * 4 * k_level as usize).div_ceil(8);
+    let groups = if group_blocks == 0 {
+        1
+    } else {
+        blocks.div_ceil(group_blocks)
+    };
+    if x.len() < m * k
+        || codes.len() < n * row_bytes
+        || scales.len() < n * groups
+        || bias.is_some_and(|v| v.len() < n)
+    {
+        return Err(KiriError::new(-5, "short E8 input, codes, scales, or bias"));
+    }
+    Ok(())
+}
+
 /// Fused zero-materialization E8 Voronoi ladder linear (`k_level` in 2..=6):
 /// `out[M, N] = x[M, K] @ dequant_e8(codes, scales)^T + bias`.
 #[allow(clippy::too_many_arguments)]
@@ -667,41 +555,7 @@ pub fn e8_linear_f32(
     k_level: i32,
     group_blocks: usize,
 ) -> Result<Vec<f32>, KiriError> {
-    if x.len() < m * k {
-        return Err(KiriError::new(
-            -5,
-            "e8_linear_f32: x slice smaller than M*K",
-        ));
-    }
-    let blocks = k.div_ceil(8);
-    let row_bytes = (blocks * 4 * (k_level.max(0) as usize)).div_ceil(8);
-    if codes.len() < n * row_bytes {
-        return Err(KiriError::new(
-            -5,
-            "e8_linear_f32: codes slice smaller than N*row_bytes",
-        ));
-    }
-    let eff_gb = if group_blocks == 0 {
-        blocks
-    } else {
-        group_blocks.min(blocks)
-    };
-    let n_groups = blocks.div_ceil(eff_gb.max(1));
-    if scales.len() < n * n_groups {
-        return Err(KiriError::new(
-            -5,
-            "e8_linear_f32: scales slice smaller than N*n_groups",
-        ));
-    }
-    if let Some(b) = bias {
-        if b.len() < n {
-            return Err(KiriError::new(
-                -5,
-                "e8_linear_f32: bias slice smaller than N",
-            ));
-        }
-    }
-
+    check_e8(x, codes, scales, bias, m, n, k, k_level, group_blocks)?;
     let mut out = vec![0.0f32; m * n];
     let (b_ptr, b_dt) = match bias {
         Some(b) => (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int),
@@ -739,17 +593,10 @@ pub fn fwht_block_f32(
     block_size: usize,
     inverse: bool,
 ) -> Result<Vec<f32>, KiriError> {
+    check_matrix(m, 1, k, 0)?;
+    check_fwht(signs, k, block_size)?;
     if x.len() < m * k {
-        return Err(KiriError::new(
-            -5,
-            "fwht_block_f32: x slice smaller than M*K",
-        ));
-    }
-    if signs.len() < k {
-        return Err(KiriError::new(
-            -5,
-            "fwht_block_f32: signs slice smaller than K",
-        ));
+        return Err(KiriError::new(-5, "short FWHT input"));
     }
     let mut y = vec![0.0f32; m * k];
     let rc = unsafe {
@@ -787,12 +634,8 @@ pub fn fwht_e8_linear_f32(
     group_blocks: usize,
     block_size: usize,
 ) -> Result<Vec<f32>, KiriError> {
-    if x.len() < m * k || signs.len() < k {
-        return Err(KiriError::new(
-            -5,
-            "fwht_e8_linear_f32: invalid x or signs length",
-        ));
-    }
+    check_e8(x, codes, scales, bias, m, n, k, k_level, group_blocks)?;
+    check_fwht(signs, k, block_size)?;
     let mut out = vec![0.0f32; m * n];
     let (b_ptr, b_dt) = match bias {
         Some(b) => (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int),
@@ -837,6 +680,7 @@ pub fn w4_linear_f32(
     group_size: usize,
     symmetric: bool,
 ) -> Result<Vec<f32>, KiriError> {
+    check_matrix(m, n, k, group_size)?;
     if x.len() < m * k {
         return Err(KiriError::new(
             -5,
@@ -1048,6 +892,7 @@ mod tests {
             .map(|_| if rng.next_u32() & 1 == 0 { 1 } else { -1 })
             .collect();
         let bias = rng.randn(n, 0.2);
+        assert!(fwht_e8_linear_f32(&x, &signs, &[], &bias, None, m, n, k, 4, 0, 64).is_err());
 
         // 1. FWHT forward + inverse parity
         let y_fwht = fwht_block_f32(&x, &signs, m, k, 64, false).expect("fwht fwd");
@@ -1236,6 +1081,8 @@ mod tests {
         assert_eq!(sess.output_names(), vec!["y".to_string()]);
 
         let x = rng.randn(m * d, 0.9);
+        assert!(sess.set_input_f32("x", &x[1..], &[]).is_err());
+        sess.set_input_f32("x", &x, &[]).expect("static shape");
         sess.set_input_f32("x", &x, &[m as i64, d as i64])
             .expect("set_input_f32");
         sess.run().expect("kiri_session_run");

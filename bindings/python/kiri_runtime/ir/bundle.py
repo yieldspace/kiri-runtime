@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 import mmap
+import threading
 import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
-from kiri_runtime.ir.native import NativeSession
+from kiri_runtime.ir.native import NativeSession, _exclusive
 
 _IR_TO_NP_DTYPE: Dict[str, Any] = {
     "f32": np.float32,
@@ -79,22 +80,19 @@ def _normalize_bundle_doc(doc: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _extract_fn_input_specs(fn_doc: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    tensors = fn_doc.get("tensors")
-    if not isinstance(tensors, list):
-        return {}
-    by_id: Dict[int, Mapping[str, Any]] = {}
-    for td in tensors:
-        if isinstance(td, Mapping) and "id" in td:
-            by_id[int(td["id"])] = td
+    by_id = {td["id"]: td for td in fn_doc.get("tensors", ())}
+    dims = fn_doc.get("max_dims", {})
     specs: Dict[str, Dict[str, Any]] = {}
-    for idx, tid in enumerate(fn_doc.get("inputs") or ()):
-        td = by_id.get(int(tid))
-        if td is None:
-            continue
-        name = str(td.get("name") or f"input_{idx}")
-        shape = [int(d) for d in (td.get("shape") or ())]
+    for item in fn_doc.get("inputs", ()):
+        inline = item if isinstance(item, Mapping) else {}
+        tid = inline["id"] if inline else item
+        td = by_id.get(tid, inline)
+        name = str(td.get("name", f"t{tid}"))
+        sym_shape = td.get("sym_shape") or inline.get("sym_shape")
+        shape = td.get("shape")
+        if shape is None:
+            shape = [dims[d] if isinstance(d, str) else d for d in sym_shape or ()]
         dt = str(td.get("dtype", "f32")).lower()
-        sym_shape = list(td["sym_shape"]) if isinstance(td.get("sym_shape"), list) else None
         specs[name] = {"name": name, "dtype": dt, "shape": shape, "sym_shape": sym_shape}
     return specs
 
@@ -118,16 +116,16 @@ def _format_token_array(token_id: int, spec: Optional[Mapping[str, Any]]) -> np.
 
 def _format_prompt_array(prompt_ids: Sequence[int], spec: Optional[Mapping[str, Any]]) -> np.ndarray:
     np_dt = _IR_TO_NP_DTYPE.get(str(spec.get("dtype", "i64")).lower(), np.int64) if spec is not None else np.int64
-    if spec is not None and len(spec.get("shape") or ()) == 1:
-        return np.array(prompt_ids, dtype=np_dt)
-    return np.array([prompt_ids], dtype=np_dt)
+    rank = len(spec["shape"]) if spec is not None else 2
+    shape = (1,) * (rank - 1) + (len(prompt_ids),) if rank else ()
+    return np.asarray(prompt_ids, dtype=np_dt).reshape(shape)
 
 
 def _format_pos_array(pos_val: int, spec: Optional[Mapping[str, Any]]) -> np.ndarray:
     if spec is None:
         return np.array([int(pos_val)], dtype=np.int64)
     np_dt = _IR_TO_NP_DTYPE.get(str(spec.get("dtype", "i64")).lower(), np.int64)
-    shape = spec.get("shape") or [1]
+    shape = spec.get("shape", [1])
     rank = len(shape)
     if rank == 0:
         return np.array(int(pos_val), dtype=np_dt)
@@ -237,6 +235,8 @@ def _align_tensor_shape(arr: np.ndarray, target_spec: Optional[Mapping[str, Any]
 
 def _num_time_frames(enc_frames: np.ndarray) -> int:
     if enc_frames.ndim == 3:
+        if enc_frames.shape[0] != 1:
+            raise ValueError("TDT / RNN-T decoding requires batch size 1")
         return int(enc_frames.shape[1])
     if enc_frames.ndim == 2:
         return int(enc_frames.shape[0])
@@ -268,6 +268,8 @@ class BundleSession:
         file_obj: Optional[BinaryIO] = None,
         pinned_weights: Optional[Any] = None,
     ) -> None:
+        # A pipeline calls other public methods while owning the whole step.
+        self._lock = threading.RLock()
         self._doc = bundle_doc
         self._sessions: Dict[str, NativeSession] = sessions
         self._mmap: Optional[mmap.mmap] = mmap_obj
@@ -280,6 +282,7 @@ class BundleSession:
         }
         self._streaming_states: Optional[Dict[str, np.ndarray]] = None
         self._streaming_tdt_state: Optional[Dict[str, Any]] = None
+        self._decode_state: Dict[str, Tuple[int, Dict[str, np.ndarray]]] = {}
 
     @classmethod
     def load(
@@ -395,6 +398,7 @@ class BundleSession:
             )
         return self._sessions[fn_name]
 
+    @_exclusive
     def arena_stats(self) -> Dict[str, Any]:
         per_fn: Dict[str, Dict[str, int]] = {}
         total_arena = 0
@@ -423,11 +427,13 @@ class BundleSession:
     # Execution & State Reset
     # ------------------------------------------------------------------
 
+    @_exclusive
     def call(self, fn_name: str, inputs: Mapping[str, Any]) -> Dict[str, np.ndarray]:
         """Execute a single named function in the bundle and return NumPy outputs."""
         sess = self.get_session(fn_name)
         return sess.run(dict(inputs))
 
+    @_exclusive
     def reset_state(self) -> None:
         """Reset all function stateful buffers (KV-cache, LICM) and streaming pipeline states."""
         for sess in self._sessions.values():
@@ -437,6 +443,7 @@ class BundleSession:
                 pass
         self._streaming_states = None
         self._streaming_tdt_state = None
+        self._decode_state.clear()
 
     # ------------------------------------------------------------------
     # TDT / RNN-T Incremental Greedy Decoder Helpers
@@ -450,6 +457,7 @@ class BundleSession:
             return dict(pipe["decoder"])
         return dict(pipe)
 
+    @_exclusive
     def init_tdt_state(self, config: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
         """Initialize TDT / RNN-T greedy decoder state by priming `prednet_step` with `blank_id`."""
         cfg = self._resolve_tdt_config(config)
@@ -486,6 +494,7 @@ class BundleSession:
             "timestamps": [],
         }
 
+    @_exclusive
     def tdt_decode_frames(
         self,
         enc_frames: np.ndarray,
@@ -602,6 +611,7 @@ class BundleSession:
     # Streaming Cached Chunk Step
     # ------------------------------------------------------------------
 
+    @_exclusive
     def step_chunk(
         self,
         inputs: Mapping[str, Any],
@@ -713,11 +723,19 @@ class BundleSession:
         step_pos_spec = step_specs.get(pos_input) if pos_input is not None else None
         state_in_names = {in_name for in_name, _ in state_pairs}
 
-        states: Dict[str, np.ndarray] = {}
+        # Record only tokens submitted to the graph. The last sampled token
+        # has not been fed back yet, and a ring's live length may be smaller.
+        start_pos, previous = self._decode_state.get(step_fn, (0, {}))
+        if pos_input is not None and pos_input in inputs:
+            supplied = np.asarray(inputs[pos_input])
+            if supplied.size != 1 or supplied.dtype.kind not in "iu" or int(supplied.item()) < 0:
+                raise ValueError("Position input must contain a single nonnegative integer")
+            start_pos = int(supplied.item())
+        states = {name: previous[name] for name in state_in_names if name in previous}
         for in_name, _out_name in state_pairs:
             if in_name in inputs:
                 states[in_name] = np.asarray(inputs[in_name])
-            else:
+            elif in_name not in states:
                 init_spec = (
                     self._input_specs.get(str(prefill_fn), {}).get(in_name)
                     if prefill_fn
@@ -753,6 +771,13 @@ class BundleSession:
                 return base_in
             return {k: v for k, v in base_in.items() if k in fn_specs}
 
+        def _consume(out: Dict[str, np.ndarray], count: int) -> np.ndarray:
+            for in_name, out_name in state_pairs:
+                if out_name in out:
+                    states[in_name] = out[out_name]
+            self._decode_state[step_fn] = start_pos + count, states
+            return out[logits_output]
+
         seen_tokens: Optional[Set[int]] = set(prompt_ids) if repetition_penalty != 1.0 else None
         t_start = time.perf_counter()
 
@@ -766,20 +791,18 @@ class BundleSession:
             pf_tok_arr = _format_prompt_array(prompt_ids, pf_tok_spec)
             pf_base: Dict[str, Any] = {**extra_inputs, **states, token_input: pf_tok_arr}
             if pos_input is not None:
-                pf_base[pos_input] = _format_pos_array(0, pf_pos_spec)
+                pf_base[pos_input] = _format_pos_array(start_pos, pf_pos_spec)
             pf_in = _filter_inputs_for(pf_name, pf_base)
             pf_out = self.call(pf_name, pf_in)
-            for in_name, out_name in state_pairs:
-                if out_name in pf_out:
-                    states[in_name] = pf_out[out_name]
-            last_logits = pf_out[logits_output]
+            last_logits = _consume(pf_out, len(prompt_ids))
         else:
             # Determine if step_fn accepts multi-token prompt in one shot
             can_batch_prefill = False
             if len(prompt_ids) == 1:
                 can_batch_prefill = True
             elif step_tok_spec is not None:
-                has_sym = bool(step_tok_spec.get("sym_shape"))
+                sym_shape = step_tok_spec.get("sym_shape")
+                has_sym = sym_shape and isinstance(sym_shape[-1], str) and sym_shape[-1]
                 max_seq = int(step_tok_spec["shape"][-1]) if step_tok_spec["shape"] else 1
                 if has_sym and max_seq >= len(prompt_ids):
                     can_batch_prefill = True
@@ -788,23 +811,17 @@ class BundleSession:
                 p_arr = _format_prompt_array(prompt_ids, step_tok_spec)
                 base_in: Dict[str, Any] = {**extra_inputs, **states, token_input: p_arr}
                 if pos_input is not None:
-                    base_in[pos_input] = _format_pos_array(0, step_pos_spec)
+                    base_in[pos_input] = _format_pos_array(start_pos, step_pos_spec)
                 out = self.call(step_fn, _filter_inputs_for(step_fn, base_in))
-                for in_name, out_name in state_pairs:
-                    if out_name in out:
-                        states[in_name] = out[out_name]
-                last_logits = out[logits_output]
+                last_logits = _consume(out, len(prompt_ids))
             else:
                 for p_idx, tok in enumerate(prompt_ids):
                     tok_arr = _format_token_array(tok, step_tok_spec)
                     base_in = {**extra_inputs, **states, token_input: tok_arr}
                     if pos_input is not None:
-                        base_in[pos_input] = _format_pos_array(p_idx, step_pos_spec)
+                        base_in[pos_input] = _format_pos_array(start_pos + p_idx, step_pos_spec)
                     out = self.call(step_fn, _filter_inputs_for(step_fn, base_in))
-                    for in_name, out_name in state_pairs:
-                        if out_name in out:
-                            states[in_name] = out[out_name]
-                    last_logits = out[logits_output]
+                    last_logits = _consume(out, p_idx + 1)
 
         assert last_logits is not None
         t_decode_start = time.perf_counter()
@@ -862,13 +879,10 @@ class BundleSession:
             tok_arr = _format_token_array(next_tok, step_tok_spec)
             step_base: Dict[str, Any] = {**extra_inputs, **states, token_input: tok_arr}
             if pos_input is not None:
-                step_base[pos_input] = _format_pos_array(prompt_len + step, step_pos_spec)
+                step_base[pos_input] = _format_pos_array(start_pos + prompt_len + step, step_pos_spec)
             step_in = _filter_inputs_for(step_fn, step_base)
             step_out = self.call(step_fn, step_in)
-            for in_name, out_name in state_pairs:
-                if out_name in step_out:
-                    states[in_name] = step_out[out_name]
-            last_logits = step_out[logits_output]
+            last_logits = _consume(step_out, prompt_len + step + 1)
             next_tok = _sample_next_token(
                 last_logits,
                 temperature=temperature,
@@ -882,6 +896,7 @@ class BundleSession:
 
         return {"tokens": generated, "logits": last_logits}
 
+    @_exclusive
     def run_pipeline(
         self,
         inputs: Union[Mapping[str, Any], Sequence[Mapping[str, Any]]],
@@ -962,11 +977,15 @@ class BundleSession:
     # Lifecycle Management
     # ------------------------------------------------------------------
 
+    @_exclusive
     def close(self) -> None:
         """Close all function NativeSessions before releasing the shared mmap."""
         for sess in self._sessions.values():
             sess.close()
         self._sessions.clear()
+        self._streaming_states = None
+        self._streaming_tdt_state = None
+        self._decode_state.clear()
         self._pinned_weights = None
         if self._mmap is not None:
             self._mmap.close()

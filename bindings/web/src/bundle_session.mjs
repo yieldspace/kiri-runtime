@@ -5,7 +5,7 @@
  * `BigInt64Array`, `TextDecoder`, `JSON`). Zero Node.js or Deno dependencies.
  */
 
-import { KiriWebSession } from "./graph_session.mjs";
+import { KiriWebSession, bf16BitsToF32, extractGraphIoMeta, f16BitsToF32 } from "./graph_session.mjs";
 
 function _product(shape) {
   let n = 1;
@@ -107,43 +107,14 @@ function _normalizeBundleDoc(doc) {
 }
 
 function _extractIOSpecs(fnDoc) {
-  const byId = new Map();
-  for (const td of fnDoc.tensors || []) {
-    if (td && td.id !== undefined) {
-      byId.set(Number(td.id), td);
-    }
-  }
-  const inputs = {};
-  const inputOrder = [];
-  for (let i = 0; i < (fnDoc.inputs || []).length; i += 1) {
-    const td = byId.get(Number(fnDoc.inputs[i]));
-    if (!td) continue;
-    const name = String(td.name || `input_${i}`);
-    const spec = {
-      name,
-      dtype: String(td.dtype || "f32").toLowerCase(),
-      shape: Array.isArray(td.shape) ? td.shape.map((d) => Number(d)) : [],
-      sym_shape: Array.isArray(td.sym_shape) ? [...td.sym_shape] : null,
-    };
-    inputs[name] = spec;
-    inputOrder.push(name);
-  }
-  const outputs = {};
-  const outputOrder = [];
-  for (let i = 0; i < (fnDoc.outputs || []).length; i += 1) {
-    const td = byId.get(Number(fnDoc.outputs[i]));
-    if (!td) continue;
-    const name = String(td.name || `output_${i}`);
-    const spec = {
-      name,
-      dtype: String(td.dtype || "f32").toLowerCase(),
-      shape: Array.isArray(td.shape) ? td.shape.map((d) => Number(d)) : [],
-      sym_shape: Array.isArray(td.sym_shape) ? [...td.sym_shape] : null,
-    };
-    outputs[name] = spec;
-    outputOrder.push(name);
-  }
-  return { inputs, inputOrder, outputs, outputOrder };
+  const meta = extractGraphIoMeta(fnDoc);
+  const specs = tensors => Object.fromEntries(tensors.map(t => [
+    t.name, { name: t.name, dtype: t.dtype.toLowerCase(), shape: t.shape, sym_shape: t.symShape },
+  ]));
+  return {
+    inputs: specs(meta.inputs), inputOrder: meta.inputs.map(t => t.name),
+    outputs: specs(meta.outputs), outputOrder: meta.outputs.map(t => t.name),
+  };
 }
 
 function _attachMeta(arr, shape, dtype) {
@@ -173,81 +144,70 @@ function _makeZeroTensor(spec) {
   return _attachMeta(arr, shape, dt);
 }
 
+// Leave conversion to setInput so integer bounds are checked before narrowing.
+function _formatPromptTensor(promptIds, spec, defaultRank = 2) {
+  const shape = new Array(spec?.shape?.length ?? defaultRank).fill(1);
+  if (shape.length) shape[shape.length - 1] = promptIds.length;
+  return { data: promptIds, shape };
+}
+
 function _formatTokenTensor(tokenId, spec) {
-  const dt = spec ? String(spec.dtype || "i64").toLowerCase() : "i64";
-  const rank = spec && Array.isArray(spec.shape) ? spec.shape.length : 2;
-  const shape = rank > 0 ? new Array(rank).fill(1) : [];
-  let arr;
-  if (dt === "i64" || dt === "int64") {
-    arr = new BigInt64Array([BigInt(tokenId)]);
-  } else if (dt === "i32" || dt === "int32") {
-    arr = new Int32Array([Number(tokenId)]);
-  } else {
-    arr = new Float32Array([Number(tokenId)]);
-  }
-  return _attachMeta(arr, shape, dt);
+  return _formatPromptTensor([tokenId], spec);
 }
 
 function _formatPosTensor(posVal, spec) {
-  const dt = spec ? String(spec.dtype || "i64").toLowerCase() : "i64";
-  const rank = spec && Array.isArray(spec.shape) ? spec.shape.length : 1;
-  const shape = rank > 0 ? new Array(rank).fill(1) : [];
-  let arr;
-  if (dt === "i32" || dt === "int32") {
-    arr = new Int32Array([Number(posVal) | 0]);
-  } else if (dt === "f32" || dt === "float32") {
-    arr = new Float32Array([Number(posVal)]);
-  } else {
-    arr = new BigInt64Array([BigInt(posVal)]);
-  }
-  return _attachMeta(arr, shape, dt);
+  return _formatPromptTensor([posVal], spec, 1);
 }
 
-function _formatPromptTensor(promptIds, spec) {
-  const dt = spec ? String(spec.dtype || "i64").toLowerCase() : "i64";
-  const rank = spec && Array.isArray(spec.shape) ? spec.shape.length : 2;
-  const shape = rank === 1 ? [promptIds.length] : [1, promptIds.length];
-  let arr;
-  if (dt === "i64" || dt === "int64") {
-    arr = BigInt64Array.from(promptIds, (v) => BigInt(v));
-  } else if (dt === "i32" || dt === "int32") {
-    arr = Int32Array.from(promptIds, (v) => Number(v));
-  } else {
-    arr = Float32Array.from(promptIds, (v) => Number(v));
-  }
-  return _attachMeta(arr, shape, dt);
-}
+const deviceState = Symbol("deviceState");
 
-function _unwrapInput(val, spec) {
+function _unwrapInput(val, spec, sourceDtype = val?.dtype) {
+  if (val?.[deviceState]) return { data: val[deviceState], shape: val[deviceState].shape };
   if (val && typeof val === "object" && !ArrayBuffer.isView(val) && !Array.isArray(val) && "data" in val) {
-    const inner = _unwrapInput(val.data, spec);
+    const inner = _unwrapInput(val.data, spec, sourceDtype);
     return {
       data: inner.data,
       shape: Array.isArray(val.shape) ? val.shape.map((d) => Number(d)) : inner.shape,
     };
   }
   if (ArrayBuffer.isView(val)) {
+    // State outputs carry raw half bits. Preserve them only when the
+    // consumer also expects that format, including across prefill and step.
+    const half = val instanceof Uint16Array && _halfType(sourceDtype);
+    const data = half && spec && half !== _halfType(spec.dtype)
+      ? Float32Array.from(val, _decoder(val, half)) : val;
     return {
-      data: val,
+      data,
       shape: Array.isArray(val.shape) ? val.shape.map((d) => Number(d)) : null,
     };
   }
   if (Array.isArray(val)) {
-    const dt = spec ? String(spec.dtype || "f32").toLowerCase() : "f32";
-    const flat = val.flat(Infinity);
-    const data = (dt === "i64" || dt === "int64")
-      ? BigInt64Array.from(flat, (v) => BigInt(v))
-      : Float32Array.from(flat, (v) => Number(v));
-    return { data, shape: null };
+    return { data: val.flat(Infinity), shape: null };
   }
   throw new TypeError("Unsupported tensor input value; expected TypedArray, Array, or { data, shape }");
 }
 
+function _halfType(dtype) {
+  switch (dtype?.toLowerCase()) {
+    case "f16": case "float16": return "f16";
+    case "bf16": case "bfloat16": return "bf16";
+  }
+}
+
+// Tensor state is stored in its raw dtype. Decode only the numeric region
+// consumed by sampling / transcription, keeping all other outputs untouched.
+function _decoder(arr, dtype = arr.dtype) {
+  if (!(arr instanceof Uint16Array)) return Number;
+  return _halfType(dtype) === "bf16" ? bf16BitsToF32 : f16BitsToF32;
+}
+
 function _argmaxRange(arr, start, end) {
+  if (start < 0 || end <= start || end > arr.length) throw new RangeError("Invalid logits range");
+  const decode = _decoder(arr);
   let bestIdx = 0;
   let bestVal = -Infinity;
   for (let i = start; i < end; i += 1) {
-    const v = Number(arr[i]);
+    const v = decode(arr[i]);
     if (v > bestVal) {
       bestVal = v;
       bestIdx = i - start;
@@ -272,6 +232,36 @@ function _nowMs() {
     : Date.now();
 }
 
+function _sampleCandidates(scores, cutoff, topK) {
+  const ids = [];
+  const limit = Number.isInteger(topK) && topK > 0 ? topK : Infinity;
+  // Keep the worst retained token at the root. Ties favor the earlier ID,
+  // matching a stable sort of the vocabulary in its original order.
+  const rank = (a, b) => scores[b] - scores[a] || a - b;
+  function siftDown(i, id) {
+    while (2 * i + 1 < ids.length) {
+      let child = 2 * i + 1;
+      if (child + 1 < ids.length && rank(ids[child + 1], ids[child]) > 0) child++;
+      if (rank(ids[child], id) <= 0) break;
+      ids[i] = ids[child];
+      i = child;
+    }
+    ids[i] = id;
+  }
+  for (let i = 0; i < scores.length; i++) {
+    if (!(scores[i] >= cutoff)) continue;
+    if (ids.length < limit) {
+      ids.push(i);
+      if (ids.length === limit) {
+        for (let j = Math.floor(limit / 2) - 1; j >= 0; j--) siftDown(j, ids[j]);
+      }
+    } else if (scores[i] > scores[ids[0]]) {
+      siftDown(0, i);
+    }
+  }
+  return ids.sort(rank);
+}
+
 function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0, repetitionPenalty = 1.0, seenTokens = null } = {}) {
   const hasRepPen = repetitionPenalty !== 1.0 && repetitionPenalty > 0 && seenTokens && seenTokens.size > 0;
   if (!(temperature > 0) && !hasRepPen) {
@@ -282,8 +272,9 @@ function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0
   const vocab = shape && shape.length > 1 ? shape[shape.length - 1] : logitsArr.length;
   const start = logitsArr.length - vocab;
   const scores = new Float32Array(vocab);
+  const decode = _decoder(logitsArr);
   for (let i = 0; i < vocab; i += 1) {
-    scores[i] = Number(logitsArr[start + i]);
+    scores[i] = decode(logitsArr[start + i]);
   }
 
   if (hasRepPen) {
@@ -307,25 +298,17 @@ function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0
   }
 
   // Prune numerically negligible tail (exp(-20) < 2.1e-9) before sorting for fast large-vocab sampling
-  const cutoff = maxScaled - 20.0;
-  const cands = [];
-  for (let i = 0; i < vocab; i += 1) {
-    const v = scores[i];
-    if (v >= cutoff) {
-      cands.push([i, v]);
-    }
-  }
+  const cands = _sampleCandidates(scores, maxScaled - 20.0, topK);
   if (cands.length === 0) {
     return _argmaxRange(scores, 0, vocab);
   }
 
-  cands.sort((a, b) => b[1] - a[1]);
   const limitK = topK > 0 && topK < cands.length ? topK : cands.length;
 
   let probSum = 0.0;
   const probs = new Float64Array(limitK);
   for (let i = 0; i < limitK; i += 1) {
-    const p = Math.exp(cands[i][1] - maxScaled);
+    const p = Math.exp(scores[cands[i]] - maxScaled);
     probs[i] = p;
     probSum += p;
   }
@@ -350,10 +333,10 @@ function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0
   for (let i = 0; i < activeCount; i += 1) {
     acc += probs[i];
     if (r <= acc) {
-      return cands[i][0];
+      return cands[i];
     }
   }
-  return cands[activeCount - 1][0];
+  return cands[activeCount - 1];
 }
 
 function _resolveFramesView(encFrames, fallbackSpec) {
@@ -373,6 +356,7 @@ function _resolveFramesView(encFrames, fallbackSpec) {
   let D;
   let ndim;
   if (shape && shape.length === 3) {
+    if (shape[0] !== 1) throw new Error("TDT / RNN-T decoding requires batch size 1");
     T = shape[1];
     D = shape[2];
     ndim = 3;
@@ -380,20 +364,23 @@ function _resolveFramesView(encFrames, fallbackSpec) {
     T = shape[0];
     D = shape[1];
     ndim = 2;
-  } else if (fallbackSpec && Array.isArray(fallbackSpec.shape) && fallbackSpec.shape.length >= 1) {
+  } else if (!shape && fallbackSpec && Array.isArray(fallbackSpec.shape) && fallbackSpec.shape.length >= 1) {
     D = fallbackSpec.shape[fallbackSpec.shape.length - 1];
     T = Math.floor(data.length / D);
     ndim = fallbackSpec.shape.length;
   } else {
     throw new Error("Cannot infer [T, D] from encFrames; provide .shape or { data, shape }");
   }
-  return { data, T, D, ndim, shape };
+  if (!Number.isSafeInteger(D) || D <= 0 || !Number.isSafeInteger(T) || T < 0 || data.length !== T * D) {
+    throw new Error("Invalid encoder frame shape");
+  }
+  return { data, T, D, ndim, shape, decode: _decoder(data, encFrames.dtype ?? data.dtype) };
 }
 
 function _extractEncFrame(framesView, t, targetSpec) {
   const { data, D, ndim } = framesView;
   const slice = data.subarray(t * D, (t + 1) * D);
-  const copy = new Float32Array(slice);
+  const copy = Float32Array.from(slice, framesView.decode);
   let shape;
   if (targetSpec && Array.isArray(targetSpec.shape) && _product(targetSpec.shape) === D) {
     shape = [...targetSpec.shape];
@@ -418,7 +405,7 @@ function _alignTensorShape(tensor, targetSpec) {
 function _sliceLeadingFrames(encFrames, count) {
   const view = _resolveFramesView(encFrames, null);
   const take = Math.max(0, Math.min(count, view.T));
-  const sub = new Float32Array(view.data.subarray(0, take * view.D));
+  const sub = Float32Array.from(view.data.subarray(0, take * view.D), view.decode);
   const shape = view.ndim === 3 ? [1, take, view.D] : [take, view.D];
   return _attachMeta(sub, shape, "f32");
 }
@@ -426,7 +413,7 @@ function _sliceLeadingFrames(encFrames, count) {
 function _resolvePreferredBackend(fnSpec, options) {
   const pref = String(fnSpec.preferred_backend || "auto").toLowerCase();
   const optBackend = options.backend || "auto";
-  if (options.overridePreferredBackend && optBackend !== "auto") {
+  if ((options.strictBackend || options.overridePreferredBackend) && optBackend !== "auto") {
     return optBackend;
   }
   if (pref === "cpu" || pref === "wasm") {
@@ -434,7 +421,7 @@ function _resolvePreferredBackend(fnSpec, options) {
   }
   if (pref === "webgpu") {
     const hasGpu = typeof globalThis.navigator !== "undefined" && Boolean(globalThis.navigator?.gpu);
-    if (hasGpu) {
+    if (hasGpu || options.webgpuRuntime) {
       return "webgpu";
     }
     return options.strictBackend ? "webgpu" : "wasm";
@@ -454,6 +441,7 @@ export class KiriBundleSession {
     this._ioSpecs = ioSpecs;
     this._destroyed = false;
     this._streamingStates = null;
+    this._decodeState = new Map();
     this._streamingTdtState = null;
   }
 
@@ -469,21 +457,13 @@ export class KiriBundleSession {
     const bundleDoc = _normalizeBundleDoc(rawDoc);
     const sessions = new Map();
     const ioSpecs = new Map();
+    const resources = new Map();
 
     try {
       for (const [fnName, fnSpec] of Object.entries(bundleDoc.functions)) {
         const backend = _resolvePreferredBackend(fnSpec, options);
-        const fnOpts = { ...options, backend };
-        let sess;
-        try {
-          sess = await KiriWebSession.load(fnSpec, weightsBuf, fnOpts);
-        } catch (err) {
-          if (backend === "webgpu" && !options.strictBackend) {
-            sess = await KiriWebSession.load(fnSpec, weightsBuf, { ...options, backend: "wasm" });
-          } else {
-            throw err;
-          }
-        }
+        const fnOpts = { ...options, backend, _bundleResources: resources };
+        const sess = await KiriWebSession.load(fnSpec, weightsBuf, fnOpts);
         sessions.set(fnName, sess);
         ioSpecs.set(fnName, _extractIOSpecs(fnSpec));
       }
@@ -499,6 +479,7 @@ export class KiriBundleSession {
       throw err;
     }
 
+    KiriWebSession._releaseHostWeights(resources);
     return new KiriBundleSession(bundleDoc, sessions, ioSpecs);
   }
 
@@ -564,47 +545,57 @@ export class KiriBundleSession {
   // Core Execution & Lifecycle
   // --------------------------------------------------------------------------
 
-  async call(fnName, inputs) {
+  async call(fnName, inputs, options) {
+    if (this._pipelineRunning) throw new Error("Bundle pipeline is already running");
+    return this._call(fnName, inputs, options);
+  }
+
+  async _call(fnName, inputs, { outputs: requested, lastStepOutputs, _deviceStates } = {}) {
     this._ensureAlive();
     const sess = this.getSession(fnName);
     const io = this._ioSpecs.get(fnName);
 
+    for (const name of io.inputOrder) {
+      if (!Object.prototype.hasOwnProperty.call(inputs || {}, name)) {
+        throw new Error(`Missing input '${name}' for function '${fnName}'`);
+      }
+    }
     for (const [inName, rawVal] of Object.entries(inputs || {})) {
       const spec = io?.inputs?.[inName] || null;
       const { data, shape } = _unwrapInput(rawVal, spec);
       sess.setInput(inName, data, shape);
     }
 
-    await sess.run();
-
+    // The WASM backend completes synchronously. Copy its outputs before
+    // yielding so a second call cannot replace them in the same arena.
+    const run = sess.run({ outputs: requested, lastStepOutputs, _deviceStates });
+    if (run) await run;
     const outputs = {};
-    for (const outName of io?.outputOrder || []) {
+    for (const outName of requested ?? io.outputOrder) {
+      if (_deviceStates?.get(outName)) {
+        outputs[outName] = { [deviceState]: _deviceStates.get(outName) };
+        continue;
+      }
       const outSpec = io.outputs[outName];
       const outDt = outSpec?.dtype || "f32";
       const shape = sess.getShape(outName);
-      if (outDt === "i64" || outDt === "int64") {
-        const raw = typeof sess.getOutputI64 === "function"
-          ? sess.getOutputI64(outName)
-          : sess.getOutputRaw(outName);
-        outputs[outName] = _attachMeta(new BigInt64Array(raw), shape, "i64");
-      } else if (outDt === "f16" || outDt === "float16") {
-        const raw = sess.getOutputRaw(outName);
-        const copy = raw instanceof Uint16Array ? new Uint16Array(raw) : new Float32Array(raw);
-        outputs[outName] = _attachMeta(copy, shape, raw instanceof Uint16Array ? "f16" : "f32");
-      } else {
-        const raw = sess.getOutput(outName);
-        outputs[outName] = _attachMeta(new Float32Array(raw), shape, "f32");
-      }
+      if (lastStepOutputs?.includes(outName) && !shape.includes(0)) shape.splice(0, Math.max(0, shape.length - 1));
+      outputs[outName] = _attachMeta(sess._rawOutput(outName), shape, outDt);
     }
     return outputs;
   }
 
   resetState() {
-    this._ensureAlive();
+    this._ensureIdle();
+    this._resetState();
+  }
+
+  _resetState() {
     for (const sess of this._sessions.values()) {
       sess.resetState();
     }
     this._streamingStates = null;
+    this._decodeState = new Map();
     this._streamingTdtState = null;
   }
 
@@ -616,7 +607,14 @@ export class KiriBundleSession {
     }
     this._sessions.clear();
     this._streamingStates = null;
+    this._decodeState = new Map();
     this._streamingTdtState = null;
+  }
+
+  _ensureIdle() {
+    this._ensureAlive();
+    if (this._pipelineRunning) throw new Error("Bundle pipeline is already running");
+    for (const session of this._sessions.values()) session._ensureIdle();
   }
 
   _ensureAlive() {
@@ -641,7 +639,10 @@ export class KiriBundleSession {
   }
 
   async initTdtState(config = null) {
-    this._ensureAlive();
+    return this._withPipeline(this._initTdtState, config);
+  }
+
+  async _initTdtState(config) {
     const cfg = this._resolveTdtConfig(config);
     const predFn = String(cfg.prednet_function || "prednet_step");
     const predTokIn = String(cfg.pred_token_input || "token");
@@ -660,7 +661,7 @@ export class KiriBundleSession {
     }
 
     const tokArr = _formatTokenTensor(blankId, predSpecs[predTokIn]);
-    const predOut = await this.call(predFn, { ...states, [predTokIn]: tokArr });
+    const predOut = await this._call(predFn, { ...states, [predTokIn]: tokArr });
     const predProj = predOut[predOutName];
     for (const pair of predStatePairs) {
       const inName = String(pair[0]);
@@ -681,9 +682,12 @@ export class KiriBundleSession {
   }
 
   async tdtDecodeFrames(encFrames, state = null, config = null) {
-    this._ensureAlive();
+    return this._withPipeline(this._tdtDecodeFrames, encFrames, state, config);
+  }
+
+  async _tdtDecodeFrames(encFrames, state, config) {
     const cfg = this._resolveTdtConfig(config);
-    const st = state || (await this.initTdtState(cfg));
+    const st = state || (await this._initTdtState(cfg));
 
     const pipeType = String(cfg.type || "tdt_greedy").toLowerCase();
     const predFn = String(cfg.prednet_function || "prednet_step");
@@ -724,7 +728,7 @@ export class KiriBundleSession {
     while (t < totalT) {
       const encT = _extractEncFrame(framesView, t, jointEncSpec);
       const predT = _alignTensorShape(predProj, jointPredSpec);
-      const jointOut = await this.call(jointFn, {
+      const jointOut = await this._call(jointFn, {
         [jointEncIn]: encT,
         [jointPredIn]: predT,
       });
@@ -748,7 +752,7 @@ export class KiriBundleSession {
         newTimestamps.push(timeOffset + t);
 
         const tokArr = _formatTokenTensor(label, predTokSpec);
-        const predOut = await this.call(predFn, { ...states, [predTokIn]: tokArr });
+        const predOut = await this._call(predFn, { ...states, [predTokIn]: tokArr });
         predProj = predOut[predOutName];
         for (const pair of predStatePairs) {
           const inName = String(pair[0]);
@@ -790,9 +794,12 @@ export class KiriBundleSession {
   // --------------------------------------------------------------------------
 
   async stepChunk(inputs, options = {}) {
-    this._ensureAlive();
+    return this._withPipeline(this._stepChunk, inputs, options);
+  }
+
+  async _stepChunk(inputs, options) {
     if (options.reset) {
-      this.resetState();
+      this._resetState();
     }
 
     const cfg = options.config ? { ...options.config } : { ...this._doc.pipeline };
@@ -812,7 +819,7 @@ export class KiriBundleSession {
     }
 
     const callInputs = { ...this._streamingStates, ...(inputs || {}) };
-    const chunkOut = await this.call(chunkFn, callInputs);
+    const chunkOut = await this._call(chunkFn, callInputs);
 
     for (const pair of statePairs) {
       const inName = String(pair[0]);
@@ -827,14 +834,14 @@ export class KiriBundleSession {
         throw new Error(`Unsupported streaming_cached decoder type '${decType}'`);
       }
       if (this._streamingTdtState === null) {
-        this._streamingTdtState = await this.initTdtState(decCfg);
+        this._streamingTdtState = await this._initTdtState(decCfg);
       }
       const encOutKey = String(cfg.chunk_output || decCfg.encoder_output || "enc_proj");
       let frames = chunkOut[encOutKey];
       if (cfg.commit_frames !== undefined && cfg.commit_frames !== null) {
         frames = _sliceLeadingFrames(frames, Number(cfg.commit_frames));
       }
-      const decRes = await this.tdtDecodeFrames(frames, this._streamingTdtState, decCfg);
+      const decRes = await this._tdtDecodeFrames(frames, this._streamingTdtState, decCfg);
       return {
         outputs: chunkOut,
         tokens: decRes.tokens,
@@ -880,12 +887,53 @@ export class KiriBundleSession {
     const repetitionPenalty = Number(cfg.repetitionPenalty ?? cfg.repetition_penalty ?? 1.0);
     const onToken = typeof (cfg.onToken ?? cfg.on_token) === "function" ? (cfg.onToken ?? cfg.on_token) : null;
     const signal = cfg.signal ?? null;
+    // Awaiting a synchronous WASM run drains only microtasks. Periodically
+    // let UI events and abort signals run, even during a long prompt.
+    let lastYield = _nowMs();
+    let sinceYield = 0;
+    const shouldYield = () => ++sinceYield >= 32 || _nowMs() - lastYield >= 12;
+    const yieldTask = async () => {
+      if (globalThis.scheduler?.yield) await globalThis.scheduler.yield();
+      else await new Promise(resolve => setTimeout(resolve, 0));
+      sinceYield = 0;
+      lastYield = _nowMs();
+    };
 
     const statePairs = Array.isArray(cfg.state_pairs) ? cfg.state_pairs : [];
+    // Keep recurrent tensors off the host only when every participating
+    // function can consume them without a device or dtype conversion.
+    const lastStepOutputs = cfg.lastLogitsOnly && !statePairs.some(([, out]) => out === logitsOutput)
+      ? [logitsOutput] : undefined;
+    const functions = [...new Set([stepFn, prefillFn].filter(Boolean))];
+    const device = this.getSession(stepFn)._webgpu?.device;
+    const sameDevice = device && cfg.gpuState !== false &&
+      functions.every(fn => this.getSession(fn)._webgpu?.device === device);
+    const plans = new Map();
+    for (const fn of functions) {
+      const specs = this._ioSpecs.get(fn).outputs;
+      const outputs = new Set([logitsOutput]);
+      const deviceStates = new Map();
+      for (const [input, output] of statePairs) {
+        if (!specs[output]) continue;
+        // A single output can feed several inputs. A mismatch on any
+        // consumer requires a host read for the entire output.
+        if (sameDevice && !outputs.has(output)) deviceStates.set(output, null);
+        outputs.add(output);
+        if (deviceStates.has(output) && functions.some(name => {
+          const spec = this._ioSpecs.get(name).inputs[input];
+          return spec && spec.dtype !== specs[output].dtype;
+        })) deviceStates.delete(output);
+      }
+      plans.set(fn, {
+        outputs: Array.from(outputs), lastStepOutputs,
+        _deviceStates: deviceStates.size ? deviceStates : null,
+      });
+    }
+    const decodeCall = (fn, data) => this._call(fn, data, plans.get(fn));
     const doReset = cfg.reset !== undefined ? Boolean(cfg.reset) : true;
 
     if (doReset) {
-      this.resetState();
+      this._resetState();
     }
 
     const stepSpecs = this._ioSpecs.get(stepFn)?.inputs || {};
@@ -893,11 +941,24 @@ export class KiriBundleSession {
     const stepPosSpec = posInput ? (stepSpecs[posInput] || null) : null;
     const stateInNames = new Set(statePairs.map((p) => String(p[0])));
 
+    // Absolute position counts tokens actually consumed by the graph.
+    const previous = this._decodeState.get(stepFn);
+    let start = previous?.position ?? 0;
+    if (posInput && Object.prototype.hasOwnProperty.call(inputs, posInput)) {
+      const { data } = _unwrapInput(inputs[posInput], stepPosSpec);
+      if (data.length !== 1 || !Number.isSafeInteger(Number(data[0])) || Number(data[0]) < 0) {
+        throw new Error("Position input must contain a single nonnegative integer");
+      }
+      start = Number(data[0]);
+    }
     const states = {};
+    const consumed = (count) => this._decodeState.set(stepFn, { states, position: start + count });
     for (const pair of statePairs) {
       const inName = String(pair[0]);
       if (Object.prototype.hasOwnProperty.call(inputs, inName)) {
         states[inName] = inputs[inName];
+      } else if (Object.prototype.hasOwnProperty.call(previous?.states ?? {}, inName)) {
+        states[inName] = previous.states[inName];
       } else {
         const initSpec = (prefillFn ? this._ioSpecs.get(prefillFn)?.inputs?.[inName] : null) || stepSpecs[inName];
         if (!initSpec) {
@@ -957,10 +1018,11 @@ export class KiriBundleSession {
       const pfTokArr = _formatPromptTensor(promptIds, pfTokSpec);
       const pfBase = { ...extraInputs, ...states, [tokenInput]: pfTokArr };
       if (posInput !== null) {
-        pfBase[posInput] = _formatPosTensor(0, pfPosSpec);
+        pfBase[posInput] = _formatPosTensor(start, pfPosSpec);
       }
       const pfIn = filterInputsFor(prefillFn, pfBase);
-      const pfOut = await this.call(prefillFn, pfIn);
+      const pfOut = await decodeCall(prefillFn, pfIn);
+      consumed(promptIds.length);
       for (const pair of statePairs) {
         const inName = String(pair[0]);
         const outName = String(pair[1]);
@@ -972,7 +1034,8 @@ export class KiriBundleSession {
     } else {
       let canBatchPrefill = promptIds.length === 1;
       if (!canBatchPrefill && stepTokSpec) {
-        const hasSym = Boolean(stepTokSpec.sym_shape);
+        const dim = stepTokSpec.sym_shape?.at(-1);
+        const hasSym = typeof dim === "string" && dim.length > 0;
         const maxSeq = stepTokSpec.shape.length > 0 ? stepTokSpec.shape[stepTokSpec.shape.length - 1] : 1;
         if (hasSym && maxSeq >= promptIds.length) {
           canBatchPrefill = true;
@@ -983,9 +1046,10 @@ export class KiriBundleSession {
         const pArr = _formatPromptTensor(promptIds, stepTokSpec);
         const baseIn = { ...extraInputs, ...states, [tokenInput]: pArr };
         if (posInput !== null) {
-          baseIn[posInput] = _formatPosTensor(0, stepPosSpec);
+          baseIn[posInput] = _formatPosTensor(start, stepPosSpec);
         }
-        const out = await this.call(stepFn, filterInputsFor(stepFn, baseIn));
+        const out = await decodeCall(stepFn, filterInputsFor(stepFn, baseIn));
+        consumed(promptIds.length);
         for (const pair of statePairs) {
           const inName = String(pair[0]);
           const outName = String(pair[1]);
@@ -996,15 +1060,17 @@ export class KiriBundleSession {
         lastLogits = out[logitsOutput];
       } else {
         for (let pIdx = 0; pIdx < promptIds.length; pIdx += 1) {
+          if (shouldYield()) await yieldTask();
           if (signal?.aborted) {
             return { tokens: [], logits: lastLogits, aborted: true };
           }
           const tokArr = _formatTokenTensor(promptIds[pIdx], stepTokSpec);
           const baseIn = { ...extraInputs, ...states, [tokenInput]: tokArr };
           if (posInput !== null) {
-            baseIn[posInput] = _formatPosTensor(pIdx, stepPosSpec);
+            baseIn[posInput] = _formatPosTensor(start + pIdx, stepPosSpec);
           }
-          const out = await this.call(stepFn, filterInputsFor(stepFn, baseIn));
+          const out = await decodeCall(stepFn, filterInputsFor(stepFn, baseIn));
+          consumed(pIdx + 1);
           for (const pair of statePairs) {
             const inName = String(pair[0]);
             const outName = String(pair[1]);
@@ -1030,6 +1096,7 @@ export class KiriBundleSession {
     // 2. Autoregressive decode loop
     let step = 0;
     while (true) {
+      if (shouldYield()) await yieldTask();
       if (signal?.aborted) {
         return { tokens: generated, logits: lastLogits, aborted: true };
       }
@@ -1059,10 +1126,11 @@ export class KiriBundleSession {
       const tokArr = _formatTokenTensor(nextTok, stepTokSpec);
       const stepBase = { ...extraInputs, ...states, [tokenInput]: tokArr };
       if (posInput !== null) {
-        stepBase[posInput] = _formatPosTensor(promptLen + step, stepPosSpec);
+        stepBase[posInput] = _formatPosTensor(start + promptLen + step, stepPosSpec);
       }
       const stepIn = filterInputsFor(stepFn, stepBase);
-      const stepOut = await this.call(stepFn, stepIn);
+      const stepOut = await decodeCall(stepFn, stepIn);
+      consumed(promptLen + step + 1);
       for (const pair of statePairs) {
         const inName = String(pair[0]);
         const outName = String(pair[1]);
@@ -1083,26 +1151,46 @@ export class KiriBundleSession {
   }
 
   async runPipeline(inputs, options = {}) {
-    this._ensureAlive();
+    return this._withPipeline(this._executePipeline, inputs, options);
+  }
+
+  async _withPipeline(fn, ...args) {
+    this._ensureIdle();
+    this._pipelineRunning = true;
+    try {
+      return await fn.call(this, ...args);
+    } finally {
+      this._pipelineRunning = false;
+    }
+  }
+
+  async _executePipeline(inputs, options) {
     const cfg = { ...this._doc.pipeline, ...options };
     const pipeType = String(cfg.type || "single").toLowerCase();
 
     if (pipeType === "single") {
       const fnName = String(cfg.function || this.defaultFunction);
-      return await this.call(fnName, inputs);
+      return await this._call(fnName, inputs);
     }
 
     if (pipeType === "autoregressive") {
-      return await this._runAutoregressive(inputs, cfg);
+      const result = await this._runAutoregressive(inputs, cfg);
+      // Logits reused as recurrent state must retain their full shape.
+      const logits = result.logits;
+      if (cfg.lastLogitsOnly && logits?.length && logits.shape.length > 1) {
+        const width = logits.shape.at(-1);
+        result.logits = _attachMeta(logits.slice(-width), [width], logits.dtype);
+      }
+      return result;
     }
 
     if (pipeType === "tdt_greedy" || pipeType === "rnnt_greedy") {
       const encFn = String(cfg.encoder_function || "encoder");
       const encOutKey = String(cfg.encoder_output || "enc_proj");
-      const encOut = await this.call(encFn, inputs);
+      const encOut = await this._call(encFn, inputs);
       const encFrames = encOut[encOutKey];
-      const state = await this.initTdtState(cfg);
-      const dec = await this.tdtDecodeFrames(encFrames, state, cfg);
+      const state = await this._initTdtState(cfg);
+      const dec = await this._tdtDecodeFrames(encFrames, state, cfg);
       return {
         tokens: dec.tokens,
         timestamps: dec.timestamps,
@@ -1113,7 +1201,7 @@ export class KiriBundleSession {
     if (pipeType === "streaming_cached") {
       const doReset = cfg.reset !== undefined ? Boolean(cfg.reset) : true;
       if (doReset) {
-        this.resetState();
+        this._resetState();
       }
       let chunks;
       if (Array.isArray(inputs)) {
@@ -1130,7 +1218,7 @@ export class KiriBundleSession {
       const allTimestamps = [];
 
       for (const ch of chunks) {
-        const res = await this.stepChunk(ch, { reset: false, config: cfg });
+        const res = await this._stepChunk(ch, { reset: false, config: cfg });
         chunkOutputs.push(res.outputs);
         if (hasDecoder) {
           allTokens.push(...res.tokens);

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <new>
 #endif
 
 #if defined(__wasm__) || defined(__GNUC__) || defined(__clang__)
@@ -40,6 +41,51 @@ static constexpr float KIRI_MIN_SCALE_F32_VAL = 1.0e-12f;
 #endif // KIRI_COMMON_CONSTANTS_DEFINED
 
 #if defined(__cplusplus) && !defined(__CUDACC__)
+
+// Function try blocks keep exceptions inside the C ABI. Never allocate a
+// diagnostic while handling an allocation failure. WASM has no C++ exceptions.
+#if defined(__wasm__)
+#define KIRI_ABI_TRY
+#define KIRI_CATCH_STATUS
+#define KIRI_CATCH_VOID
+#define KIRI_CATCH_LOAD
+#define KIRI_CATCH_SESSION
+#else
+#define KIRI_ABI_TRY try
+#define KIRI_CATCH_STATUS \
+    catch (const std::bad_alloc&) { return KIRI_ERR_OOM; } \
+    catch (...) { return KIRI_ERR_INTERNAL; }
+#define KIRI_CATCH_VOID catch (...) { return; }
+#define KIRI_CATCH_LOAD \
+    catch (const std::bad_alloc&) { kiri::set_load_error("Out of memory loading session"); return nullptr; } \
+    catch (...) { kiri::set_load_error("Internal error loading session"); return nullptr; }
+#define KIRI_CATCH_SESSION \
+    catch (const std::bad_alloc&) { sess->exception_error = "Out of memory"; return KIRI_ERR_OOM; } \
+    catch (...) { sess->exception_error = "Internal runtime error"; return KIRI_ERR_INTERNAL; }
+#endif
+
+namespace kiri_cpu {
+// Element counts, shared across sequential operators in a single session.
+struct ScratchPlan {
+    uint64_t input = 0, rotated = 0, split = 0, sums = 0, output = 0;
+    uint64_t scales = 0, zeros = 0, bias = 0, e8_chunk = 0;
+    bool uses_e8 = false;
+};
+
+struct ScratchBuf;
+bool prepare_scratch(ScratchBuf*& storage, const ScratchPlan& plan);
+size_t scratch_bytes(const ScratchBuf& storage) noexcept;
+void free_scratch(ScratchBuf* storage) noexcept;
+
+class ScratchScope {
+    ScratchBuf* previous;
+public:
+    ScratchScope(ScratchBuf* storage, uint64_t& allocations) noexcept;
+    ~ScratchScope();
+    ScratchScope(const ScratchScope&) = delete;
+    ScratchScope& operator=(const ScratchScope&) = delete;
+};
+}  // namespace kiri_cpu
 
 extern "C" {
 
@@ -73,7 +119,6 @@ KIRI_EXPORT int kiri_cpu_w8_linear(
     void* out,
     int group_size);
 
-#if defined(__wasm__)
 KIRI_EXPORT int kiri_cpu_w8_linear_ex(
     int M, int N, int K,
     const void* x, int x_dtype,
@@ -83,7 +128,6 @@ KIRI_EXPORT int kiri_cpu_w8_linear_ex(
     const void* bias, int b_dtype,
     void* out,
     int group_size, int symmetric);
-#endif
 
 KIRI_EXPORT int kiri_cpu_e8_linear(
     int M, int N, int K,

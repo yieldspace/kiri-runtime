@@ -133,21 +133,27 @@ def find_common_header() -> Optional[Path]:
     return None
 
 
-def has_blas() -> bool:
-    """Return True if hardware-accelerated BLAS (Accelerate / MKL / OpenBLAS) is active."""
-    if platform.system() == "Darwin":
-        if Path("/System/Library/Frameworks/Accelerate.framework").exists():
-            return True
-    try:
-        import torch
+def native_cpu_features(path: Optional[Path] = None) -> tuple[str, ...]:
+    """Read the active backends of the native library, including without Torch."""
+    import ctypes
 
-        cfg = str(torch.__config__.show()).upper()
-        for token in ("ACCELERATE", "MKL", "OPENBLAS", "BLAS", "LAPACK"):
-            if token in cfg:
-                return True
-    except Exception:
-        pass
-    return False
+    path = path or find_native_runtime_lib()
+    if path is None:
+        return ()
+    try:
+        query = ctypes.CDLL(str(path)).kiri_cpu_features
+    except (OSError, AttributeError):  # Older v1 runtimes lack this optional query.
+        return ()
+    query.argtypes = []
+    query.restype = ctypes.c_uint32
+    bits = query()
+    names = ("cblas", "accelerate", "avx2_fma", "neon", "wasm_simd128", "runtime_avx2")
+    return tuple(name for i, name in enumerate(names) if bits & (1 << i))
+
+
+def has_blas() -> bool:
+    """Whether the native runtime reports BLAS support."""
+    return "cblas" in native_cpu_features()
 
 
 def find_cxx() -> Optional[str]:
@@ -335,6 +341,7 @@ __all__ = [
     "find_metal_shader",
     "find_cuda_source",
     "find_common_header",
+    "native_cpu_features",
     "has_blas",
     "find_cxx",
     "find_nvcc",

@@ -7,6 +7,13 @@ use std::ffi::{c_char, c_int, c_void};
 pub const KIRI_RUNTIME_ABI_VERSION: c_int = 1;
 pub const KIRI_MAX_RANK: usize = 8;
 
+pub const KIRI_CPU_CBLAS: u32 = 1 << 0;
+pub const KIRI_CPU_ACCELERATE: u32 = 1 << 1;
+pub const KIRI_CPU_AVX2_FMA: u32 = 1 << 2;
+pub const KIRI_CPU_NEON: u32 = 1 << 3;
+pub const KIRI_CPU_WASM_SIMD128: u32 = 1 << 4;
+pub const KIRI_CPU_RUNTIME_AVX2: u32 = 1 << 5;
+
 /// Scalar data types matching `enum KiriDType` in `kiri_runtime.h`.
 #[repr(i32)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -35,6 +42,7 @@ pub enum KiriStatus {
     ErrShape = -5,
     ErrOom = -6,
     ErrNotFound = -7,
+    ErrInternal = -8,
 }
 
 /// Opaque Graph IR execution session (`struct KiriSession`).
@@ -62,6 +70,7 @@ extern "C" {
     // =========================================================================
 
     pub fn kiri_runtime_abi_version() -> c_int;
+    pub fn kiri_cpu_features() -> u32;
     pub fn kiri_cpu_init();
     pub fn kiri_cpu_num_threads() -> c_int;
     pub fn kiri_cpu_set_num_threads(n: c_int);
@@ -101,6 +110,24 @@ extern "C" {
         b_dtype: c_int,
         out: *mut c_void,
         group_size: c_int,
+    ) -> c_int;
+
+    pub fn kiri_cpu_w8_linear_ex(
+        M: c_int,
+        N: c_int,
+        K: c_int,
+        x: *const c_void,
+        x_dtype: c_int,
+        qweight: *const i8,
+        scales: *const c_void,
+        s_dtype: c_int,
+        zeros: *const c_void,
+        z_dtype: c_int,
+        bias: *const c_void,
+        b_dtype: c_int,
+        out: *mut c_void,
+        group_size: c_int,
+        symmetric: c_int,
     ) -> c_int;
 
     pub fn kiri_cpu_e8_linear(
@@ -202,8 +229,10 @@ extern "C" {
         out_stats: *mut KiriArenaStats,
     ) -> c_int;
 
+    pub fn kiri_session_scratch_bytes(sess: *const KiriSession) -> usize;
     pub fn kiri_session_num_inputs(sess: *const KiriSession) -> c_int;
     pub fn kiri_session_num_outputs(sess: *const KiriSession) -> c_int;
+    pub fn kiri_session_input_numel(sess: *const KiriSession, name: *const c_char) -> usize;
     pub fn kiri_session_input_name(sess: *const KiriSession, idx: c_int) -> *const c_char;
     pub fn kiri_session_output_name(sess: *const KiriSession, idx: c_int) -> *const c_char;
 
@@ -223,6 +252,38 @@ extern "C" {
         ndim: c_int,
     ) -> c_int;
 
+    pub fn kiri_session_set_input_bf16(
+        sess: *mut KiriSession,
+        name: *const c_char,
+        data: *const u16,
+        shape: *const i64,
+        ndim: c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_set_input_i8(
+        sess: *mut KiriSession,
+        name: *const c_char,
+        data: *const i8,
+        shape: *const i64,
+        ndim: c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_set_input_u8(
+        sess: *mut KiriSession,
+        name: *const c_char,
+        data: *const u8,
+        shape: *const i64,
+        ndim: c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_set_input_i32(
+        sess: *mut KiriSession,
+        name: *const c_char,
+        data: *const i32,
+        shape: *const i64,
+        ndim: c_int,
+    ) -> c_int;
+
     pub fn kiri_session_set_input_i64(
         sess: *mut KiriSession,
         name: *const c_char,
@@ -234,6 +295,16 @@ extern "C" {
     pub fn kiri_session_run(sess: *mut KiriSession) -> c_int;
 
     pub fn kiri_session_reset_state(sess: *mut KiriSession) -> c_int;
+
+    pub fn kiri_session_copy_output(
+        sess: *const KiriSession,
+        name: *const c_char,
+        dtype: KiriDType,
+        dst: *mut c_void,
+        dst_bytes: usize,
+        out_shape: *mut i64,
+        out_ndim: *mut c_int,
+    ) -> c_int;
 
     pub fn kiri_session_get_output_f32(
         sess: *const KiriSession,
@@ -247,6 +318,38 @@ extern "C" {
         sess: *const KiriSession,
         name: *const c_char,
         out_ptr: *mut *const u16,
+        out_shape: *mut i64,
+        out_ndim: *mut c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_get_output_bf16(
+        sess: *const KiriSession,
+        name: *const c_char,
+        out_ptr: *mut *const u16,
+        out_shape: *mut i64,
+        out_ndim: *mut c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_get_output_i8(
+        sess: *const KiriSession,
+        name: *const c_char,
+        out_ptr: *mut *const i8,
+        out_shape: *mut i64,
+        out_ndim: *mut c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_get_output_u8(
+        sess: *const KiriSession,
+        name: *const c_char,
+        out_ptr: *mut *const u8,
+        out_shape: *mut i64,
+        out_ndim: *mut c_int,
+    ) -> c_int;
+
+    pub fn kiri_session_get_output_i32(
+        sess: *const KiriSession,
+        name: *const c_char,
+        out_ptr: *mut *const i32,
         out_shape: *mut i64,
         out_ndim: *mut c_int,
     ) -> c_int;

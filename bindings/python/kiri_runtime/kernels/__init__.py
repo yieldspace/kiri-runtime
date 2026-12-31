@@ -82,16 +82,20 @@ def kernel_status() -> Dict[str, Any]:
     metal_ok = _get_available_backend("mps") is not None
     native_lib = _build.find_native_runtime_lib()
     native_lib_str = str(native_lib) if native_lib is not None else None
+    cpu_lib = cpu_backend.get_library_path() if cpu_backend is not None else None
+    features = _build.native_cpu_features(native_lib or cpu_lib)
     return {
         "enabled": _FUSED_KERNELS_ENABLED,
         "cpu": cpu_backend is not None,
         "cuda": cuda_ok,
         "metal": metal_ok,
         "mps": metal_ok,
-        "blas": _build.has_blas(),
+        "blas": "cblas" in features,
+        "avx2": "avx2_fma" in features,
+        "cpu_features": features,
         "native_lib": native_lib_str,
         "native_runtime_lib": native_lib_str,
-        "cpu_library_path": str(cpu_backend.get_library_path()) if cpu_backend is not None else None,
+        "cpu_library_path": str(cpu_lib) if cpu_lib is not None else None,
     }
 
 

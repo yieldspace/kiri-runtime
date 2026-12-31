@@ -4,11 +4,11 @@
 
 [![Live Demo: GitHub Pages](https://img.shields.io/badge/Live%20Demo-WebGPU%20Playground-6366f1.svg)](https://yieldspace.github.io/kiri-runtime/#demo)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
+[![WASM: 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-0%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
 [![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
-[![Runtime Heap Allocs: 0](https://img.shields.io/badge/run()%20Heap%20Allocs-0-brightgreen.svg)](#なぜ-kiri-runtime-なのか)
+[![Static arena](https://img.shields.io/badge/Memory-Static%20arena-brightgreen.svg)](#なぜ-kiri-runtime-なのか)
 
-**KIRI**（**K**eep **I**nvariant **R**otated **I**ntervention）— **KIRI ファミリー量子化モデル** 向けの軽量・ゼロアロケーション推論ランタイムです。**C/C++20**・**Rust**・**Python**・**Web ブラウザ（Core WebGPU / 526 KB 0-import WASM32+SIMD128）** で一貫して動作します。
+**KIRI**（**K**eep **I**nvariant **R**otated **I**ntervention）— **KIRI ファミリー量子化モデル** 向けの静的アリーナを使った軽量な推論ランタイムです。**C/C++20**・**Rust**・**Python**・**Web ブラウザ（Core WebGPU / 0-import WASM32+SIMD128）** で一貫して動作します。
 
 > **ライブブラウザプレイグラウンド**: **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** から、**FP16 1.2 GB → 309 MB（約 3.9× 軽量化）** まで圧縮した **Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで今すぐ体験できます。ローカルでプレビューする場合：
 > ```bash
@@ -22,8 +22,8 @@
 
 従来の推論基盤は、数 GB のフレームワーク依存や推論ごとの動的メモリ確保、ブラウザ固有の WebGPU 拡張機能に依存しがちです。**`kiri-runtime`** はその逆のアプローチを取ります。
 
-- **推論中のヒープ確保ゼロ（`run_alloc_count == 0`）**: モデル読み込み時にテンソル生存期間を解析し、単一のアライン済み静的アクティベーションアリーナ（FP32 / FP16）を計画・確保します。動的シーケンス長やステートフルな KV キャッシュを扱う推論でも、`run()` 中の `malloc`・GC 停止・GPU バッファ再確保は一切発生しません。
-- **526 KB 自立型 WASM（ホストインポート 0）＋ Core WebGPU**: オプション拡張不要の Core WGSL（`requiredFeatures: []`、150k+ 語彙 LLM 向け 3D ワークグループ分割対応）でブラウザ GPU ネイティブに実行し、WebGPU 非対応環境では C++20 コアから直接コンパイルされた **526 KB** の単一 `WASM32+SIMD128` バイナリへ自動フォールバックします。外部 JS 依存ゼロ・ホストインポートゼロ・サーバー送信 0 バイトです。
+- **メモリの再利用**　読み込み時にアリーナと作業領域を確保します。`scratch_bytes` はアリーナ外の一時領域の容量です。直近の `run_alloc_count` は、ネイティブではカーネルの作業領域の拡張、WASM ではアロケータ呼び出し、WebGPU では GPU バッファの新規確保を数えます。Python・JavaScript のオブジェクトやドライバー内部の割り当ては含みません。
+- **自立型 WASM（ホストインポート 0）＋ Core WebGPU**: オプション拡張不要の Core WGSL（`requiredFeatures: []`、150k+ 語彙 LLM 向け 3D ワークグループ分割対応）でブラウザ GPU ネイティブに実行し、WebGPU 非対応環境では C++20 コアから直接コンパイルされた 単一の `WASM32+SIMD128` バイナリへ自動フォールバックします。外部 JS 依存ゼロ・ホストインポートゼロ・サーバー送信 0 バイトです。
 - **単一バンドルでマルチファンクション＆マルチモーダル対応**: 1 組の `kiri_graph.json`（Multi-Function Graph IR v2）＋ ゼロコピー `model.safetensors`（共有重みの自動重複排除対応）で、自己回帰 LLM・ストリーミング音声認識（ASR）・ニューラル TTS・Vision まで一貫実行できます。関数単位で最適バックエンド（例：重い Encoder は WebGPU、低遅延 Decoder は WASM）へ自動配置します。
 - **フレームワーク非依存の 4 言語バインディング**: 単一の C++20 コアを、安定した C11 ABI（`include/kiri_runtime.h`）・安全な Rust クレート（`bindings/rust`）・**NumPy のみで動く軽量 Python パッケージ**（`bindings/python`、PyTorch 不要）・ゼロ依存ブラウザ ES モジュール（`bindings/web`）から利用でき、全ターゲットで一貫した推論結果を得られます。
 - **再現可能なビルドと独立性**: リポジトリ内の WASM バイナリはソースからビット完全一致で再ビルド可能（`bindings/web/scripts/build_wasm.py`）で、非公開パッケージへの依存はありません。
@@ -48,7 +48,7 @@ Chrome 実機（Apple Silicon M4、Core WebGPU + 0-import WASM、サーバー通
 | **C / C++20** | SIMD（Apple NEON, x86-64 AVX2/FMA/F16C）＋ Apple Accelerate / OpenBLAS, CUDA, Metal | CMake ≥ 3.18, C++20 コンパイラ（Clang / GCC / MSVC） |
 | **Rust** | C++20 静的アリーナコアの安全ラッパー（`kiri-runtime` + `kiri-runtime-sys`） | Rust ツールチェーン（`cargo`）, CMake または C++20 コンパイラ |
 | **Python** | `ctypes` 経由のネイティブ C ABI（任意で PyTorch CUDA / Metal カーネル＆Graph IR エクスポーター） | Python ≥ 3.10, NumPy ≥ 1.24（任意 `[torch]`: PyTorch ≥ 2.2, `safetensors` ≥ 0.4） |
-| **Web（ブラウザ）** | Core WGSL WebGPU ＋ 526 KB 自立型 `WASM32+SIMD128` 自動フォールバック | WebGPU および／または WASM SIMD128 対応モダンブラウザ（Chrome, Edge, Safari, Firefox） |
+| **Web（ブラウザ）** | Core WGSL WebGPU ＋ 自立型 `WASM32+SIMD128` 自動フォールバック | WebGPU および／または WASM SIMD128 対応モダンブラウザ（Chrome, Edge, Safari, Firefox） |
 
 ---
 
@@ -61,6 +61,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+x86-64 では既定の `KIRI_ENABLE_AVX2=AUTO` が CPU と OS の対応を実行時に調べます。`ON` は AVX2・FMA・F16C を必須にし、`OFF` は専用カーネルを無効にします。リンク可能な CBLAS は自動で使用します。無効にするには `-DKIRI_ENABLE_BLAS=OFF` を指定します。`kiri_cpu_features()` で選択結果を確認できます。
+
+既存のビルドディレクトリには以前の設定が残ります。実行時判定を使うには `-DKIRI_ENABLE_AVX2=AUTO` を明示して再構成し、再ビルドしてください。2コアでの測定例は `KIRI_CPU_THREADS=2 OPENBLAS_NUM_THREADS=1 ./build/bench_native` です。1トークンと長い入力を分けて比較し、複数のプロセスを動かす場合は利用可能なコアを分配してください。
 
 ```c
 #include "kiri_runtime.h"
@@ -77,7 +81,7 @@ int main(void) {
         kiri_session_free(sess);
         return 1;
     }
-    if (kiri_session_run(sess) != KIRI_OK) {  // 推論中のヒープ確保 0
+    if (kiri_session_run(sess) != KIRI_OK) {
         kiri_session_free(sess);
         return 1;
     }
@@ -140,6 +144,8 @@ with kr.BundleSession.load("bundle/kiri_graph.json") as bundle:
     result = bundle.run_pipeline({"input_ids": prompt_ids}, max_tokens=128)
 ```
 
+`NativeSession.run` には全入力を渡してください。直前の成功時の入力を一部再利用する場合は `reuse_inputs=True` を指定します。並行処理には別セッションを使い、KV 更新後に失敗した場合は `reset_state()` で履歴を初期化してください。
+
 PyTorch チェックポイント読み込み、GPU カーネル（CUDA / Metal）、Graph IR エクスポートを利用する場合は `[torch]` オプション付きでインストールします：
 
 ```bash
@@ -164,7 +170,7 @@ import { KiriBundleSession, KiriWebSession } from "@yieldspace/kiri-runtime";
 const bundle = await KiriBundleSession.load(
   "model/kiri_graph.json",
   "model/model.safetensors",
-  { backend: "auto" } // Core WebGPU（非対応時は 526 KB WASM へ自動フォールバック）
+  { backend: "auto" } // Core WebGPU（非対応時は WASM へ自動フォールバック）
 );
 await bundle.runPipeline(
   { input_ids: { data: BigInt64Array.from(promptIds, BigInt), shape: [1, promptIds.length] } },
@@ -196,7 +202,7 @@ python3 -m http.server 8080
 
 ### Qwen3-0.6B ローカルチャット（`yieldspace/qwen3-0.6b-kiri`）
 
-28 層・151,936 語彙の **Qwen3-0.6B**（**1.2 GB FP16 → 309 MB・3.9× 圧縮 / PyTorch 不要**）をトークン逐次ストリーミング・推論中ヒープ確保 0 で実行できます（詳細: [`examples/qwen3/`](examples/qwen3/)）。
+28 層・151,936 語彙の **Qwen3-0.6B**（**1.2 GB FP16 → 309 MB・3.9× 圧縮 / PyTorch 不要**）をトークン単位のストリーミングで実行できます。詳しい手順は[Qwen3の実行例](examples/qwen3/)を参照してください。
 
 ```bash
 pip install ./bindings/python   # NumPy のみで動作（任意で `pip install tokenizers` を入れるとトークン化が高速化）
@@ -209,7 +215,7 @@ python3 examples/qwen3/run_qwen3.py --prompt "Write a concise Rust dot product f
 python3 examples/qwen3/run_qwen3.py --interactive
 ```
 
-同じ Hugging Face バンドルを **Web ブラウザ（Core WebGPU / 526 KB WASM）** から **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)** で直接動かすこともできます（ローカルプレビューの場合）：
+同じ Hugging Face バンドルを **Web ブラウザ（Core WebGPU / WASM）** から **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)** で直接動かすこともできます（ローカルプレビューの場合）：
 
 ```bash
 python3 -m http.server 8000

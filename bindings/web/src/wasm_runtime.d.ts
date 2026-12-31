@@ -40,6 +40,8 @@ export interface KiriWasmOptions {
 export interface FwhtCacheMeta {
   M: number;
   K: number;
+  strideOut?: number;
+  signs?: Uint8Array;
   nHead: number;
   seed: number;
   blockSize: number;
@@ -209,6 +211,7 @@ export declare class SharedFwhtCache {
 }
 
 export declare class KiriWasmRuntime {
+  readonly fallbackReason?: string;
   readonly instance: WebAssembly.Instance;
   readonly module: WebAssembly.Module | null;
   readonly exports: Record<string, unknown>;
@@ -268,6 +271,6 @@ export declare class KiriWasmRuntime {
 }
 
 export declare function loadKiriWasm(
-  source: KiriWasmSource,
+  source?: KiriWasmSource,
   options?: KiriWasmOptions,
 ): Promise<KiriWasmRuntime>;

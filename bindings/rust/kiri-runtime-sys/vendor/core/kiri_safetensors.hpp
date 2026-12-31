@@ -39,9 +39,7 @@ struct TensorView {
     size_t nbytes = 0;
 
     int64_t numel() const {
-        int64_t n = 1;
-        for (int64_t d : shape) n *= d;
-        return n;
+        return static_cast<int64_t>(nbytes / dtype_nbytes(dtype));
     }
 };
 
@@ -74,6 +72,7 @@ public:
         mmap_size_ = 0;
 #endif
         owned_buf_.clear();
+        aligned_weights_.clear();
         base_ptr_ = nullptr;
         total_size_ = 0;
         tensors_.clear();
@@ -260,31 +259,26 @@ private:
             // data_offsets: [start, end]
             const json::Value* off_v = meta.find("data_offsets");
             if (!off_v || !off_v->is_array() || off_v->arr_val.size() != 2 ||
-                !off_v->arr_val[0].is_number() || !off_v->arr_val[1].is_number()) {
+                !off_v->arr_val[0].is_int() || !off_v->arr_val[1].is_int()) {
                 err = "Safetensors entry '" + tname + "' missing valid 2-element 'data_offsets'";
                 return false;
             }
             int64_t start_i = off_v->arr_val[0].as_int(-1);
             int64_t end_i = off_v->arr_val[1].as_int(-1);
-            if (start_i < 0 || end_i < start_i) {
+            if (start_i < 0 || end_i < start_i || static_cast<uint64_t>(end_i) > data_region_size) {
                 err = "Safetensors entry '" + tname + "' has invalid data_offsets";
                 return false;
             }
             size_t start = static_cast<size_t>(start_i);
             size_t end = static_cast<size_t>(end_i);
-            if (end > data_region_size) {
-                err = "Safetensors entry '" + tname + "' data_offsets out of bounds ("
-                    + to_str(end) + " > " + to_str(data_region_size) + ")";
-                return false;
-            }
             size_t nbytes = end - start;
 
             // Validate numel * dtype_nbytes == nbytes (with overflow check)
             size_t elem_sz = dtype_nbytes(dt);
             size_t expected_bytes = elem_sz;
             for (int64_t d : shape) {
-                if (d < 0) {
-                    err = "Safetensors entry '" + tname + "' has negative shape dim";
+                if (d < 0 || d > max_index) {
+                    err = "Safetensors entry '" + tname + "' has invalid shape dim";
                     return false;
                 }
                 size_t du = static_cast<size_t>(d);
@@ -302,6 +296,13 @@ private:
 
             TensorView view;
             view.ptr = base_ptr_ + data_base + start;
+            // Both a sliced caller buffer and a preceding byte-packed tensor
+            // can violate the natural alignment required by typed kernels.
+            if (nbytes && reinterpret_cast<uintptr_t>(view.ptr) % elem_sz) {
+                auto& storage = aligned_weights_.emplace_back();
+                storage.assign(view.ptr, view.ptr + nbytes);
+                view.ptr = storage.data();
+            }
             view.dtype = dt;
             view.shape = move_val(shape);
             view.nbytes = nbytes;
@@ -319,6 +320,7 @@ private:
         other.mmap_size_ = 0;
 #endif
         owned_buf_ = move_val(other.owned_buf_);
+        aligned_weights_ = move_val(other.aligned_weights_);
         base_ptr_ = other.base_ptr_;
         total_size_ = other.total_size_;
         tensors_ = move_val(other.tensors_);
@@ -331,6 +333,7 @@ private:
     size_t mmap_size_ = 0;
 #endif
     Vec<uint8_t> owned_buf_;
+    Vec<Vec<uint8_t>> aligned_weights_;
     const uint8_t* base_ptr_ = nullptr;
     size_t total_size_ = 0;
     Map<Str, TensorView> tensors_;

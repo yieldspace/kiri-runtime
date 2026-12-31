@@ -1,6 +1,6 @@
 import { ByteLevelBPETokenizer, formatQwen3ChatML } from "./tokenizer.mjs";
+import { clearModelCache, fetchModel } from "./model-cache.mjs";
 
-const CACHE_NAME = "kiri-runtime-models-v1";
 const DEFAULT_MODEL_URL = "https://huggingface.co/yieldspace/qwen3-0.6b-kiri/resolve/main";
 
 // Dynamically resolve runtime ES Module & WASM paths for both:
@@ -65,14 +65,21 @@ const selfTestLog = $("selftest-log");
 const state = {
   bundle: null,
   tokenizer: null,
-  modelSourceKey: null,
-  loadedGraph: null,
-  loadedWeightsBuf: null,
-  activeBackend: null,
-  isGenerating: false,
+  source: null, // URL + cache version or local Files, never a second weights buffer
+  requestedBackend: null,
+  busy: null,
   abortController: null,
   messages: [], // { role: "user" | "assistant", content: string }
 };
+
+function setBusy(operation) {
+  state.busy = operation;
+  for (const el of [btnLoad, urlInput, backendSelect, localFolderInput, btnClearCache, btnResetChat]) {
+    el.disabled = Boolean(operation);
+  }
+  btnSend.disabled = Boolean(operation) || !state.bundle;
+  btnStopGen.disabled = operation !== "generating";
+}
 
 function fmtMB(bytes) {
   return `${(Number(bytes) / (1024 * 1024)).toFixed(1)} MB`;
@@ -103,7 +110,9 @@ function renderLightweightMarkdown(text) {
   return html;
 }
 
+let progressTimer;
 function setProgress(label, pct, detail = "") {
+  clearTimeout(progressTimer);
   progressWrap.classList.add("visible");
   progressLabel.textContent = label;
   progressDetail.textContent = detail || `${Math.round(pct)}%`;
@@ -117,7 +126,7 @@ function hideProgress() {
 function setOfflineBadge(cached) {
   if (cached) {
     badgeOffline.className = "pill ok";
-    badgeOffline.innerHTML = `<span class="dot"></span>Offline Ready (Cached)`;
+    badgeOffline.innerHTML = `<span class="dot"></span>Model Cached`;
   } else {
     badgeOffline.className = "pill";
     badgeOffline.textContent = "Not Cached";
@@ -142,190 +151,108 @@ async function detectEnvironment() {
   badgeGpu.innerHTML = `<span class="dot"></span>WASM SIMD128 Mode`;
 }
 
-async function fetchWithProgressAndCache(url, label, { asJson = false } = {}) {
-  const canCache = typeof caches !== "undefined";
-  let cache = null;
-  if (canCache) {
-    try {
-      cache = await caches.open(CACHE_NAME);
-      const cachedResp = await cache.match(url);
-      if (cachedResp && cachedResp.ok) {
-        setProgress(`${label} (from local cache)`, 100, "Cached");
-        const buf = await cachedResp.arrayBuffer();
-        return { data: asJson ? JSON.parse(new TextDecoder().decode(buf)) : buf, fromCache: true };
-      }
-    } catch (_) {
-      cache = null;
-    }
+async function readModel(source) {
+  if (source.files) {
+    const [graph, tokenizer, weights] = source.files;
+    setProgress("Reading local bundle files…", 35, fmtMB(weights.size));
+    return {
+      graph: JSON.parse(await graph.text()),
+      tokenizer: JSON.parse(await tokenizer.text()),
+      weights: await weights.arrayBuffer(),
+    };
   }
-
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status} while fetching ${url}`);
-  }
-
-  const total = Number(resp.headers.get("content-length") || 0);
-  const t0 = performance.now();
-  let buf;
-
-  if (resp.body && typeof resp.body.getReader === "function") {
-    const reader = resp.body.getReader();
-    const chunks = [];
-    let received = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      received += value.byteLength;
-      const elapsedSec = Math.max((performance.now() - t0) / 1000, 0.05);
-      const speedMBs = received / (1024 * 1024) / elapsedSec;
-      const pct = total > 0 ? (received / total) * 100 : Math.min(95, (received / (220 * 1024 * 1024)) * 100);
-      const detail =
-        total > 0
-          ? `${fmtMB(received)} / ${fmtMB(total)} (${speedMBs.toFixed(1)} MB/s)`
-          : `${fmtMB(received)} (${speedMBs.toFixed(1)} MB/s)`;
-      setProgress(`Downloading ${label}…`, pct, detail);
+  setProgress("Checking model files…", 0);
+  return fetchModel(source.base, (received, size, elapsed) => {
+    const speed = (received / (1024 * 1024)) / Math.max(elapsed / 1000, 0.05);
+    setProgress("Loading model.safetensors…", received * 100 / size,
+      `${fmtMB(received)} / ${fmtMB(size)} (${speed.toFixed(1)} MB/s)`);
+  }, source.cacheVersion, version => {
+    if (state.source?.cacheVersion === version) {
+      state.source.cacheVersion = null;
+      setOfflineBadge(false);
     }
-    const merged = new Uint8Array(received);
-    let off = 0;
-    for (const c of chunks) {
-      merged.set(c, off);
-      off += c.byteLength;
-    }
-    buf = merged.buffer;
-  } else {
-    buf = await resp.arrayBuffer();
-  }
-
-  if (cache) {
-    try {
-      await cache.put(
-        url,
-        new Response(buf.slice(0), {
-          headers: {
-            "Content-Type": asJson ? "application/json" : "application/octet-stream",
-            "Content-Length": String(buf.byteLength),
-          },
-        })
-      );
-    } catch (_) {
-      // Storage quota exceeded; still continue in memory
-    }
-  }
-
-  return { data: asJson ? JSON.parse(new TextDecoder().decode(buf)) : buf, fromCache: false };
+  });
 }
 
-async function instantiateBundle(graphObj, weightsBuf, tokenizerObj, sourceKey) {
-  const { mod, wasmUrl } = await loadRuntimeModule();
-  const { KiriBundleSession } = mod;
+async function loadModel(source) {
+  if (state.busy) return;
+  setBusy("loading");
+  const requested = backendSelect.value || "auto";
+  let pending;
+  try {
+    const data = await readModel(source);
+    const tokenizer = ByteLevelBPETokenizer.fromJSON(data.tokenizer);
+    const { mod, wasmUrl } = await loadRuntimeModule();
+    setProgress(`Initializing ${requested.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
+    const t0 = performance.now();
+    pending = await mod.KiriBundleSession.load(data.graph, data.weights, {
+      backend: requested,
+      overridePreferredBackend: requested !== "auto",
+      strictBackend: requested === "webgpu",
+      wasmUrl,
+    });
+    const initMs = performance.now() - t0;
+    const step = pending.defaultFunction || pending.functionNames[0];
+    const backend = pending.getSession(step)?.backend || requested;
+    const stats = pending.arenaStats();
 
-  if (state.bundle) {
+    // Keep the current session usable through a failed load or backend switch.
+    const cacheVersion = await data.cache?.().catch(() => null);
+    const previous = state.bundle;
+    state.bundle = pending;
+    pending = null;
+    state.tokenizer = tokenizer;
+    state.source = { ...source, cacheVersion };
+    state.requestedBackend = requested;
     try {
-      state.bundle.destroy();
-    } catch (_) {
-      // ignore
+      previous?.destroy();
+    } catch (err) {
+      console.warn(err);
     }
-    state.bundle = null;
+
+    setOfflineBadge(Boolean(cacheVersion));
+    hudBackend.textContent = backend === "webgpu" ? "WebGPU" : "WASM SIMD128";
+    hudBackendSub.textContent = `Init: ${initMs.toFixed(0)} ms`;
+    hudArena.textContent = fmtMB(stats.total_arena_bytes);
+    hudOps.textContent = `${stats.total_num_ops} ops compiled`;
+    hudAllocs.textContent = String(stats.total_run_alloc_count ?? 0);
+    hudWeights.textContent = fmtMB(data.weights.byteLength);
+    hudVocab.textContent = `${tokenizer.vocabSize.toLocaleString()} vocab`;
+    setProgress(`Model ready on ${hudBackend.textContent} (${initMs.toFixed(0)} ms)`, 100, "Ready");
+    progressTimer = setTimeout(hideProgress, 1800);
+  } catch (err) {
+    console.error(err);
+    if (state.requestedBackend) backendSelect.value = state.requestedBackend;
+    setProgress(`Load failed: ${err?.message || err}`, 0, "Error");
+  } finally {
+    setBusy(null);
+    pending?.destroy();
   }
-
-  const requestedBackend = backendSelect.value || "auto";
-  setProgress(`Initializing ${requestedBackend.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
-
-  const t0 = performance.now();
-  const bundle = await KiriBundleSession.load(graphObj, weightsBuf, {
-    backend: requestedBackend,
-    overridePreferredBackend: requestedBackend !== "auto",
-    strictBackend: requestedBackend === "webgpu",
-    wasmUrl,
-  });
-  const initMs = performance.now() - t0;
-
-  const stepName = bundle.defaultFunction || bundle.functionNames[0];
-  const stepSess = bundle.getSession(stepName);
-  const actualBackend = stepSess?.backend || requestedBackend;
-  const stats = bundle.arenaStats();
-
-  state.bundle = bundle;
-  state.tokenizer = tokenizerObj;
-  state.modelSourceKey = sourceKey;
-  state.loadedGraph = graphObj;
-  state.loadedWeightsBuf = weightsBuf;
-  state.activeBackend = actualBackend;
-
-  hudBackend.textContent = actualBackend === "webgpu" ? "WebGPU" : "WASM SIMD128";
-  hudBackendSub.textContent = `Init: ${initMs.toFixed(0)} ms`;
-  hudArena.textContent = fmtMB(stats.total_arena_bytes);
-  hudOps.textContent = `${stats.total_num_ops} ops compiled`;
-  hudAllocs.textContent = String(stats.total_run_alloc_count ?? 0);
-  hudWeights.textContent = fmtMB(weightsBuf.byteLength);
-  hudVocab.textContent = `${tokenizerObj.vocabSize.toLocaleString()} vocab`;
-
-  btnSend.disabled = false;
-  setProgress(`Model ready on ${hudBackend.textContent} (${initMs.toFixed(0)} ms)`, 100, "Ready");
-  setTimeout(hideProgress, 1800);
 }
 
 async function loadFromUrl(baseUrlRaw) {
+  if (state.busy) return;
   const base = String(baseUrlRaw || "").trim().replace(/\/+$/, "");
   if (!base) {
     setProgress("Enter a valid bundle base URL or select a local folder.", 0, "Error");
     return;
   }
-
-  btnLoad.disabled = true;
-  btnSend.disabled = true;
-  try {
-    const graphUrl = `${base}/kiri_graph.json`;
-    const weightsUrl = `${base}/model.safetensors`;
-    const tokUrl = `${base}/tokenizer.json`;
-
-    const graphRes = await fetchWithProgressAndCache(graphUrl, "kiri_graph.json", { asJson: true });
-    const tokRes = await fetchWithProgressAndCache(tokUrl, "tokenizer.json", { asJson: true });
-    const weightsRes = await fetchWithProgressAndCache(weightsUrl, "model.safetensors", { asJson: false });
-
-    const tokenizer = ByteLevelBPETokenizer.fromJSON(tokRes.data);
-    await instantiateBundle(graphRes.data, weightsRes.data, tokenizer, base);
-    setOfflineBadge(true);
-  } catch (err) {
-    console.error(err);
-    setProgress(`Load failed: ${err?.message || err}`, 0, "Error");
-  } finally {
-    btnLoad.disabled = false;
-  }
+  await loadModel({ base });
 }
 
 async function loadFromLocalFiles(fileList) {
-  const files = Array.from(fileList || []);
-  const findByName = (name) => files.find((f) => f.name === name);
-  const fGraph = findByName("kiri_graph.json");
-  const fWeights = findByName("model.safetensors");
-  const fTok = findByName("tokenizer.json");
-
-  if (!fGraph || !fWeights || !fTok) {
-    setProgress("Selected folder must contain kiri_graph.json, model.safetensors, and tokenizer.json.", 0, "Missing files");
+  if (state.busy) return;
+  const all = Array.from(fileList || []);
+  const files = ["kiri_graph.json", "tokenizer.json", "model.safetensors"].map(name => {
+    const matches = all.filter(f => f.name === name);
+    return matches.length === 1 ? matches[0] : null;
+  });
+  localFolderInput.value = "";
+  if (files.some(f => !f) || new Set(files.map(f => f.webkitRelativePath?.slice(0, -f.name.length))).size !== 1) {
+    setProgress("Choose one folder containing kiri_graph.json, model.safetensors, and tokenizer.json.", 0, "Missing files");
     return;
   }
-
-  btnLoad.disabled = true;
-  btnSend.disabled = true;
-  try {
-    setProgress("Reading local bundle files…", 35, fmtMB(fWeights.size));
-    const [graphText, tokText, weightsBuf] = await Promise.all([
-      fGraph.text(),
-      fTok.text(),
-      fWeights.arrayBuffer(),
-    ]);
-    const tokenizer = ByteLevelBPETokenizer.fromJSON(tokText);
-    await instantiateBundle(JSON.parse(graphText), weightsBuf, tokenizer, "local-folder");
-    setOfflineBadge(true);
-  } catch (err) {
-    console.error(err);
-    setProgress(`Local load failed: ${err?.message || err}`, 0, "Error");
-  } finally {
-    btnLoad.disabled = false;
-    localFolderInput.value = "";
-  }
+  await loadModel({ files });
 }
 
 function appendMessageElement(role, text = "") {
@@ -404,44 +331,58 @@ function splitThinkingText(rawText, thinkingEnabled) {
   return { think: "", answer: rawText, thinkDone: true };
 }
 
+function fitPrompt(user, enableThinking) {
+  const limit = Number(state.bundle.metadata?.max_seq_len ?? 512);
+  const requested = Number(maxTokensSlider.value || 160);
+  if (!Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(requested) || requested <= 0) {
+    throw new Error("Invalid context size or generation length");
+  }
+  let recent = [...state.messages.slice(-4), user];
+  while (true) {
+    const promptIds = state.tokenizer.encode(formatQwen3ChatML(recent, { enableThinking }));
+    const room = limit - promptIds.length;
+    if (room >= requested || recent.length === 1) {
+      if (room <= 0) {
+        throw new Error(`Prompt needs ${promptIds.length} tokens including chat markers. Shorten it to leave room for a reply in the ${limit}-token context.`);
+      }
+      return { promptIds, maxTokens: Math.min(requested, room) };
+    }
+    recent = recent.slice(2); // Drop the oldest question and its reply together.
+  }
+}
+
 async function sendMessage(promptText) {
   const clean = String(promptText || "").trim();
-  if (!clean || state.isGenerating) return;
+  if (!clean || state.busy) return;
   if (!state.bundle || !state.tokenizer) {
     setProgress("Load the model first before chatting.", 0, "Not loaded");
     return;
   }
 
-  state.isGenerating = true;
+  const user = { role: "user", content: clean };
+  const enableThinking = Boolean(toggleThinking.checked);
+  const temperature = Number(tempSelect.value || 0);
+  let promptIds, maxTokens;
+  try {
+    ({ promptIds, maxTokens } = fitPrompt(user, enableThinking));
+  } catch (err) {
+    setProgress(err.message, 0, "Prompt error");
+    return;
+  }
+  const streamDec = state.tokenizer.createStreamDecoder({ skipSpecialTokens: false });
+  const stopIds = ["<|im_end|>", "<|endoftext|>"]
+    .map(token => state.tokenizer.tokenToId(token)).filter(id => id !== null);
+  hideProgress();
+  if (chatInput.value === promptText) chatInput.value = "";
+  setBusy("generating");
   state.abortController = new AbortController();
-  btnSend.disabled = true;
-  btnStopGen.disabled = false;
 
-  state.messages.push({ role: "user", content: clean });
   appendMessageElement("user", clean);
   const asstEl = appendMessageElement("assistant", "");
   const { roleEl, thinkDetails, thinkSummary, thinkBody, answerBody } = asstEl._parts;
-
-  const enableThinking = Boolean(toggleThinking.checked);
-  const temperature = Number(tempSelect.value || 0);
-  const maxTokens = Number(maxTokensSlider.value || 160);
-
-  // Keep conversation context within model max_seq_len budget
-  const maxSeqLen = Number(state.bundle.metadata?.max_seq_len || 512);
-  let recentMessages = state.messages.slice(-6);
-  let promptStr = formatQwen3ChatML(recentMessages, { enableThinking });
-  let promptIds = state.tokenizer.encode(promptStr);
-  while (promptIds.length > maxSeqLen - 32 && recentMessages.length > 1) {
-    recentMessages = recentMessages.slice(1);
-    promptStr = formatQwen3ChatML(recentMessages, { enableThinking });
-    promptIds = state.tokenizer.encode(promptStr);
-  }
-
-  const streamDec = state.tokenizer.createStreamDecoder({ skipSpecialTokens: false });
-  const stopIds = new Set([151645, 151643]);
-  const imEndId = state.tokenizer.tokenToId("<|im_end|>");
-  if (imEndId !== null) stopIds.add(imEndId);
-
+  const preview = document.createTextNode("");
+  answerBody.prepend(preview);
+  let lastRender = -Infinity;
   let rawGenerated = "";
   let firstTokenMs = null;
   let lastTps = 0;
@@ -457,36 +398,37 @@ async function sendMessage(promptText) {
         },
       },
       {
-        maxTokens: Math.min(maxTokens, Math.max(16, maxSeqLen - promptIds.length - 1)),
+        maxTokens,
+        lastLogitsOnly: true,
         temperature,
         topP: temperature > 0 ? 0.95 : 1.0,
         topK: temperature > 0 ? 40 : 0,
         repetitionPenalty: temperature > 0 ? 1.05 : 1.0,
-        stopIds: Array.from(stopIds),
+        stopIds,
         signal: state.abortController.signal,
         onToken: (tokId, info) => {
-          if (stopIds.has(Number(tokId))) return;
+          if (stopIds.includes(Number(tokId))) return;
           genCount += 1;
+          const now = performance.now();
           if (firstTokenMs === null) {
-            firstTokenMs = performance.now() - t0;
+            firstTokenMs = now - t0;
             hudTtft.textContent = `TTFT: ${firstTokenMs.toFixed(0)} ms`;
-          }
-          if (info && Number.isFinite(info.tokPerSec) && info.tokPerSec > 0) {
+          } else if (Number.isFinite(info?.tokPerSec) && info.tokPerSec > 0) {
             lastTps = info.tokPerSec;
-            hudTps.textContent = `${lastTps.toFixed(1)} tok/s`;
           }
+          rawGenerated += streamDec.push(tokId);
 
-          const piece = streamDec.push(tokId);
-          rawGenerated += piece;
-
+          // Stream plain text at most 10 times/s and render Markdown once at the end.
+          if (now - lastRender < 100) return;
+          lastRender = now;
+          if (lastTps > 0) hudTps.textContent = `${lastTps.toFixed(1)} tok/s`;
           const { think, answer, thinkDone } = splitThinkingText(rawGenerated, enableThinking);
           if (think) {
             thinkDetails.style.display = "block";
             thinkBody.textContent = think;
             thinkSummary.textContent = thinkDone ? "Thought process" : "Thinking…";
           }
-          answerBody.innerHTML =
-            renderLightweightMarkdown(answer) + `<span class="streaming-cursor"></span>`;
+          preview.data = answer;
           chatThread.scrollTop = chatThread.scrollHeight;
         },
       }
@@ -515,15 +457,15 @@ async function sendMessage(promptText) {
     hudTps.textContent = `${avgTps.toFixed(1)} tok/s`;
     roleEl.textContent = `Qwen3-0.6B · ${hudBackend.textContent} · ${genCount} tok · ${avgTps.toFixed(1)} tok/s${res?.aborted ? " (stopped)" : ""}`;
 
-    state.messages.push({ role: "assistant", content: finalAnswer });
+    if (answer && !res?.aborted) {
+      state.messages = [...state.messages.slice(-2), user, { role: "assistant", content: answer }];
+    }
   } catch (err) {
     console.error(err);
     answerBody.innerHTML = `<span style="color: var(--rose)">Error: ${escapeHtml(err?.message || err)}</span>`;
   } finally {
-    state.isGenerating = false;
     state.abortController = null;
-    btnSend.disabled = false;
-    btnStopGen.disabled = true;
+    setBusy(null);
     chatThread.scrollTop = chatThread.scrollHeight;
   }
 }
@@ -608,21 +550,25 @@ async function runBrowserSelfTest() {
         lines.push(`[webgpu] Skipped (no WebGPU adapter in this browser)`);
         continue;
       }
-      const sess = await KiriWebSession.load(graph, weightsBuf, { backend, wasmUrl });
-      sess.setInput("x", x, [M, K]);
-      const t0 = performance.now();
-      await sess.run();
-      const dt = performance.now() - t0;
-      const got = sess.getOutput("y");
-      let maxErr = 0;
-      for (let i = 0; i < ref.length; i += 1) {
-        maxErr = Math.max(maxErr, Math.abs(got[i] - ref[i]));
+      const sess = await KiriWebSession.load(graph, weightsBuf, { backend, wasmUrl, strictBackend: true });
+      try {
+        sess.setInput("x", x, [M, K]);
+        const t0 = performance.now();
+        await sess.run();
+        const dt = performance.now() - t0;
+        const got = sess.getOutput("y");
+        let maxErr = 0;
+        for (let i = 0; i < ref.length; i += 1) {
+          maxErr = Math.max(maxErr, Math.abs(got[i] - ref[i]));
+        }
+        if (got.length !== ref.length || !(maxErr <= 1e-4)) throw new Error(`${backend} output mismatch (max error ${maxErr})`);
+        const st = sess.arenaStats();
+        lines.push(
+          `[${backend.toUpperCase()}] PASS · max_err=${maxErr.toExponential(2)} · arena=${st.arena_bytes} B · run_allocs=${st.run_alloc_count} · ${dt.toFixed(2)} ms`
+        );
+      } finally {
+        sess.destroy();
       }
-      const st = sess.arenaStats();
-      sess.destroy();
-      lines.push(
-        `[${backend.toUpperCase()}] PASS · max_err=${maxErr.toExponential(2)} · arena=${st.arena_bytes} B · run_allocs=${st.run_alloc_count} · ${dt.toFixed(2)} ms`
-      );
     }
     selfTestLog.textContent = lines.join("\n");
   } catch (err) {
@@ -676,14 +622,7 @@ maxTokensSlider.addEventListener("input", () => {
 btnLoad.addEventListener("click", () => loadFromUrl(urlInput.value));
 
 backendSelect.addEventListener("change", async () => {
-  if (state.loadedGraph && state.loadedWeightsBuf && state.tokenizer && !state.isGenerating) {
-    await instantiateBundle(
-      state.loadedGraph,
-      state.loadedWeightsBuf,
-      state.tokenizer,
-      state.modelSourceKey
-    );
-  }
+  if (state.source && !state.busy) await loadModel(state.source);
 });
 
 localFolderInput.addEventListener("change", (ev) => {
@@ -693,16 +632,23 @@ localFolderInput.addEventListener("change", (ev) => {
 });
 
 btnClearCache.addEventListener("click", async () => {
-  if (typeof caches !== "undefined") {
-    await caches.delete(CACHE_NAME);
+  if (state.busy) return;
+  setBusy("clearing");
+  try {
+    await clearModelCache();
+    if (state.source) state.source.cacheVersion = null;
+    setOfflineBadge(false);
+    setProgress("Local browser model cache cleared.", 100, "Cleared");
+    progressTimer = setTimeout(hideProgress, 1500);
+  } catch (err) {
+    setProgress(`Cache clear failed: ${err?.message || err}`, 0, "Error");
+  } finally {
+    setBusy(null);
   }
-  setOfflineBadge(false);
-  setProgress("Local browser model cache cleared.", 100, "Cleared");
-  setTimeout(hideProgress, 1500);
 });
 
 btnResetChat.addEventListener("click", () => {
-  if (state.isGenerating) return;
+  if (state.busy) return;
   state.messages = [];
   if (state.bundle) state.bundle.resetState();
   chatThread.innerHTML = "";
@@ -718,9 +664,7 @@ btnStopGen.addEventListener("click", () => {
 
 chatForm.addEventListener("submit", (ev) => {
   ev.preventDefault();
-  const text = chatInput.value;
-  chatInput.value = "";
-  sendMessage(text);
+  sendMessage(chatInput.value);
 });
 
 chatInput.addEventListener("keydown", (ev) => {
@@ -732,6 +676,7 @@ chatInput.addEventListener("keydown", (ev) => {
 
 document.querySelectorAll(".chip").forEach((chip) => {
   chip.addEventListener("click", () => {
+    if (state.busy) return;
     const prompt = chip.dataset.prompt || "";
     if (!state.bundle) {
       chatInput.value = prompt;

@@ -24,7 +24,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from pathlib import Path
+import tempfile
+import weakref
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import torch
@@ -281,7 +283,7 @@ def _unwrap(obj: Any) -> Any:
 
 
 def _to_export_weight(t: torch.Tensor, *, force_f32: bool = False) -> torch.Tensor:
-    tc = t.detach().cpu().contiguous()
+    tc = t.detach().resolve_conj().resolve_neg().cpu().contiguous()
     if force_f32 and tc.is_floating_point() and tc.dtype != torch.float32:
         tc = tc.float()
     return tc
@@ -343,11 +345,10 @@ def _conv_transpose_out_expr(in_expr: SymDim, k: int, s: int, p: int, opd: int, 
 
 
 def _stft_frames_expr(in_len: SymDim, n_fft: int, hop: int, center: bool) -> SymDim:
+    delta = n_fft % 2 if center else n_fft
     if isinstance(in_len, int):
-        return (in_len // hop + 1) if center else ((in_len - n_fft) // hop + 1)
-    if center:
-        return f"(({in_len})//{hop}+1)"
-    return f"(({in_len}-{n_fft})//{hop}+1)"
+        return (in_len - delta) // hop + 1
+    return f"(({in_len}-{delta})//{hop}+1)"
 
 
 def _istft_len_expr(
@@ -355,11 +356,10 @@ def _istft_len_expr(
 ) -> SymDim:
     if length is not None:
         return int(length)
+    delta = n_fft % 2 if center else n_fft
     if isinstance(n_frames, int):
-        return hop * (n_frames - 1) if center else (n_fft + hop * (n_frames - 1))
-    if center:
-        return f"(({n_frames}-1)*{hop})"
-    return f"({n_fft}+({n_frames}-1)*{hop})"
+        return delta + hop * (n_frames - 1)
+    return f"({delta}+({n_frames}-1)*{hop})"
 
 
 def _broadcast_sym(a: Sequence[SymDim], b: Sequence[SymDim]) -> List[SymDim]:
@@ -393,7 +393,7 @@ class _GraphBuilder:
         max_dims: Optional[Dict[str, int]] = None,
         weight_prefix: str = "",
         shared_weights: Optional[Dict[str, torch.Tensor]] = None,
-        shared_weight_dedup: Optional[Dict[Tuple[int, str, Tuple[int, ...]], str]] = None,
+        shared_weight_dedup: Optional[Dict[Tuple[Any, ...], str]] = None,
         shared_fwht_sign_keys: Optional[Dict[Tuple[int, int], str]] = None,
         shared_dedup_refs: Optional[List[torch.Tensor]] = None,
     ) -> None:
@@ -401,6 +401,7 @@ class _GraphBuilder:
             raise ValueError(f"Unsupported activation_dtype={activation_dtype!r}; expected 'f32' or 'f16'")
         self.name = str(name)
         self.activation_dtype = str(activation_dtype)
+        self._aliases: Dict[int, List[Any]] = {}
         self.max_dims: Dict[str, int] = {str(k): int(v) for k, v in (max_dims or {}).items()}
         self._weight_prefix: str = str(weight_prefix)
         self._is_shared_weights: bool = shared_weights is not None
@@ -414,7 +415,7 @@ class _GraphBuilder:
         self.inputs: List[int] = []
         self.outputs: List[int] = []
         self.weights: Dict[str, torch.Tensor] = shared_weights if shared_weights is not None else {}
-        self._weight_dedup: Dict[Tuple[int, str, Tuple[int, ...]], str] = (
+        self._weight_dedup: Dict[Tuple[Any, ...], str] = (
             shared_weight_dedup if shared_weight_dedup is not None else {}
         )
         self._fwht_sign_keys: Dict[Tuple[int, int], str] = (
@@ -439,6 +440,14 @@ class _GraphBuilder:
         lbl = f"_dyn_{self._derived_counter}"
         self._expr_to_label[s] = lbl
         return lbl
+
+    def _runtime_extent(self, capacity: int) -> str:
+        """A data-dependent dimension has an upper bound but no affine expression."""
+        self._derived_counter += 1
+        label = f"_dyn_{self._derived_counter}"
+        self._expr_to_label[label] = label
+        self.max_dims[label] = max(1, capacity)
+        return label
 
     def _eval_max_shape(self, concrete_shape: Sequence[int], sym_exprs: Optional[Sequence[SymDim]]) -> List[int]:
         if sym_exprs is None or not self.max_dims:
@@ -488,7 +497,22 @@ class _GraphBuilder:
         return tid
 
     def wrap(self, t: torch.Tensor, tid: int) -> "_TracedTensor":
-        return _TracedTensor(t.detach(), tid, self)
+        ref = _TracedTensor(t.detach(), tid, self)
+        self._aliases.setdefault(t.untyped_storage().data_ptr(), []).append(weakref.ref(ref))
+        return ref
+
+    def inplace_activation(self, x: "_TracedTensor", op: str) -> "_TracedTensor":
+        # Functionalize the update and redirect every use of this object. Other
+        # live views would also need an inverse view update. Reject that case.
+        refs = self._aliases.get(x._raw.untyped_storage().data_ptr(), ())
+        if any(r() is not None and r() is not x for r in refs):
+            raise NotImplementedError(f"In-place {op} with aliased views cannot be exported")
+        result = F.relu(x._raw) if op == "relu" else F.silu(x._raw)
+        new = self.emit_op(op, [x.kiri_tid], result, sym_exprs=self.get_sym_exprs(x.kiri_tid))
+        x._raw = result
+        x.kiri_tid = new.kiri_tid
+        self._aliases.setdefault(result.untyped_storage().data_ptr(), []).append(weakref.ref(x))
+        return x
 
     def _prefixed_key(self, key: str) -> str:
         if self._weight_prefix and not key.startswith(self._weight_prefix):
@@ -508,7 +532,10 @@ class _GraphBuilder:
 
     def add_weight(self, key: str, tensor: torch.Tensor, *, force_f32: bool = False) -> str:
         t_exp = _to_export_weight(tensor, force_f32=force_f32)
-        dedup_k = (int(tensor.data_ptr()), str(t_exp.dtype), tuple(int(s) for s in t_exp.shape))
+        dedup_k = (
+            tensor.device, tensor.data_ptr(), tensor.dtype, t_exp.dtype,
+            tuple(tensor.shape), tuple(tensor.stride()), tensor.is_conj(), tensor.is_neg(),
+        )
         if dedup_k in self._weight_dedup:
             return self._weight_dedup[dedup_k]
         # Pin source tensor reference so its data_ptr cannot be recycled during export
@@ -546,6 +573,22 @@ class _GraphBuilder:
         sym_exprs: Optional[Sequence[SymDim]] = None,
         shape_override: Optional[Sequence[int]] = None,
     ) -> "_TracedTensor":
+        if dtype_override is None and op in ("transpose", "reshape", "slice", "kv_cache_update", "length_regulate", "gather"):
+            dtype_override = self.tensors[inputs[0]]["dtype"]
+        if op in ("w4_linear", "w8_linear", "shared_fwht", "e8_linear"):
+            # The kernel writes the same element width that it reads. Preserve
+            # the traced operation's result dtype via an explicit conversion.
+            target = dtype_override or _default_ir_dtype(out_tensor.dtype, self.activation_dtype)
+            source = self.tensors[inputs[0]]["dtype"]
+            if source != target:
+                value = self.emit_op(
+                    op, inputs, out_tensor, weights=weights, attrs=attrs, dtype_override=source,
+                    sym_exprs=sym_exprs, shape_override=shape_override,
+                )
+                return self.emit_op(
+                    "cast", [value.kiri_tid], out_tensor, attrs={"to": target}, out_name=out_name,
+                    dtype_override=target, sym_exprs=sym_exprs, shape_override=shape_override,
+                )
         out_tid = self.alloc_tensor(
             out_tensor,
             name=out_name,
@@ -564,6 +607,58 @@ class _GraphBuilder:
             entry["attrs"] = dict(attrs)
         self.ops.append(entry)
         return self.wrap(out_tensor, out_tid)
+
+    def _reshape(self, x, result, dims, *, name=None):
+        # Known symbols are bound to their input axes by the session. Infer a
+        # single derived extent from numel when flattening or splitting axes.
+        dynamic = [i for i, d in enumerate(dims) if isinstance(d, str)]
+        spec = list(dims)
+        if len(dynamic) == 1:
+            spec[dynamic[0]] = -1
+        attrs = {"shape": spec} if len(dynamic) <= 1 else None
+        return self.emit_op("reshape", [x.kiri_tid], result, sym_exprs=dims, attrs=attrs, out_name=name)
+
+    def _swap_axes(self, x, a, b, *, name=None):
+        dims = self.get_sym_exprs(x.kiri_tid)
+        perm = list(range(len(dims)))
+        perm[a], perm[b] = perm[b], perm[a]
+        return self.emit_op(
+            "transpose", [x.kiri_tid], x._raw.transpose(a, b), attrs={"perm": perm},
+            sym_exprs=[dims[i] for i in perm], out_name=name,
+        )
+
+    def _emit_glu(self, x, result, dim, *, name=None):
+        axis = int(dim) % result.ndim
+        swap = axis != result.ndim - 1
+        if swap:
+            x = self._swap_axes(x, axis, -1)
+        dims = self.get_sym_exprs(x.kiri_tid)
+        d = dims[-1]
+        dims[-1] = f"({d}//2)" if isinstance(d, str) else d // 2
+        y = self.emit_op(
+            "glu", [x.kiri_tid], result.transpose(axis, -1) if swap else result,
+            out_name=None if swap else name, sym_exprs=dims,
+        )
+        return self._swap_axes(y, axis, -1, name=name) if swap else y
+
+    def _emit_layer_norm(self, x, result, normalized_shape, weight, bias, eps, prefix):
+        dims = self.get_sym_exprs(x.kiri_tid)
+        n = len(normalized_shape)
+        if any(isinstance(d, str) for d in dims[-n:]):
+            raise ValueError("LayerNorm normalized_shape must be static")
+        flat = dims[:-n] + [math.prod(normalized_shape)]
+        if n > 1:
+            x = self._reshape(x, x._raw.flatten(-n), flat)
+        weights = {
+            key: self.add_weight(f"{prefix}.{key}", param.reshape(-1), force_f32=True)
+            for key, param in (("weight", weight), ("bias", bias)) if param is not None
+        }
+        y = self.emit_op(
+            "layer_norm", [x.kiri_tid], result.flatten(-n) if n > 1 else result,
+            weights=weights, attrs={"eps": float(eps)}, sym_exprs=flat,
+            out_name=None if n > 1 else f"{prefix}.out",
+        )
+        return self._reshape(y, result, dims, name=f"{prefix}.out") if n > 1 else y
 
     def _infer_reshape_sym_and_attr(
         self,
@@ -713,7 +808,7 @@ class _GraphBuilder:
                 [x_traced.kiri_tid],
                 out_raw,
                 weights=w_map,
-                attrs={"stride": st, "padding": pd, "dilation": dl, "groups": int(mod.groups)},
+                attrs={"stride": st, "padding": pd, "dilation": dl, "groups": int(mod.groups), "padding_mode": mod.padding_mode},
                 out_name=f"{prefix}.out",
                 sym_exprs=out_sym,
             )
@@ -1252,7 +1347,17 @@ class _GraphBuilder:
         if _is_rope(mod):
             nd = x_t._raw.ndim
             sd = mod.seq_dim if mod.seq_dim >= 0 else (nd + mod.seq_dim)
-            layout = "bthd" if (nd == 4 and sd == 1) else "bhtd"
+            if nd not in (2, 3, 4):
+                raise NotImplementedError("RoPE export requires a rank 2, 3 or 4 tensor")
+            layout = "bthd" if nd == 4 and sd == 1 else "bhtd"
+            if nd == 2:
+                x_t = self._reshape(x_t, x_t._raw.unsqueeze(0), [1, *in_sym])
+                rope_raw = out_raw.unsqueeze(0)
+            elif sd == 0:
+                x_t = self._swap_axes(x_t, 0, -2)
+                rope_raw = out_raw.transpose(0, -2)
+            else:
+                rope_raw = out_raw
             pos_arg = kwargs.get(
                 "pos_offset",
                 kwargs.get("offset", args[1] if len(args) > 1 else 0),
@@ -1266,10 +1371,10 @@ class _GraphBuilder:
             else:
                 rope_inputs = [x_t.kiri_tid]
                 offset = int(pos_arg)
-            return self.emit_op(
+            y = self.emit_op(
                 "rope",
                 rope_inputs,
-                out_raw,
+                rope_raw,
                 attrs={
                     "layout": layout,
                     "theta": float(mod.base),
@@ -1277,25 +1382,15 @@ class _GraphBuilder:
                     "offset": offset,
                     "rotary_dim": int(mod.head_dim),
                 },
-                out_name=f"{prefix}.out",
-                sym_exprs=in_sym,
+                out_name=None if sd == 0 else f"{prefix}.out",
+                sym_exprs=self.get_sym_exprs(x_t.kiri_tid),
             )
+            if nd == 2:
+                return self._reshape(y, out_raw, in_sym, name=f"{prefix}.out")
+            return self._swap_axes(y, 0, -2, name=f"{prefix}.out") if sd == 0 else y
 
         if isinstance(mod, nn.LayerNorm):
-            w_map: Dict[str, str] = {}
-            if mod.weight is not None:
-                w_map["weight"] = self.add_weight(f"{prefix}.weight", mod.weight, force_f32=True)
-            if mod.bias is not None:
-                w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
-            return self.emit_op(
-                "layer_norm",
-                [x_t.kiri_tid],
-                out_raw,
-                weights=w_map,
-                attrs={"eps": float(mod.eps)},
-                out_name=f"{prefix}.out",
-                sym_exprs=in_sym,
-            )
+            return self._emit_layer_norm(x_t, out_raw, mod.normalized_shape, mod.weight, mod.bias, mod.eps, prefix)
 
         if "rmsnorm" in mod.__class__.__name__.lower() and hasattr(mod, "weight"):
             w_map = {}
@@ -1329,7 +1424,7 @@ class _GraphBuilder:
                 [x_t.kiri_tid],
                 out_raw,
                 weights=w_map,
-                attrs={"stride": st, "padding": pd, "dilation": dl, "groups": int(mod.groups)},
+                attrs={"stride": st, "padding": pd, "dilation": dl, "groups": int(mod.groups), "padding_mode": mod.padding_mode},
                 out_name=f"{prefix}.out",
                 sym_exprs=out_sym,
             )
@@ -1343,10 +1438,10 @@ class _GraphBuilder:
             dh, dw = _pair(mod.dilation)
             kh, kw = int(mod.weight.shape[2]), int(mod.weight.shape[3])
             out_sym = [
-                in_sym[0],
+                *in_sym[:-3],
                 int(mod.out_channels),
-                _conv_out_expr(in_sym[2], kh, sh, ph, dh),
-                _conv_out_expr(in_sym[3], kw, sw, pw, dw),
+                _conv_out_expr(in_sym[-2], kh, sh, ph, dh),
+                _conv_out_expr(in_sym[-1], kw, sw, pw, dw),
             ]
             return self.emit_op(
                 "conv2d",
@@ -1357,7 +1452,7 @@ class _GraphBuilder:
                     "stride": [sh, sw],
                     "padding": [ph, pw],
                     "dilation": [dh, dw],
-                    "groups": int(mod.groups),
+                    "groups": int(mod.groups), "padding_mode": mod.padding_mode,
                 },
                 out_name=f"{prefix}.out",
                 sym_exprs=out_sym,
@@ -1541,6 +1636,7 @@ class _GraphBuilder:
                     "stride": [sh, sw],
                     "padding": [ph, pw],
                     "ceil_mode": cm,
+                    "divisor_override": mod.divisor_override,
                     "count_include_pad": cip,
                 },
                 out_name=f"{prefix}.out",
@@ -1679,15 +1775,13 @@ class _GraphBuilder:
             dur_arg = kwargs.get("durations", args[1] if len(args) > 1 else None)
             if not isinstance(dur_arg, _TracedTensor):
                 return out_raw
-            max_sh = [int(d) for d in out_raw.shape]
+            t_ax = out_raw.ndim - 2
+            capacity = int(mod.max_len) if mod.max_len is not None else int(out_raw.shape[t_ax])
+            out_sym = list(in_sym)
+            out_sym[t_ax] = self._runtime_extent(capacity)
+            attrs_lr = {}
             if mod.max_len is not None:
-                t_ax = 1 if len(max_sh) == 3 else 0
-                max_sh[t_ax] = max(int(mod.max_len), max_sh[t_ax])
-            if len(in_sym) == 3:
-                out_sym = [in_sym[0], max_sh[1], in_sym[2]]
-            else:
-                out_sym = [max_sh[0], in_sym[1]]
-            attrs_lr: Optional[Dict[str, Any]] = {"max_len": int(mod.max_len)} if mod.max_len is not None else None
+                attrs_lr = {"max_len": capacity, "pad_to_max_len": bool(getattr(mod, "pad_to_max_len", False))}
             return self.emit_op(
                 "length_regulate",
                 [x_t.kiri_tid, dur_arg.kiri_tid],
@@ -1695,7 +1789,6 @@ class _GraphBuilder:
                 attrs=attrs_lr,
                 out_name=f"{prefix}.out",
                 sym_exprs=out_sym,
-                shape_override=max_sh,
             )
 
         if _is_kv_cache_update(mod):
@@ -1720,8 +1813,7 @@ class _GraphBuilder:
             )
 
         if isinstance(mod, nn.GLU):
-            out_sym = in_sym[:-1] + [int(out_raw.shape[-1])]
-            return self.emit_op("glu", [x_t.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=out_sym)
+            return self._emit_glu(x_t, out_raw, mod.dim, name=f"{prefix}.out")
 
         if isinstance(mod, nn.Softmax):
             ax = int(mod.dim) if mod.dim is not None else -1
@@ -1856,7 +1948,23 @@ class _TracedTensor(torch.Tensor):
 
     @classmethod
     def __torch_function__(cls, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
+        kwargs = dict(kwargs or {})
+        # Some torch builtins preserve keyword-only calls when dispatching to
+        # __torch_function__. Bind their leading operands before inspecting them.
+        if func is F.scaled_dot_product_attention:
+            names = ("query", "key", "value")
+        elif func in (F.linear, F.conv1d, F.conv2d, F.conv_transpose1d):
+            names = ("input", "weight")
+        elif func is torch.where:
+            names = ("condition", "input", "other")
+        elif func in (torch.add, torch.sub, torch.mul, torch.matmul):
+            names = ("input", "other")
+        else:
+            names = ("input",)
+        for name in names[len(args):]:
+            if name not in kwargs:
+                break
+            args = (*args, kwargs.pop(name))
         builder: Optional[_GraphBuilder] = None
         for obj in list(args) + list(kwargs.values()):
             if isinstance(obj, _TracedTensor):
@@ -1870,6 +1978,21 @@ class _TracedTensor(torch.Tensor):
             if builder is not None:
                 break
 
+        if builder is not None and not builder.paused:
+            if func in (F.conv1d, F.conv2d, F.conv_transpose1d, F.layer_norm, F.group_norm, F.batch_norm):
+                if any(isinstance(t, _TracedTensor) for t in (*args[1:], *kwargs.values())):
+                    raise NotImplementedError(f"{func.__name__} requires constant weights, bias and statistics")
+            if func in (F.relu, F.silu) and kwargs.get("inplace", args[1] if len(args) > 1 else False):
+                return builder.inplace_activation(args[0], "relu" if func is F.relu else "silu")
+            if func is torch.Tensor.relu_:
+                return builder.inplace_activation(args[0], "relu")
+            if func is F.dropout:
+                p = kwargs.get("p", args[1] if len(args) > 1 else 0.5)
+                training = kwargs.get("training", args[2] if len(args) > 2 else True)
+                if training and p:
+                    raise NotImplementedError("Active dropout is not supported for inference")
+            if getattr(func, "__name__", "").endswith("_") and not func.__name__.endswith("__"):
+                raise NotImplementedError(f"Unsupported in-place operation {func.__name__}")
         raw_args = _unwrap(args)
         raw_kwargs = _unwrap(kwargs)
         raw_out = func(*raw_args, **raw_kwargs)
@@ -1878,6 +2001,11 @@ class _TracedTensor(torch.Tensor):
             return raw_out
 
         # Functional activations
+        if func in (torch.abs, torch.Tensor.abs, torch.Tensor.__abs__) and isinstance(args[0], _TracedTensor):
+            x = args[0]
+            if not x._raw.is_floating_point():
+                raise NotImplementedError("Integer abs is not supported")
+            return x.relu() + (-x).relu()
         if func is F.silu and isinstance(args[0], _TracedTensor):
             return builder.emit_op("silu", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
         if func is F.gelu and isinstance(args[0], _TracedTensor):
@@ -1889,7 +2017,7 @@ class _TracedTensor(torch.Tensor):
                 attrs={"approximate": approx},
                 sym_exprs=builder.get_sym_exprs(args[0].kiri_tid),
             )
-        if func is F.relu and isinstance(args[0], _TracedTensor):
+        if func in (F.relu, torch.relu, torch.Tensor.relu) and isinstance(args[0], _TracedTensor):
             return builder.emit_op("relu", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
         if func in (torch.tanh, torch.Tensor.tanh, F.tanh) and isinstance(args[0], _TracedTensor):
             return builder.emit_op("tanh", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
@@ -1919,10 +2047,9 @@ class _TracedTensor(torch.Tensor):
                     sym_exprs=builder.get_sym_exprs(args[0].kiri_tid),
                 )
         if func is F.glu and isinstance(args[0], _TracedTensor):
-            in_sym = builder.get_sym_exprs(args[0].kiri_tid)
-            out_sym = in_sym[:-1] + [int(raw_out.shape[-1])]
-            return builder.emit_op("glu", [args[0].kiri_tid], raw_out, sym_exprs=out_sym)
-        if func is F.softmax and isinstance(args[0], _TracedTensor):
+            dim = kwargs.get("dim", args[1] if len(args) > 1 else -1)
+            return builder._emit_glu(args[0], raw_out, dim)
+        if func in (F.softmax, torch.softmax, torch.Tensor.softmax) and isinstance(args[0], _TracedTensor):
             ax = int(kwargs.get("dim", args[1] if len(args) > 1 and args[1] is not None else -1))
             return builder.emit_op(
                 "softmax",
@@ -1947,32 +2074,71 @@ class _TracedTensor(torch.Tensor):
         if func is F.scaled_dot_product_attention and len(args) >= 3:
             q, k, v = args[0], args[1], args[2]
             if isinstance(q, _TracedTensor) and isinstance(k, _TracedTensor) and isinstance(v, _TracedTensor):
+                rank = q._raw.ndim
+                if not (rank == k._raw.ndim == v._raw.ndim and rank in (2, 3, 4)):
+                    raise NotImplementedError("SDPA requires Q, K and V with equal rank 2, 3 or 4")
+                if (q._raw.shape[:-3] != k._raw.shape[:-3] or k._raw.shape[:-2] != v._raw.shape[:-2]
+                        or (rank >= 3 and (not k._raw.shape[-3] or q._raw.shape[-3] % k._raw.shape[-3]))):
+                    raise NotImplementedError("SDPA requires matching batches and compatible Q/K/V head counts")
+                # Cached decoding appends to the right. A plain rectangular
+                # torch SDPA mask instead starts at the top left.
+                cached = {op["outputs"][0] for op in builder.ops if op["op"] == "kv_cache_update"}
+                alignment = "lower_right" if k.kiri_tid in cached and v.kiri_tid in cached else "upper_left"
+                if rank == 2:
+                    q, k, v = q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)
                 in_ids = [q.kiri_tid, k.kiri_tid, v.kiri_tid]
                 attn_mask = kwargs.get("attn_mask", args[3] if len(args) > 3 else None)
+                if float(kwargs.get("dropout_p", args[4] if len(args) > 4 else 0.0)) != 0.0:
+                    raise NotImplementedError("SDPA with active dropout is not supported for inference")
+                weights = {}
                 if isinstance(attn_mask, _TracedTensor):
                     in_ids.append(attn_mask.kiri_tid)
+                elif attn_mask is not None:
+                    if attn_mask.dtype == torch.bool:
+                        attn_mask = torch.zeros_like(attn_mask, dtype=torch.float32).masked_fill_(~attn_mask, -math.inf)
+                    weights["attn_mask"] = builder.add_weight("sdpa.attn_mask", attn_mask, force_f32=True)
                 is_causal = bool(kwargs.get("is_causal", args[5] if len(args) > 5 else False))
                 scale = kwargs.get("scale", args[6] if len(args) > 6 else None)
-                attrs: Dict[str, Any] = {"causal": is_causal}
+                attrs: Dict[str, Any] = {"causal": is_causal, "causal_alignment": alignment}
                 if scale is not None:
                     attrs["scale"] = float(scale)
-                else:
-                    attrs["scale"] = 1.0 / math.sqrt(float(q._raw.shape[-1]))
                 q_sym = builder.get_sym_exprs(q.kiri_tid)
                 v_sym = builder.get_sym_exprs(v.kiri_tid)
                 out_sym = list(q_sym[:-1]) + [v_sym[-1]]
-                return builder.emit_op("sdpa", in_ids, raw_out, attrs=attrs, sym_exprs=out_sym)
+                result = builder.emit_op(
+                    "sdpa", in_ids, raw_out.unsqueeze(0) if rank == 2 else raw_out,
+                    attrs=attrs, weights=weights, sym_exprs=out_sym,
+                    dtype_override=builder.tensors[q.kiri_tid]["dtype"],
+                )
+                return result.squeeze(0) if rank == 2 else result
 
         # Functional linear / conv1d / conv2d / layer_norm
-        if func is F.linear and isinstance(args[0], _TracedTensor) and len(args) >= 2:
-            w_t = _unwrap(args[1])
-            b_t = _unwrap(kwargs.get("bias", args[2] if len(args) > 2 else None))
-            idx = len(builder.ops)
-            w_map: Dict[str, str] = {"weight": builder.add_weight(f"linear_{idx}.weight", w_t, force_f32=True)}
-            if isinstance(b_t, torch.Tensor):
-                w_map["bias"] = builder.add_weight(f"linear_{idx}.bias", b_t, force_f32=True)
-            out_sym = builder.get_sym_exprs(args[0].kiri_tid)[:-1] + [int(raw_out.shape[-1])]
-            return builder.emit_op("linear", [args[0].kiri_tid], raw_out, weights=w_map, sym_exprs=out_sym)
+        if func is F.linear and isinstance(args[0], _TracedTensor):
+            x = args[0]
+            weight = kwargs.get("weight", args[1] if len(args) > 1 else None)
+            bias = kwargs.get("bias", args[2] if len(args) > 2 else None)
+            runtime_w = isinstance(weight, _TracedTensor)
+            runtime_b = isinstance(bias, _TracedTensor)
+            w_t = _unwrap(weight)
+            out_dim = builder.get_sym_exprs(weight.kiri_tid)[0] if runtime_w else int(raw_out.shape[-1])
+            out_sym = builder.get_sym_exprs(x.kiri_tid)[:-1] + [out_dim]
+            linear_out = F.linear(x._raw, w_t) if runtime_b else raw_out
+            if runtime_w:
+                if x._raw.ndim < 2 or w_t.ndim != 2 or (bias is not None and not runtime_b):
+                    raise NotImplementedError("Runtime linear weight requires matrix input and absent or runtime bias")
+                result = builder.emit_op(
+                    "matmul", [x.kiri_tid, weight.kiri_tid], linear_out,
+                    attrs={"transpose_b": True}, sym_exprs=out_sym,
+                )
+            else:
+                idx = len(builder.ops)
+                w_map = {"weight": builder.add_weight(f"linear_{idx}.weight", w_t, force_f32=True)}
+                if bias is not None and not runtime_b:
+                    w_map["bias"] = builder.add_weight(f"linear_{idx}.bias", bias, force_f32=True)
+                result = builder.emit_op("linear", [x.kiri_tid], linear_out, weights=w_map, sym_exprs=out_sym)
+            if runtime_b:
+                return builder.emit_op("add", [result.kiri_tid, bias.kiri_tid], raw_out, sym_exprs=out_sym)
+            return result
 
         if func is F.conv1d and isinstance(args[0], _TracedTensor) and len(args) >= 2:
             w_t = _unwrap(args[1])
@@ -2014,10 +2180,10 @@ class _TracedTensor(torch.Tensor):
             in_sym = builder.get_sym_exprs(args[0].kiri_tid)
             kh, kw = int(w_t.shape[2]), int(w_t.shape[3])
             out_sym = [
-                in_sym[0],
+                *in_sym[:-3],
                 int(w_t.shape[0]),
-                _conv_out_expr(in_sym[2], kh, sh, ph, dh),
-                _conv_out_expr(in_sym[3], kw, sw, pw, dw),
+                _conv_out_expr(in_sym[-2], kh, sh, ph, dh),
+                _conv_out_expr(in_sym[-1], kw, sw, pw, dw),
             ]
             return builder.emit_op(
                 "conv2d",
@@ -2032,19 +2198,9 @@ class _TracedTensor(torch.Tensor):
             w_t = kwargs.get("weight", args[2] if len(args) > 2 else None)
             b_t = kwargs.get("bias", args[3] if len(args) > 3 else None)
             eps = float(kwargs.get("eps", args[4] if len(args) > 4 else 1e-5))
-            w_map = {}
-            idx = len(builder.ops)
-            if isinstance(w_t, torch.Tensor):
-                w_map["weight"] = builder.add_weight(f"ln_{idx}.weight", _unwrap(w_t), force_f32=True)
-            if isinstance(b_t, torch.Tensor):
-                w_map["bias"] = builder.add_weight(f"ln_{idx}.bias", _unwrap(b_t), force_f32=True)
-            return builder.emit_op(
-                "layer_norm",
-                [args[0].kiri_tid],
-                raw_out,
-                weights=w_map,
-                attrs={"eps": eps},
-                sym_exprs=builder.get_sym_exprs(args[0].kiri_tid),
+            normalized_shape = args[1] if len(args) > 1 else kwargs["normalized_shape"]
+            return builder._emit_layer_norm(
+                args[0], raw_out, normalized_shape, _unwrap(w_t), _unwrap(b_t), eps, f"ln_{len(builder.ops)}"
             )
 
         if func is F.batch_norm and isinstance(args[0], _TracedTensor) and len(args) >= 3:
@@ -2120,8 +2276,8 @@ class _TracedTensor(torch.Tensor):
                 sym_exprs=out_sym,
             )
 
-        if func is F.avg_pool1d and isinstance(args[0], _TracedTensor) and len(args) >= 2:
-            ks = int(_pair(args[1])[0])
+        if func is F.avg_pool1d and isinstance(args[0], _TracedTensor):
+            ks = int(_pair(args[1] if len(args) > 1 else kwargs["kernel_size"])[0])
             st_raw = kwargs.get("stride", args[2] if len(args) > 2 else None)
             st = int(_pair(ks if st_raw is None else st_raw)[0])
             pd = int(_pair(kwargs.get("padding", args[3] if len(args) > 3 else 0))[0])
@@ -2140,8 +2296,8 @@ class _TracedTensor(torch.Tensor):
                 sym_exprs=out_sym,
             )
 
-        if func is F.max_pool1d and isinstance(args[0], _TracedTensor) and len(args) >= 2 and isinstance(raw_out, torch.Tensor):
-            ks = int(_pair(args[1])[0])
+        if func is F.max_pool1d and isinstance(args[0], _TracedTensor) and isinstance(raw_out, torch.Tensor):
+            ks = int(_pair(args[1] if len(args) > 1 else kwargs["kernel_size"])[0])
             st_raw = kwargs.get("stride", args[2] if len(args) > 2 else None)
             st = int(_pair(ks if st_raw is None else st_raw)[0])
             pd = int(_pair(kwargs.get("padding", args[3] if len(args) > 3 else 0))[0])
@@ -2160,8 +2316,8 @@ class _TracedTensor(torch.Tensor):
                 sym_exprs=out_sym,
             )
 
-        if func is F.avg_pool2d and isinstance(args[0], _TracedTensor) and len(args) >= 2:
-            kh, kw = _pair(args[1])
+        if func is F.avg_pool2d and isinstance(args[0], _TracedTensor):
+            kh, kw = _pair(args[1] if len(args) > 1 else kwargs["kernel_size"])
             st_raw = kwargs.get("stride", args[2] if len(args) > 2 else None)
             sh, sw = _pair((kh, kw) if st_raw is None else st_raw)
             ph, pw = _pair(kwargs.get("padding", args[3] if len(args) > 3 else 0))
@@ -2190,13 +2346,14 @@ class _TracedTensor(torch.Tensor):
                     "stride": [sh, sw],
                     "padding": [ph, pw],
                     "ceil_mode": cm,
+                    "divisor_override": kwargs.get("divisor_override", args[6] if len(args) > 6 else None),
                     "count_include_pad": cip,
                 },
                 sym_exprs=out_sym,
             )
 
-        if func is F.max_pool2d and isinstance(args[0], _TracedTensor) and len(args) >= 2 and isinstance(raw_out, torch.Tensor):
-            kh, kw = _pair(args[1])
+        if func is F.max_pool2d and isinstance(args[0], _TracedTensor) and isinstance(raw_out, torch.Tensor):
+            kh, kw = _pair(args[1] if len(args) > 1 else kwargs["kernel_size"])
             st_raw = kwargs.get("stride", args[2] if len(args) > 2 else None)
             sh, sw = _pair((kh, kw) if st_raw is None else st_raw)
             ph, pw = _pair(kwargs.get("padding", args[3] if len(args) > 3 else 0))
@@ -2231,7 +2388,7 @@ class _TracedTensor(torch.Tensor):
             )
 
         # Matmul / BMM (`torch.matmul`, `@`, `torch.bmm`)
-        if func in (torch.matmul, torch.bmm, torch.Tensor.__matmul__, torch.Tensor.__rmatmul__):
+        if func in (torch.matmul, torch.Tensor.matmul, torch.bmm, torch.Tensor.bmm, torch.Tensor.__matmul__, torch.Tensor.__rmatmul__):
             a, b = args[0], args[1]
             if func is torch.Tensor.__rmatmul__:
                 a, b = b, a
@@ -2254,6 +2411,12 @@ class _TracedTensor(torch.Tensor):
                 attrs = {"alpha": alpha} if alpha != 1.0 else None
                 out_sym = _broadcast_sym(builder.get_sym_exprs(a.kiri_tid), builder.get_sym_exprs(b.kiri_tid))
                 return builder.emit_op(op_name, [a.kiri_tid, b.kiri_tid], raw_out, attrs=attrs, sym_exprs=out_sym)
+
+            if isinstance(a, _TracedTensor) and isinstance(b, (int, float)) and a._raw.is_floating_point():
+                return builder.emit_op(
+                    "scale", [a.kiri_tid], raw_out, attrs={"alpha": 1.0, "bias": alpha * float(b)},
+                    sym_exprs=builder.get_sym_exprs(a.kiri_tid),
+                )
 
         if func in (torch.sub, torch.Tensor.sub, torch.Tensor.__sub__):
             a, b = args[0], args[1]
@@ -2288,17 +2451,23 @@ class _TracedTensor(torch.Tensor):
                     sym_exprs=builder.get_sym_exprs(b.kiri_tid),
                 )
 
-        if func in (torch.div, torch.true_divide, torch.Tensor.div, torch.Tensor.__truediv__):
-            a, b = args[0], args[1]
+        if func in (torch.div, torch.true_divide, torch.Tensor.div, torch.Tensor.__truediv__,
+                    torch.floor_divide, torch.Tensor.__floordiv__):
+            a = args[0]
+            b = args[1] if len(args) > 1 else kwargs["other"]
+            mode = "floor" if func in (torch.floor_divide, torch.Tensor.__floordiv__) else kwargs.get("rounding_mode")
+            attrs = {"rounding_mode": mode} if mode else {}
             if isinstance(a, _TracedTensor) and isinstance(b, _TracedTensor):
                 out_sym = _broadcast_sym(builder.get_sym_exprs(a.kiri_tid), builder.get_sym_exprs(b.kiri_tid))
-                return builder.emit_op("div", [a.kiri_tid, b.kiri_tid], raw_out, sym_exprs=out_sym)
-            if isinstance(a, _TracedTensor) and isinstance(b, (int, float)) and float(b) != 0.0:
+                return builder.emit_op("div", [a.kiri_tid, b.kiri_tid], raw_out, attrs=attrs, sym_exprs=out_sym)
+            if isinstance(a, _TracedTensor) and isinstance(b, (int, float)):
+                if not mode and b != 0 and a._raw.is_floating_point():
+                    return builder.emit_op(
+                        "scale", [a.kiri_tid], raw_out, attrs={"alpha": 1.0 / float(b)},
+                        sym_exprs=builder.get_sym_exprs(a.kiri_tid),
+                    )
                 return builder.emit_op(
-                    "scale",
-                    [a.kiri_tid],
-                    raw_out,
-                    attrs={"alpha": 1.0 / float(b)},
+                    "div", [a.kiri_tid], raw_out, attrs={**attrs, "divisor": b},
                     sym_exprs=builder.get_sym_exprs(a.kiri_tid),
                 )
 
@@ -2339,12 +2508,19 @@ class _TracedTensor(torch.Tensor):
             op_name = "reduce_sum" if func in (torch.sum, torch.Tensor.sum) else "reduce_mean"
             x_t = args[0]
             nd = x_t._raw.ndim
+            # PyTorch converts the operands before reducing. In particular,
+            # mean(dtype=float32) is valid on integer inputs.
+            requested_dtype = kwargs.get("dtype")
+            if requested_dtype is not None or (nd == 0 and x_t._raw.dtype != raw_out.dtype):
+                x_t = x_t.to(dtype=raw_out.dtype)
+            if nd == 0:
+                return builder.wrap(raw_out, x_t.kiri_tid)
             dim_arg = kwargs.get("dim", args[1] if len(args) > 1 and not isinstance(args[1], torch.dtype) else None)
             keepdim = bool(kwargs.get("keepdim", args[2] if len(args) > 2 and isinstance(args[2], bool) else False))
             if dim_arg is None:
                 axes = list(range(nd))
             elif isinstance(dim_arg, (tuple, list)):
-                axes = [int(d) % nd for d in dim_arg]
+                axes = [int(d) % nd for d in dim_arg] if dim_arg else list(range(nd))
             else:
                 axes = [int(dim_arg) % nd]
             # Chain from highest axis to lowest so lower axis indices remain valid
@@ -2362,38 +2538,29 @@ class _TracedTensor(torch.Tensor):
                     [cur_t.kiri_tid],
                     step_raw,
                     attrs={"axis": int(ax), "keepdim": keepdim},
+                    dtype_override=_explicit_ir_dtype(step_raw.dtype) if requested_dtype is not None else None,
                     sym_exprs=step_sym,
                 )
                 cur_raw = step_raw
+            if requested_dtype is not None and cur_raw.dtype != raw_out.dtype:
+                return cur_t.to(dtype=raw_out.dtype)
             return cur_t
 
         if func in (torch.argmax, torch.Tensor.argmax) and isinstance(args[0], _TracedTensor):
             x_t = args[0]
             dim_arg = kwargs.get("dim", args[1] if len(args) > 1 else None)
             keepdim = bool(kwargs.get("keepdim", args[2] if len(args) > 2 else False))
-            if dim_arg is None:
-                cur_t = x_t
-                if x_t._raw.ndim > 1:
-                    flat_raw = x_t._raw.reshape(-1)
-                    out_sym_flat, shape_attr = builder._infer_reshape_sym_and_attr(
-                        x_t.kiri_tid, tuple(int(d) for d in x_t._raw.shape), (int(flat_raw.numel()),)
-                    )
-                    cur_t = builder.emit_op(
-                        "reshape",
-                        [x_t.kiri_tid],
-                        flat_raw,
-                        attrs={"shape": shape_attr} if shape_attr is not None else {"shape": [-1]},
-                        sym_exprs=out_sym_flat,
-                    )
-                out_sym = [1] if keepdim else []
-                return builder.emit_op(
-                    "argmax",
-                    [cur_t.kiri_tid],
-                    raw_out,
-                    attrs={"axis": 0, "keepdim": keepdim},
-                    dtype_override="i64",
-                    sym_exprs=out_sym,
+            if dim_arg is None or x_t._raw.ndim == 0:
+                dims = builder.get_sym_exprs(x_t.kiri_tid)
+                if len(dims) != 1:
+                    flat = ("(" + "*".join(map(str, dims)) + ")"
+                            if any(isinstance(d, str) for d in dims) else math.prod(dims))
+                    x_t = builder._reshape(x_t, x_t._raw.reshape(-1), [flat])
+                result = builder.emit_op(
+                    "argmax", [x_t.kiri_tid], raw_out.reshape(()),
+                    attrs={"axis": 0, "keepdim": False}, dtype_override="i64", sym_exprs=[],
                 )
+                return builder._reshape(result, raw_out, [1] * len(dims)) if keepdim and dims else result
             ax = int(dim_arg) % x_t._raw.ndim
             out_sym = list(builder.get_sym_exprs(x_t.kiri_tid))
             if keepdim:
@@ -2421,26 +2588,55 @@ class _TracedTensor(torch.Tensor):
             torch.flatten,
             torch.Tensor.flatten,
         ) and isinstance(args[0], _TracedTensor):
+            x_t = args[0]
+            dims = builder.get_sym_exprs(x_t.kiri_tid)
+            nd = len(dims)
+            if func in (torch.unsqueeze, torch.Tensor.unsqueeze):
+                dim = int(args[1] if len(args) > 1 else kwargs["dim"])
+                dims.insert(dim % (nd + 1), 1)
+                return builder._reshape(x_t, raw_out, dims)
+            if func in (torch.squeeze, torch.Tensor.squeeze):
+                dim = args[1] if len(args) > 1 else kwargs.get("dim")
+                axes = range(nd) if dim is None else (dim if isinstance(dim, (tuple, list)) else [dim])
+                for i in sorted({int(d) % nd for d in axes} if nd else (), reverse=True):
+                    if isinstance(dims[i], str):
+                        raise NotImplementedError("squeeze on a dynamic axis can change the output rank")
+                    if dims[i] == 1:
+                        dims.pop(i)
+                return builder._reshape(x_t, raw_out, dims)
+            if func in (torch.flatten, torch.Tensor.flatten):
+                start = int(kwargs.get("start_dim", args[1] if len(args) > 1 else 0)) % max(nd, 1)
+                end = int(kwargs.get("end_dim", args[2] if len(args) > 2 else -1)) % max(nd, 1)
+                span = dims[start:end + 1]
+                product = ("(" + "*".join(map(str, span)) + ")"
+                           if any(isinstance(d, str) for d in span) else math.prod(span))
+                return builder._reshape(x_t, raw_out, dims[:start] + [product] + dims[end + 1:])
             out_sym, shape_attr = builder._infer_reshape_sym_and_attr(
                 args[0].kiri_tid, tuple(int(d) for d in args[0]._raw.shape), tuple(int(d) for d in raw_out.shape)
             )
             attrs = {"shape": shape_attr} if shape_attr is not None else None
             return builder.emit_op("reshape", [args[0].kiri_tid], raw_out, attrs=attrs, sym_exprs=out_sym)
 
+        if func in (torch.t, torch.Tensor.t) or getattr(func, "__self__", None) is torch.Tensor.mT:
+            x_t = args[0]
+            if x_t._raw.ndim < 2:
+                return builder.wrap(raw_out, x_t.kiri_tid)
+            return builder._swap_axes(x_t, -2, -1)
+        if getattr(func, "__self__", None) is torch.Tensor.T:
+            return args[0].permute(tuple(reversed(range(args[0]._raw.ndim))))
+
         if func in (torch.transpose, torch.Tensor.transpose) and isinstance(args[0], _TracedTensor):
             nd = args[0]._raw.ndim
-            d0 = int(args[1]) % nd
-            d1 = int(args[2]) % nd
-            perm = list(range(nd))
-            perm[d0], perm[d1] = perm[d1], perm[d0]
-            in_sym = builder.get_sym_exprs(args[0].kiri_tid)
-            out_sym = [in_sym[p] for p in perm]
-            return builder.emit_op("transpose", [args[0].kiri_tid], raw_out, attrs={"perm": perm}, sym_exprs=out_sym)
+            d0 = int(args[1] if len(args) > 1 else kwargs["dim0"]) % max(nd, 1)
+            d1 = int(args[2] if len(args) > 2 else kwargs["dim1"]) % max(nd, 1)
+            return builder._swap_axes(args[0], d0, d1) if nd else builder.wrap(raw_out, args[0].kiri_tid)
 
         if func in (torch.permute, torch.Tensor.permute) and isinstance(args[0], _TracedTensor):
             nd = args[0]._raw.ndim
-            dims = args[1] if (len(args) == 2 and isinstance(args[1], (tuple, list))) else args[1:]
+            dims = kwargs.get("dims", args[1] if len(args) == 2 and isinstance(args[1], (tuple, list)) else args[1:])
             perm = [int(d) % nd for d in dims]
+            if sorted(perm) != list(range(nd)):
+                raise ValueError("permute requires exactly one entry per axis")
             in_sym = builder.get_sym_exprs(args[0].kiri_tid)
             out_sym = [in_sym[p] for p in perm]
             return builder.emit_op("transpose", [args[0].kiri_tid], raw_out, attrs={"perm": perm}, sym_exprs=out_sym)
@@ -2469,18 +2665,29 @@ class _TracedTensor(torch.Tensor):
                 in_sym = builder.get_sym_exprs(x_t.kiri_tid)
                 traced_parts: List[_TracedTensor] = []
                 offset = 0
-                for part in raw_out:
+                dynamic = isinstance(in_sym[ax], str)
+                is_chunk = func in (torch.chunk, torch.Tensor.chunk)
+                size = args[1] if len(args) > 1 else kwargs.get("chunks", kwargs.get("split_size_or_sections", kwargs.get("split_size")))
+                if dynamic:
+                    if not isinstance(size, int):
+                        raise NotImplementedError("A dynamic split axis requires a fixed split size")
+                    capacity = builder.tensors[x_t.kiri_tid]["shape"][ax]
+                    width = (capacity + size - 1) // size if is_chunk else size
+                    if (capacity + width - 1) // width != len(raw_out):
+                        raise ValueError("chunk/split output count changes at max_dims. Use a fixed output count")
+                for index, part in enumerate(raw_out):
                     sz = int(part.shape[ax])
                     p_sym = list(in_sym)
                     p_sym[ax] = sz
+                    part_attrs = {"axis": ax, "start": offset, "end": offset + sz}
+                    if dynamic:
+                        part_attrs = {
+                            "axis": ax, "chunks" if is_chunk else "split_size": size,
+                            "part_index": index, "part_count": len(raw_out),
+                        }
+                        p_sym[ax] = builder._runtime_extent(min(capacity, width))
                     traced_parts.append(
-                        builder.emit_op(
-                            "slice",
-                            [x_t.kiri_tid],
-                            part,
-                            attrs={"axis": ax, "start": offset, "end": offset + sz},
-                            sym_exprs=p_sym,
-                        )
+                        builder.emit_op("slice", [x_t.kiri_tid], part, attrs=part_attrs, sym_exprs=p_sym)
                     )
                     offset += sz
                 return tuple(traced_parts)
@@ -2516,25 +2723,17 @@ class _TracedTensor(torch.Tensor):
                     if sl.stop is not None:
                         slice_attrs["end"] = int(sl.stop)
 
-                    if not isinstance(in_sym[ax], str):
-                        out_sym[ax] = int(en_val - st_val)
+                    if isinstance(in_sym[ax], str):
+                        # Clipped slice lengths are piecewise linear. Mixed signs
+                        # can reach their maximum below max_dims.
+                        limit = builder.tensors[args[0].kiri_tid]["shape"][ax]
+                        points = [limit, *[abs(v) for v in (sl.start, sl.stop) if v is not None and abs(v) < limit]]
+                        capacity = max(len(range(*sl.indices(n))) for n in points)
+                        out_sym[ax] = builder._runtime_extent(capacity)
                     else:
-                        if sl.start is not None and sl.start < 0 and sl.stop is None:
-                            out_sym[ax] = int(-sl.start) if dim_sz >= -sl.start else int(en_val - st_val)
-                        elif sl.start is not None and sl.start < 0 and sl.stop is not None and sl.stop < 0:
-                            out_sym[ax] = max(0, int(sl.stop) - int(sl.start))
-                        elif (sl.start is None or sl.start >= 0) and sl.stop is not None and sl.stop >= 0:
-                            out_sym[ax] = max(0, int(sl.stop) - raw_start)
-                        elif raw_start == 0 and sl.stop is None:
-                            out_sym[ax] = in_sym[ax]
-                        elif raw_start > 0 and sl.stop is None:
-                            out_sym[ax] = f"({in_sym[ax]}-{raw_start})"
-                        elif raw_start == 0 and sl.stop is not None and sl.stop < 0:
-                            out_sym[ax] = f"({in_sym[ax]}-{-int(sl.stop)})"
-                        elif raw_start > 0 and sl.stop is not None and sl.stop < 0:
-                            out_sym[ax] = f"({in_sym[ax]}-{raw_start + (-int(sl.stop))})"
-                        else:
-                            out_sym[ax] = int(en_val - st_val)
+                        # Static arenas require positive capacities. Represent
+                        # an empty slice with a runtime length of zero instead.
+                        out_sym[ax] = en_val - st_val if en_val > st_val else builder._runtime_extent(0)
 
                     return builder.emit_op(
                         "slice",
@@ -2544,49 +2743,37 @@ class _TracedTensor(torch.Tensor):
                         sym_exprs=out_sym,
                     )
 
-        # Explicit dtype casts (`half`, `float`, `bfloat16`, `to(dtype=...)`)
-        if func in (torch.Tensor.half, torch.Tensor.float, torch.Tensor.bfloat16, torch.Tensor.to) and isinstance(
-            args[0], _TracedTensor
-        ):
+        # Even when a cast is a no-op on the trace input, it can specify a
+        # different dtype from the exporter's default activation precision.
+        if func in (
+            torch.Tensor.half, torch.Tensor.float, torch.Tensor.bfloat16, torch.Tensor.to,
+            torch.Tensor.long, torch.Tensor.int, torch.Tensor.byte, torch.Tensor.char,
+        ) and isinstance(args[0], _TracedTensor):
             in_t = args[0]
-            cur_dt = builder.tensors[in_t.kiri_tid]["dtype"]
-            # Determine if an explicit floating dtype cast was requested
-            req_dtype: Optional[torch.dtype] = None
-            if func is torch.Tensor.half:
-                req_dtype = torch.float16
-            elif func is torch.Tensor.float:
-                req_dtype = torch.float32
-            elif func is torch.Tensor.bfloat16:
-                req_dtype = torch.bfloat16
-            elif func is torch.Tensor.to:
-                if "dtype" in kwargs and isinstance(kwargs["dtype"], torch.dtype):
-                    req_dtype = kwargs["dtype"]
-                else:
-                    for a in args[1:]:
-                        if isinstance(a, torch.dtype):
-                            req_dtype = a
-                            break
-                        if isinstance(a, torch.Tensor):
-                            req_dtype = a.dtype
-                            break
-
-            if req_dtype is not None and req_dtype.is_floating_point:
-                target_ir = _explicit_ir_dtype(req_dtype)
-                if target_ir != cur_dt and target_ir in ("f32", "f16", "bf16"):
+            explicit = func is not torch.Tensor.to or isinstance(kwargs.get("dtype"), torch.dtype) or any(
+                isinstance(a, (torch.dtype, torch.Tensor)) for a in args[1:]
+            )
+            if explicit:
+                if raw_out.dtype not in _TORCH_TO_IR_DTYPE:
+                    raise NotImplementedError(f"Unsupported cast target {raw_out.dtype}")
+                target_ir = _explicit_ir_dtype(raw_out.dtype)
+                if target_ir != builder.tensors[in_t.kiri_tid]["dtype"]:
                     return builder.emit_op(
-                        "cast",
-                        [in_t.kiri_tid],
-                        raw_out,
-                        attrs={"to": target_ir},
-                        dtype_override=target_ir,
-                        sym_exprs=builder.get_sym_exprs(in_t.kiri_tid),
+                        "cast", [in_t.kiri_tid], raw_out, attrs={"to": target_ir},
+                        dtype_override=target_ir, sym_exprs=builder.get_sym_exprs(in_t.kiri_tid),
                     )
             return builder.wrap(raw_out, in_t.kiri_tid)
 
         # Transparent no-ops that preserve tensor identity
-        if func in (torch.Tensor.contiguous, torch.Tensor.detach) and isinstance(args[0], _TracedTensor):
+        if func in (torch.Tensor.contiguous, torch.Tensor.detach, torch.clone, torch.Tensor.clone) and isinstance(args[0], _TracedTensor):
             return builder.wrap(raw_out, args[0].kiri_tid)
 
+        # A raw tensor passed into another operation would be mistaken for a
+        # constant weight or mask and silently freeze the example input.
+        if isinstance(raw_out, torch.Tensor) or (
+            isinstance(raw_out, (tuple, list)) and any(isinstance(t, torch.Tensor) for t in raw_out)
+        ):
+            raise NotImplementedError(f"Cannot export tensor output of unsupported operation {func.__name__}")
         return raw_out
 
 
@@ -2826,7 +3013,7 @@ def _build_function_graph(
     preferred_backend: Optional[str] = None,
     weight_prefix: str = "",
     shared_weights: Optional[Dict[str, torch.Tensor]] = None,
-    shared_weight_dedup: Optional[Dict[Tuple[int, str, Tuple[int, ...]], str]] = None,
+    shared_weight_dedup: Optional[Dict[Tuple[Any, ...], str]] = None,
     shared_fwht_sign_keys: Optional[Dict[Tuple[int, int], str]] = None,
     shared_dedup_refs: Optional[List[torch.Tensor]] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, torch.Tensor]]:
@@ -2839,8 +3026,6 @@ def _build_function_graph(
             f"Unsupported preferred_backend={preferred_backend!r}; expected 'auto', 'webgpu', or 'cpu'"
         )
 
-    was_training = model.training
-    model.eval()
 
     if isinstance(example_inputs, torch.Tensor):
         in_tensors = [example_inputs]
@@ -2911,59 +3096,74 @@ def _build_function_graph(
         else:
             traced_inputs.append(builder.wrap(t_det, tid))
 
-    saved_kv_states: List[Tuple[Any, Optional[torch.Tensor], int]] = []
-    for mod in model.modules():
-        if _is_kv_cache_update(mod):
-            prev_c = getattr(mod, "_cache", None)
-            prev_p = int(getattr(mod, "_pos", 0))
-            saved_kv_states.append((mod, prev_c.clone() if prev_c is not None else None, prev_p))
+    def _make_wrapped(m: nn.Module, orig_fn: Callable[..., Any], pfx: str) -> Callable[..., Any]:
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            if builder.paused:
+                return orig_fn(*args, **kwargs)
+            traced_args = args or (kwargs.get("input", kwargs.get("x")),)
+            if isinstance(m, (nn.ReLU, nn.SiLU)) and m.inplace and isinstance(traced_args[0], _TracedTensor):
+                return builder.inplace_activation(traced_args[0], "relu" if isinstance(m, nn.ReLU) else "silu")
+            raw_args = _unwrap(args)
+            raw_kwargs = _unwrap(kwargs)
+            builder._pause_depth += 1
+            try:
+                out_raw = orig_fn(*raw_args, **raw_kwargs)
+            finally:
+                builder._pause_depth -= 1
+            return builder._emit_leaf_module(m, traced_args, kwargs, pfx, out_raw)
 
-    patched: List[Tuple[nn.Module, Callable[..., Any]]] = []
-    for mod_name, mod in model.named_modules():
-        if not _is_leaf_module(mod):
-            continue
-        prefix = mod_name or mod.__class__.__name__.lower()
-        orig_forward = mod.forward
+        return _wrapped
 
-        def _make_wrapped(m: nn.Module, orig_fn: Callable[..., Any], pfx: str) -> Callable[..., Any]:
-            def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                if builder.paused:
-                    return orig_fn(*args, **kwargs)
-                raw_args = _unwrap(args)
-                raw_kwargs = _unwrap(kwargs)
-                builder._pause_depth += 1
-                try:
-                    out_raw = orig_fn(*raw_args, **raw_kwargs)
-                finally:
-                    builder._pause_depth -= 1
-                return builder._emit_leaf_module(m, args, kwargs, pfx, out_raw)
-
-            return _wrapped
-
-        mod.forward = _make_wrapped(mod, orig_forward, prefix)  # type: ignore[method-assign]
-        patched.append((mod, orig_forward))
-
+    training_modes = [(m, m.training) for m in model.modules()]
+    saved_kv_states = []
+    patched = []
     try:
+        for mod_name, mod in model.named_modules():
+            if not _is_leaf_module(mod):
+                continue
+            if _is_kv_cache_update(mod):
+                # Trace against an empty cache. Keep the caller's storage and
+                # both ring cursors intact, including on a failed trace.
+                for attr, empty in (("_cache", None), ("_pos", 0), ("_start", 0)):
+                    if hasattr(mod, attr):
+                        saved_kv_states.append((mod, attr, getattr(mod, attr)))
+                        setattr(mod, attr, empty)
+            prefix = mod_name or mod.__class__.__name__.lower()
+            original = vars(mod).get("forward")
+            mod.forward = _make_wrapped(mod, mod.forward, prefix)  # type: ignore[method-assign]
+            patched.append((mod, original))
+
+        model.eval()
         with torch.no_grad():
             raw_outputs = model(*traced_inputs)
     finally:
         for mod, orig_forward in patched:
-            mod.forward = orig_forward  # type: ignore[method-assign]
-        for kv_mod, prev_cache, prev_pos in saved_kv_states:
-            kv_mod._cache = prev_cache
-            kv_mod._pos = prev_pos
-        if was_training:
-            model.train()
+            if orig_forward is None:
+                del mod.forward
+            else:
+                mod.forward = orig_forward  # type: ignore[method-assign]
+        for mod, attr, value in saved_kv_states:
+            setattr(mod, attr, value)
+        for module, training in training_modes:
+            module.training = training
 
-    if isinstance(raw_outputs, _TracedTensor):
-        out_list = [raw_outputs]
-    elif isinstance(raw_outputs, (tuple, list)):
-        out_list = [o for o in raw_outputs if isinstance(o, _TracedTensor)]
-    else:
-        raise RuntimeError(
-            f"export_kiri_graph expected Tensor output(s), got {type(raw_outputs).__name__}"
-        )
+    out_list = []
 
+    def collect(value: Any, path: str) -> None:
+        if isinstance(value, _TracedTensor):
+            out_list.append(value)
+        elif isinstance(value, (tuple, list)):
+            for i, item in enumerate(value):
+                collect(item, f"{path}[{i}]")
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                collect(item, f"{path}[{key!r}]")
+        else:
+            raise NotImplementedError(
+                f"Cannot export {path} ({type(value).__name__}): untraced or unsupported model output"
+            )
+
+    collect(raw_outputs, "output")
     if not out_list:
         raise RuntimeError("No traced output tensors were produced during export_kiri_graph")
 
@@ -2983,10 +3183,10 @@ def _build_function_graph(
             out_tid = cast_out.kiri_tid
         elif out_tid in builder.inputs or out_tid in builder.outputs:
             copied = builder.emit_op(
-                "scale",
+                "cast",
                 [out_tid],
                 o._raw,
-                attrs={"alpha": 1.0},
+                attrs={"to": builder.tensors[out_tid]["dtype"]},
                 out_name=out_name,
                 dtype_override=builder.tensors[out_tid]["dtype"],
                 sym_exprs=builder.get_sym_exprs(out_tid),
@@ -3050,6 +3250,89 @@ def _build_function_graph(
     return graph_doc, stats, builder.weights
 
 
+def _write_export(out_path: Path, graph, weights, extra_files=None) -> Dict[str, Path]:
+    """Validate and stage every file before publishing the graph last."""
+    root = out_path.resolve()
+    graph_name, weights_name = Path("kiri_graph.json"), Path("model.safetensors")
+    files = {graph_name, weights_name}
+    extras = {}
+    for name, data in (extra_files or {}).items():
+        rel = Path(name)
+        if (not rel.parts or rel.anchor or PureWindowsPath(name).anchor or ".." in rel.parts
+                or "\\" in str(name) or "\x00" in str(name)):
+            raise ValueError(f"Invalid extra_files path: {name!r}")
+        if not isinstance(data, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"Invalid content for {name!r}")
+        if rel in files:
+            raise ValueError(f"Duplicate or reserved extra_files path: {name!r}")
+        files.add(rel)
+        extras[rel] = data
+
+    # Check both file/directory conflicts and case-insensitive filesystems.
+    names = {p.as_posix().casefold() for p in files}
+    if len(names) != len(files):
+        raise ValueError("Duplicate or reserved output filename")
+    for rel in files:
+        path = root / rel
+        path.resolve().relative_to(root)
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"Invalid output file: {rel}")
+        for parent in rel.parents:
+            directory = root / parent
+            if (parent.as_posix().casefold() in names or directory.is_symlink()
+                    or (directory.exists() and not directory.is_dir())):
+                raise ValueError(f"Invalid output directory: {parent}")
+
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root if root.exists() else root.parent) as tmp:
+        staging = Path(tmp) / "new"
+        staging.mkdir()
+        (staging / graph_name).write_text(json.dumps(graph, indent=2) + "\n", encoding="utf-8")
+        # Different contiguous views can overlap even after deduplicating
+        # identical weights. Safetensors needs disjoint byte ranges.
+        storage_end = 0
+        weights = dict(weights)
+        for key, tensor in sorted(weights.items(), key=lambda item: item[1].data_ptr()):
+            if tensor.data_ptr() < storage_end:
+                weights[key] = tensor.clone()
+            else:
+                storage_end = tensor.data_ptr() + tensor.nbytes
+        save_file(weights, str(staging / weights_name))
+        for rel, data in extras.items():
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data.encode("utf-8") if isinstance(data, str) else bytes(data))
+
+        if not root.exists():
+            staging.replace(root)
+        else:
+            # Preserve unrelated files in an existing directory. Keep a backup
+            # for every replacement until even the final graph rename succeeds.
+            replaced = []
+            created = []
+            try:
+                for rel in [*extras, weights_name, graph_name]:
+                    target = root / rel
+                    for parent in reversed(rel.parents):
+                        directory = root / parent
+                        if not directory.exists():
+                            directory.mkdir()
+                            created.append(directory)
+                    old = target.replace(Path(tmp) / f"old-{len(replaced)}") if target.exists() else None
+                    replaced.append((target, old))
+                    (staging / rel).replace(target)
+            except BaseException:
+                for target, old in reversed(replaced):
+                    if old is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        old.replace(target)
+                for directory in reversed(created):
+                    directory.rmdir()
+                raise
+    return {str(name): root / name for name in (extra_files or {})}
+
+
 def export_kiri_graph(
     model: nn.Module,
     example_inputs: Union[torch.Tensor, Sequence[torch.Tensor]],
@@ -3087,7 +3370,6 @@ def export_kiri_graph(
       `activation_dtype`, `max_dims`, and `graph`.
     """
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
 
     graph_doc, stats, weights = _build_function_graph(
         model,
@@ -3105,8 +3387,7 @@ def export_kiri_graph(
     graph_path = out_path / "kiri_graph.json"
     weights_path = out_path / "model.safetensors"
 
-    graph_path.write_text(json.dumps(graph_doc, indent=2) + "\n", encoding="utf-8")
-    save_file(weights, str(weights_path))
+    _write_export(out_path, graph_doc, weights)
 
     return {
         "graph_path": graph_path,
@@ -3165,10 +3446,9 @@ def export_kiri_bundle(
         )
 
     out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
 
     shared_weights: Dict[str, torch.Tensor] = {}
-    shared_weight_dedup: Dict[Tuple[int, str, Tuple[int, ...]], str] = {}
+    shared_weight_dedup: Dict[Tuple[Any, ...], str] = {}
     shared_fwht_sign_keys: Dict[Tuple[int, int], str] = {}
     shared_dedup_refs: List[torch.Tensor] = []
 
@@ -3233,22 +3513,7 @@ def export_kiri_bundle(
     graph_path = out_path / "kiri_graph.json"
     weights_path = out_path / "model.safetensors"
 
-    graph_path.write_text(json.dumps(bundle_doc, indent=2) + "\n", encoding="utf-8")
-    save_file(final_weights, str(weights_path))
-
-    written_extra: Dict[str, Path] = {}
-    if extra_files:
-        root_resolved = out_path.resolve()
-        for rel_name, content in extra_files.items():
-            target = (out_path / str(rel_name)).resolve()
-            if not str(target).startswith(str(root_resolved)):
-                raise ValueError(f"extra_files path escapes out_dir: {rel_name!r}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(content, (bytes, bytearray, memoryview)):
-                target.write_bytes(bytes(content))
-            else:
-                target.write_text(str(content), encoding="utf-8")
-            written_extra[str(rel_name)] = target
+    written_extra = _write_export(out_path, bundle_doc, final_weights, extra_files)
 
     result: Dict[str, Any] = {
         "graph_path": graph_path,

@@ -267,6 +267,9 @@ def test_compiled_and_structural_layers():
         out2 = licm(x)
     assert torch.equal(out1, out2)
     assert torch.allclose(out1, lin(x), atol=1e-6)
+    with torch.inference_mode():
+        lin.weight.mul_(2)
+        torch.testing.assert_close(licm(x), lin(x))
 
     # SubBlockBypass & ResidualBypassBlock
     sb_zero = SubBlockBypass(mode="zero", dim=64)
@@ -294,7 +297,7 @@ def test_checkpoint_load_and_inspect_standalone():
             return self.fc2(F.silu(self.fc1(self.emb(ids))))
 
     model = TinyBlock().eval()
-    model.emb = QuantizedEmbedding.from_embedding(model.emb)
+    model.emb = QuantizedEmbedding.from_embedding(model.emb, bits=4, group_size=16)
     model.fc1 = _make_seed_vq_linear(64, 64, mode="e8_2p0", use_fwht=True, fwht_block_size=64, seed=31)
     model.fc2 = _make_quant_linear(64, 32, bits=4, group_size=32, symmetric=True, seed=32)
 
@@ -310,7 +313,7 @@ def test_checkpoint_load_and_inspect_standalone():
             "model_class": "TinyBlock",
             "shards": ["model.safetensors"],
             "modules": {
-                "emb": {"type": "QuantizedEmbedding", "num_embeddings": 32, "embedding_dim": 64, "padding_idx": None},
+                "emb": {"type": "QuantizedEmbedding", "num_embeddings": 32, "embedding_dim": 64, "bits": 4, "group_size": 16},
                 "fc1": {
                     "type": "SeedVQLinear",
                     "in_features": 64,
@@ -480,14 +483,15 @@ def test_export_lrq_licm_conv1d_embedding_native_parity():
     torch.manual_seed(99)
 
     # 1. QuantizedEmbedding exact FP32 dequant parity with C++ OpKind::Embedding
-    qemb = QuantizedEmbedding.from_embedding(nn.Embedding(32, 64)).eval()
+    qemb = QuantizedEmbedding.from_embedding(nn.Embedding(32, 64), group_size=16).eval()
     ids = torch.tensor([[1, 7, 15, 2, 29]], dtype=torch.long)
     with tempfile.TemporaryDirectory() as td:
         export_kiri_graph(nn.Sequential(qemb), ids, td, name="qemb_ir")
         if NativeSession.is_available():
             with NativeSession.load(td) as sess:
                 out_q = sess.run({"input_0": ids}, as_torch=True)["output_0"]
-                ref_f32 = F.embedding(ids, qemb.dequantize_weight(torch.float32))
+                ref_f32 = qemb(ids)
+                torch.testing.assert_close(ref_f32, F.embedding(ids, qemb.dequantize_weight()))
                 assert float((out_q - ref_f32).abs().max().item()) < 1e-6
                 assert sess.arena_stats()["run_alloc_count"] == 0
 
@@ -524,16 +528,16 @@ def test_export_lrq_licm_conv1d_embedding_native_parity():
                 out = sess.run({"input_0": ids}, as_torch=True)
                 stats = sess.arena_stats()
                 assert stats["run_alloc_count"] == 0
-                max_diff = float((out["output_0"] - y_torch).abs().max().item())
-                assert max_diff < 1e-4, f"CompositeIRModel max_diff={max_diff}"
+                torch.testing.assert_close(out["output_0"], y_torch, atol=1e-4, rtol=1e-5)
 
 
 def test_kernel_status_reports_dict():
     st = kernel_status()
     assert isinstance(st, dict)
-    for k in ("enabled", "cpu", "cuda", "metal", "blas", "native_lib"):
+    for k in ("enabled", "cpu", "cuda", "metal", "blas", "avx2", "cpu_features", "native_lib"):
         assert k in st, f"Missing key {k!r} in kernel_status(): {st}"
     assert st["cpu"] is True
+    assert st["blas"] == ("cblas" in st["cpu_features"])
     assert st["native_lib"] is not None
     if torch.backends.mps.is_available():
         assert st["metal"] is True

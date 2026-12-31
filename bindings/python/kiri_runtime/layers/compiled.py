@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ._cache import autocast_enabled, versions
+
 
 _BASIS_TLS = threading.local()
 
@@ -244,9 +246,11 @@ class SharedBasisLinear(nn.Module):
 
     def _project_input_cached(self, x: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         tls = _get_basis_tls()
-        if not tls.enabled or _is_tracing_or_exporting() or torch.is_grad_enabled():
+        if not tls.enabled or _is_tracing_or_exporting() or torch.is_grad_enabled() or autocast_enabled(x):
             return F.linear(x.to(b.dtype), b)
-        ver = int(getattr(x, "_version", 0))
+        ver = versions((x, self.basis_table.basis))
+        if ver is None:
+            return F.linear(x.to(b.dtype), b)
         key = (id(self.basis_table), id(x), b.dtype)
         hit = tls.cache.get(key)
         if hit is not None:
@@ -309,7 +313,9 @@ class LICMCachedLinear(nn.Module):
         self._kiri_source_pe_path: Optional[str] = None
         self._precomputed_table: Optional[torch.Tensor] = None
         self._source_pe_ref: Optional[torch.Tensor] = None
-        self._last_key: Optional[Tuple[torch.Tensor, int]] = None
+        self._table_version: Optional[int] = None
+        self._last_key: Optional[Tuple[torch.Tensor, Tuple, int]] = None
+        self._dependencies: Optional[Tuple] = None
         self._last_out: Optional[torch.Tensor] = None
 
     @property
@@ -330,9 +336,16 @@ class LICMCachedLinear(nn.Module):
     @torch.no_grad()
     def bind_source_table(self, source_pe: torch.Tensor, eager: bool = False) -> None:
         self._source_pe_ref = source_pe
-        self._precomputed_table = None
-        if eager:
+        self.invalidate_cache()
+        self._dependencies = self._dependency_key()
+        if eager and not autocast_enabled(source_pe):
             self._materialize_table(source_pe.device, source_pe.dtype)
+
+    def _dependency_key(self) -> Optional[Tuple]:
+        params = (*self.inner.parameters(), *self.inner.buffers())
+        if self._source_pe_ref is not None:
+            params += (self._source_pe_ref,)
+        return versions(params)
 
     @torch.no_grad()
     def _materialize_table(self, device: torch.device, dtype: torch.dtype) -> Optional[torch.Tensor]:
@@ -347,37 +360,49 @@ class LICMCachedLinear(nn.Module):
             pe_sub = pe
         w = getattr(self.inner, "weight", None)
         pe_in = pe_sub.to(w.dtype) if (isinstance(w, torch.Tensor) and w.is_floating_point() and w.dtype != pe_sub.dtype) else pe_sub
-        self._precomputed_table = self.inner(pe_in).to(dtype).contiguous()
-        return self._precomputed_table
+        table = self.inner(pe_in).to(dtype).contiguous()
+        # A caller may update a returned slice in-place, mutating the table.
+        if not table.is_inference():
+            self._precomputed_table = table
+            self._table_version = table._version
+        return table
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if _is_tracing_or_exporting() or torch.is_grad_enabled():
+        if _is_tracing_or_exporting() or torch.is_grad_enabled() or autocast_enabled(x):
+            return self.inner(x)
+
+        deps = self._dependency_key()
+        if deps is None or deps != self._dependencies:
+            self.invalidate_cache()
+            self._dependencies = deps
+        if deps is None or x.is_inference():
             return self.inner(x)
 
         if self.table_mode == "rel_pos" and self._source_pe_ref is not None and x.ndim == 3 and x.shape[0] == 1:
             pos_len = int(x.shape[1])
             if pos_len % 2 == 1:
                 tbl = self._precomputed_table
-                if tbl is None or tbl.device != x.device or tbl.dtype != x.dtype:
+                if tbl is None or tbl._version != self._table_version or tbl.device != x.device or tbl.dtype != x.dtype:
                     tbl = self._materialize_table(x.device, x.dtype)
                 if tbl is not None and pos_len <= tbl.shape[1]:
                     mid = tbl.shape[1] // 2
                     half = pos_len // 2
                     return tbl[:, mid - half : mid + half + 1, :]
 
-        ver = int(getattr(x, "_version", 0))
+        ver = versions((x,))
         if (
             self._last_key is not None
             and self._last_key[0] is x
             and self._last_key[1] == ver
             and self._last_out is not None
             and self._last_out.device == x.device
+            and self._last_key[2] == self._last_out._version
         ):
             return self._last_out
 
         out = self.inner(x)
-        if self.table_mode == "identity":
-            self._last_key = (x, ver)
+        if self.table_mode == "identity" and ver is not None and not out.is_inference():
+            self._last_key = (x, ver, out._version)
             self._last_out = out
         return out
 

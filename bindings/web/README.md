@@ -7,8 +7,8 @@ Browser-native ES module inference runtime for **KIRI-family quantized models**,
 - **Pure Browser ES Modules**: Zero Node.js or Deno dependencies — uses standard Web APIs (`fetch`, `WebAssembly`, `navigator.gpu`).
 - **Automatic Backend Selection**: Runs on WebGPU when available (using Core WGSL with no optional GPU extensions required), falling back transparently to the freestanding C++20 `WASM32+SIMD128` binary (`dist/kiri_runtime.wasm`).
 - **Single-Graph & Multi-Function Bundles**: Supports single-function graphs via `KiriWebSession` and multi-function v2 bundles via `KiriBundleSession`.
-- **Static-Arena Execution**: Pre-plans activation memory once on load with zero per-step heap allocations during `run()`.
-- **TypeScript Definitions Included**: Full `.d.ts` declarations for root, `./bundle`, `./wasm`, and `./webgpu` entry points.
+- **Static arena**. Sessions reserve activation memory at load time. Functions on the same backend share immutable weights.
+- **TypeScript Definitions Included**: Full `.d.ts` declarations for root, `./graph`, `./bundle`, `./wasm`, and `./webgpu` entry points.
 
 ## Quick Start
 
@@ -40,6 +40,14 @@ const bundle = await KiriBundleSession.load(bundleJson, weightsBuf, { backend: "
 const outputs = await bundle.runPipeline({ x: { data: inputFloat32, shape: [1, 4] } });
 bundle.destroy();
 ```
+
+## Transfers and state
+
+Use `await session.run({ outputs: ["logits"], lastStepOutputs: ["logits"] })` to read only the final row. The same options work as the third argument to `bundle.call`. The default reads all outputs. `arenaStats().readback_bytes` counts GPU-to-CPU transfer bytes including alignment. `run_alloc_count` counts WASM allocator calls or WebGPU buffer allocations and excludes JavaScript objects.
+
+For autoregressive pipelines, `lastLogitsOnly: true` returns the final logits vector. Compatible `state_pairs` stay on the same GPU by default. Use `gpuState: false` for host transfer. `reset: false` continues from the consumed token position. Call `resetState()` to discard a sequence or recover after a failed state update.
+
+Await each run before changing inputs or starting another run on the same session. Set `strictBackend: true` with an explicit backend to reject unsupported graphs. A supplied runtime remains owned by the caller.
 
 ## License
 

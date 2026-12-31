@@ -532,8 +532,12 @@ class QuantizedEmbedding(nn.Module):
         bits: int = 8,
         group_size: Optional[int] = None,
         qweight_packed: Optional[torch.Tensor] = None,
+        output_dtype: torch.dtype = torch.float32,
     ) -> None:
         super().__init__()
+        if not output_dtype.is_floating_point:
+            raise ValueError("Embedding output_dtype must be floating point")
+        self.output_dtype = output_dtype
         self.num_embeddings = int(num_embeddings)
         self.embedding_dim = int(embedding_dim)
         self.padding_idx = padding_idx
@@ -644,6 +648,7 @@ class QuantizedEmbedding(nn.Module):
                 scales=scales,
                 bits=8,
                 group_size=g,
+                output_dtype=emb.weight.dtype,
             )
 
         g = 128 if group_size is None else int(group_size)
@@ -667,9 +672,14 @@ class QuantizedEmbedding(nn.Module):
             scales=scales,
             bits=4,
             group_size=g,
+            output_dtype=emb.weight.dtype,
         )
 
     def _apply(self, fn, recurse=True):
+        # Preserve quantization storage while following .half(), .float()
+        # and device moves for the logical embedding values.
+        probe = fn(torch.empty(0, dtype=self.output_dtype, device=self.scales.device))
+        self.output_dtype = probe.dtype
         saved_bufs = {
             k: v
             for k, v in self._buffers.items()
@@ -681,7 +691,6 @@ class QuantizedEmbedding(nn.Module):
             res = super()._apply(fn, recurse=recurse)
         finally:
             for k, orig_buf in saved_bufs.items():
-                probe = fn(torch.empty((1,), dtype=torch.float32, device=orig_buf.device))
                 if probe.device != orig_buf.device:
                     self._buffers[k] = orig_buf.to(device=probe.device).contiguous()
                 else:
@@ -689,7 +698,7 @@ class QuantizedEmbedding(nn.Module):
         return res
 
     def dequantize_weight(self, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
-        out_dt = dtype if dtype is not None else torch.float32
+        out_dt = dtype if dtype is not None else self.output_dtype
         if self.bits == 4:
             q = unpack_int4(self.qweight_packed, self.embedding_dim, symmetric=True).to(torch.float32)
         else:
@@ -698,7 +707,7 @@ class QuantizedEmbedding(nn.Module):
         return (q * s).to(out_dt)
 
     def lookup_one(self, idx: int, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
-        out_dt = dtype if dtype is not None else torch.float32
+        out_dt = dtype if dtype is not None else self.output_dtype
         if self.bits == 4:
             q = unpack_int4(self.qweight_packed[idx : idx + 1], self.embedding_dim, symmetric=True)[0].to(torch.float32)
         else:
@@ -708,21 +717,16 @@ class QuantizedEmbedding(nn.Module):
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         if self.bits == 8:
-            qw_rows = F.embedding(input_ids, self.qweight)
-            sc_rows = F.embedding(input_ids, self.scales)
-            if sc_rows.shape[-1] == 1:
-                return qw_rows * sc_rows
-            sc_exp = sc_rows.repeat_interleave(self.group_size, dim=-1)[..., : self.embedding_dim]
-            return qw_rows * sc_exp
-        packed_rows = F.embedding(input_ids, self.qweight_packed)
-        low = (packed_rows & 0x0F).to(torch.int8) - 8
-        high = ((packed_rows >> 4) & 0x0F).to(torch.int8) - 8
-        q_rows = torch.stack((low, high), dim=-1).reshape(*input_ids.shape, -1)[..., : self.embedding_dim]
-        sc_rows = F.embedding(input_ids, self.scales)
-        if sc_rows.shape[-1] == 1:
-            return q_rows.to(torch.float32) * sc_rows.to(torch.float32)
-        sc_exp = sc_rows.repeat_interleave(self.group_size, dim=-1)[..., : self.embedding_dim]
-        return q_rows.to(torch.float32) * sc_exp.to(torch.float32)
+            rows = F.embedding(input_ids, self.qweight)
+        else:
+            packed = F.embedding(input_ids, self.qweight_packed)
+            lo = (packed & 0x0F).to(torch.int8) - 8
+            hi = (packed >> 4).to(torch.int8) - 8
+            rows = torch.stack((lo, hi), dim=-1).flatten(-2)[..., : self.embedding_dim]
+        scales = F.embedding(input_ids, self.scales)
+        if scales.shape[-1] != 1:
+            scales = scales.repeat_interleave(self.group_size, dim=-1)[..., : self.embedding_dim]
+        return (rows.float() * scales.float()).to(self.output_dtype)
 
     def physical_bytes(self) -> int:
         total = 0

@@ -9,7 +9,38 @@
 import { KIRI_DT, KIRI_U_MODE, loadKiriWasm } from "./wasm_runtime.mjs";
 import { loadKiriWebGPU } from "./webgpu_runtime.mjs";
 
+import { f32ToF16Bits, f32ToBF16Bits } from "./graph_session.mjs";
+
 export { KIRI_DT, KIRI_U_MODE };
+
+function option(opts, primary, alias, fallback) {
+  if (opts[primary] != null && opts[alias] != null && opts[primary] !== opts[alias]) {
+    throw new TypeError(`Conflicting ${primary} and ${alias} arguments`);
+  }
+  return opts[primary] ?? opts[alias] ?? fallback;
+}
+
+function normalizeOptions(name, opts) {
+  const xDtype = opts.xDtype ?? KIRI_DT.F32;
+  const args = { ...opts, xDtype };
+  for (const key of ["sDtype", "bDtype", "zDtype"]) {
+    if (args[key] == null || args[key] === KIRI_DT.NONE) args[key] = xDtype;
+  }
+  if (name === "w4Linear" || name === "w8Linear") {
+    const alias = name === "w4Linear" ? "qweightPacked" : "qweight";
+    args.qw = args[alias] = option(opts, "qw", alias);
+    if (!args.qw) throw new TypeError("Missing quantized weights (qw)");
+    args.groupSize = opts.groupSize || opts.K;
+  } else if (name === "fwhtBlock") {
+    args.nHead = opts.nHead ?? opts.strideIn;
+    args.strideIn = opts.strideIn ?? args.nHead;
+    args.strideOut = opts.strideOut ?? args.strideIn;
+    args.blockSize = opts.blockSize ?? 128;
+  } else {
+    args.k = args.kLevel = option(opts, "k", "kLevel", 4);
+  }
+  return args;
+}
 
 export class KiriWebRuntime {
   /**
@@ -46,45 +77,26 @@ export class KiriWebRuntime {
     throw new Error(`Unknown KIRI web backend: ${name}`);
   }
 
-  async e8Linear(opts) {
-    if (this.backend === "webgpu" && this.webgpu) {
-      return this.webgpu.e8Linear(opts);
-    }
-    if (!this.wasm) throw new Error("No KIRI backend loaded");
-    return this.wasm.e8Linear(opts);
+  async _call(name, opts) {
+    const args = normalizeOptions(name, opts);
+    const runtime = this[this.backend];
+    if (!runtime) throw new Error("No KIRI backend loaded");
+    const result = await runtime[name](args);
+    if (runtime === this.wasm) return result;
+
+    // GPU kernels accumulate into F32. The public result follows xDtype on
+    // both backends, including the byte-oriented rawOutput form.
+    let out = result;
+    if (args.xDtype === KIRI_DT.F16) out = Uint16Array.from(result, f32ToF16Bits);
+    if (args.xDtype === KIRI_DT.BF16) out = Uint16Array.from(result, f32ToBF16Bits);
+    return args.rawOutput ? new Uint8Array(out.buffer, out.byteOffset, out.byteLength) : out;
   }
 
-  async fwhtE8Linear(opts) {
-    if (this.backend === "webgpu" && this.webgpu) {
-      return this.webgpu.fwhtE8Linear(opts);
-    }
-    if (!this.wasm) throw new Error("No KIRI backend loaded");
-    return this.wasm.fwhtE8Linear(opts);
-  }
-
-  async w4Linear(opts) {
-    if (this.backend === "webgpu" && this.webgpu) {
-      return this.webgpu.w4Linear(opts);
-    }
-    if (!this.wasm) throw new Error("No KIRI backend loaded");
-    return this.wasm.w4Linear(opts);
-  }
-
-  async w8Linear(opts) {
-    if (this.backend === "webgpu" && this.webgpu) {
-      return this.webgpu.w8Linear(opts);
-    }
-    if (!this.wasm) throw new Error("No KIRI backend loaded");
-    return this.wasm.w8Linear(opts);
-  }
-
-  async fwhtBlock(opts) {
-    if (this.backend === "webgpu" && this.webgpu) {
-      return this.webgpu.fwhtBlock(opts);
-    }
-    if (!this.wasm) throw new Error("No KIRI backend loaded");
-    return this.wasm.fwhtBlock(opts);
-  }
+  e8Linear(opts) { return this._call("e8Linear", opts); }
+  fwhtE8Linear(opts) { return this._call("fwhtE8Linear", opts); }
+  w4Linear(opts) { return this._call("w4Linear", opts); }
+  w8Linear(opts) { return this._call("w8Linear", opts); }
+  fwhtBlock(opts) { return this._call("fwhtBlock", opts); }
 
   destroy() {
     if (this.webgpu && typeof this.webgpu.destroy === "function") {

@@ -178,54 +178,42 @@ class LengthRegulate(nn.Module):
 
     Expands `[B, T_in, D]` (or `[T_in, D]`) encoder frames according to `[B, T_in]`
     (or `[T_in]`) durations into `[B, T_out, D]` (or `[T_out, D]`). When `max_len`
-    is provided, sizes the exported static arena buffer to `max_len` (and pads or
-    truncates in PyTorch when `pad_to_max_len=True`).
+    is provided, it caps the sequence length. `pad_to_max_len=True` also
+    zero-pads shorter outputs to that length.
     """
 
     def __init__(self, *, max_len: Optional[int] = None, pad_to_max_len: bool = False) -> None:
         super().__init__()
         self.max_len = int(max_len) if max_len is not None else None
+        if self.max_len is not None and not 0 <= self.max_len <= 2**31 - 1:
+            raise ValueError("max_len must be a non-negative 32-bit length")
         self.pad_to_max_len = bool(pad_to_max_len)
 
     def forward(self, x: torch.Tensor, durations: torch.Tensor) -> torch.Tensor:
-        if x.ndim == 2:
-            if durations.ndim != 1 or int(durations.shape[0]) != int(x.shape[0]):
-                raise ValueError(
-                    f"LengthRegulate durations shape {tuple(durations.shape)} must match [T]={int(x.shape[0])}"
-                )
-            dur_int = torch.round(durations).to(torch.int64).clamp(min=0)
-            seq = torch.repeat_interleave(x, dur_int, dim=0)
-            if self.max_len is not None:
-                if self.pad_to_max_len:
-                    out = x.new_zeros((self.max_len, int(x.shape[1])))
-                    take = min(int(seq.shape[0]), self.max_len)
-                    if take > 0:
-                        out[:take] = seq[:take]
-                    return out
-                if int(seq.shape[0]) > self.max_len:
-                    return seq[: self.max_len]
-            return seq
-
-        if x.ndim != 3:
-            raise ValueError(f"LengthRegulate expects 3D [B, T, D] or 2D [T, D] input, got shape {tuple(x.shape)}")
-        if durations.ndim != 2 or tuple(durations.shape) != tuple(x.shape[:2]):
-            raise ValueError(
-                f"LengthRegulate durations shape {tuple(durations.shape)} must match [B, T]={tuple(x.shape[:2])}"
-            )
-        bsz, _t_in, dim = int(x.shape[0]), int(x.shape[1]), int(x.shape[2])
-        dur_int = torch.round(durations).to(torch.int64).clamp(min=0)
-        expanded = [torch.repeat_interleave(x[b], dur_int[b], dim=0) for b in range(bsz)]
-        cur_max = max((int(e.shape[0]) for e in expanded), default=0)
+        if x.ndim not in (2, 3) or tuple(durations.shape) != tuple(x.shape[:-1]):
+            raise ValueError("LengthRegulate expects [T,D] or [B,T,D] with a duration per input frame")
+        # Cap the prefix sums before allocating, including a partially
+        # repeated final frame. Limiting only the output can exhaust memory.
+        counts = durations.round() if durations.is_floating_point() else durations
+        counts = counts.clamp(min=0, max=self.max_len).to(torch.int64)
         if self.max_len is not None:
-            target_len = self.max_len if self.pad_to_max_len else min(cur_max, self.max_len)
+            ends = counts.cumsum(-1).clamp(max=self.max_len)
+            counts = torch.diff(ends, dim=-1, prepend=torch.zeros_like(ends[..., :1]))
+
+        single = x.ndim == 2
+        values = x.unsqueeze(0) if single else x
+        counts = counts.unsqueeze(0) if single else counts
+        sequences = [torch.repeat_interleave(row, count, dim=0) for row, count in zip(values, counts)]
+        if self.max_len is not None and self.pad_to_max_len:
+            length = self.max_len
         else:
-            target_len = cur_max
-        out = x.new_zeros((bsz, target_len, dim))
-        for b, seq in enumerate(expanded):
-            take = min(int(seq.shape[0]), target_len)
-            if take > 0:
-                out[b, :take] = seq[:take]
-        return out
+            length = max((seq.shape[0] for seq in sequences), default=0)
+        if single and sequences[0].shape[0] == length:
+            return sequences[0]
+        out = x.new_zeros((values.shape[0], length, x.shape[-1]))
+        for b, seq in enumerate(sequences):
+            out[b, :seq.shape[0]] = seq
+        return out[0] if single else out
 
 
 class KVCacheUpdate(nn.Module):
@@ -254,11 +242,12 @@ class KVCacheUpdate(nn.Module):
         self.ring = bool(ring)
         self._cache: Optional[torch.Tensor] = None
         self._pos: int = 0
+        self._start: int = 0
 
     def reset_state(self) -> None:
         """Reset cached frames and write cursor to 0."""
         self._cache = None
-        self._pos = 0
+        self._pos = self._start = 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         ax = self.axis % x.ndim
@@ -272,34 +261,31 @@ class KVCacheUpdate(nn.Module):
             or self._cache.dtype != x.dtype
         ):
             self._cache = x.new_zeros(cache_shape)
+            self._pos = self._start = 0
 
-        if self._pos + t_new <= self.max_len:
-            idx = [slice(None)] * x.ndim
-            idx[ax] = slice(self._pos, self._pos + t_new)
-            self._cache[tuple(idx)] = x
-            self._pos += t_new
-            return self._cache.narrow(ax, 0, self._pos).clone()
-
-        if not self.ring:
+        if not self.ring and self._pos + t_new > self.max_len:
             raise ValueError(
                 f"KVCacheUpdate overflow: cur_len={self._pos} + t_new={t_new} > max_len={self.max_len}"
             )
-
         if t_new >= self.max_len:
             self._cache.copy_(x.narrow(ax, t_new - self.max_len, self.max_len))
-            self._pos = self.max_len
-            return self._cache.clone()
+            self._pos, self._start = self.max_len, 0
+        else:
+            pos = (self._start + self._pos) % self.max_len
+            first = min(t_new, self.max_len - pos)
+            self._cache.narrow(ax, pos, first).copy_(x.narrow(ax, 0, first))
+            if first < t_new:
+                self._cache.narrow(ax, 0, t_new - first).copy_(x.narrow(ax, first, t_new - first))
+            self._pos = min(self.max_len, self._pos + t_new)
+            if self._pos == self.max_len:
+                self._start = (pos + t_new) % self.max_len
 
-        keep = self.max_len - t_new
-        prev_tail = self._cache.narrow(ax, self._pos - keep, keep).clone()
-        idx_head = [slice(None)] * x.ndim
-        idx_head[ax] = slice(0, keep)
-        self._cache[tuple(idx_head)] = prev_tail
-        idx_tail = [slice(None)] * x.ndim
-        idx_tail[ax] = slice(keep, self.max_len)
-        self._cache[tuple(idx_tail)] = x
-        self._pos = self.max_len
-        return self._cache.clone()
+        if not self._start:
+            return self._cache.narrow(ax, 0, self._pos).clone()
+        return torch.cat((
+            self._cache.narrow(ax, self._start, self.max_len - self._start),
+            self._cache.narrow(ax, 0, self._start),
+        ), dim=ax)
 
 
 __all__ = [

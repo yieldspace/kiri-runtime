@@ -12,7 +12,7 @@ Optional environment variables:
 
 - `KIRI_RUNTIME_LIB_DIR`: Path to a directory containing a prebuilt `libkiri_runtime.a` / `kiri_runtime.lib`.
 - `KIRI_FORCE_BUILD_FROM_SOURCE=1`: Always compile the C++20 core from source.
-- `KIRI_ENABLE_AVX2=1`: Enable AVX2/FMA/F16C instructions on `x86_64` (disabled by default for portable distribution binaries).
+- On `x86_64`, `KIRI_ENABLE_AVX2=auto` checks AVX2, FMA and F16C support at runtime. This is the default unless the Cargo target already requires all three features. Use `1` to require them or `0` to disable the specialized kernels.
 - `CXX`: Override the C++ compiler binary on Unix platforms.
 
 ## License

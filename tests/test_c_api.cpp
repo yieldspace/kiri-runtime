@@ -18,6 +18,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include <thread>
 
 // =========================================================================
 // Global Allocation Tracker (Proves ZERO C++ Heap Allocations in run())
@@ -660,7 +661,7 @@ static void test_end_to_end_graph_ir() {
         // Snapshot Run #1 output, run #2 & #3 WITHOUT re-setting input, verify bit-exact identical output & 0 allocs!
         std::vector<float> run1_copy(out_ptr, out_ptr + M * D);
 
-        for (int rep = 2; rep <= 3; ++rep) {
+        auto repeat = [&] {
             g_tracked_alloc_count = 0;
             g_track_allocs = true;
             rc = kiri_session_run(sess);
@@ -669,7 +670,9 @@ static void test_end_to_end_graph_ir() {
             CHECK(g_tracked_alloc_count == 0, "repeated run had heap allocations");
             CHECK(std::memcmp(out_ptr, run1_copy.data(), M * D * sizeof(float)) == 0,
                   "repeated kiri_session_run output is not bit-exact identical!");
-        }
+        };
+        std::thread(repeat).join();  // Scratch must follow the session to a new thread.
+        repeat();
     };
 
     // Mode 1: In-memory zero-copy

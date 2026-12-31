@@ -54,6 +54,23 @@ class BaseWeightVault:
         return m, sites
 
 
+def _stats_key(value: Any):
+    if isinstance(value, torch.Tensor):
+        # The reference prevents object ID reuse. Unsupported mutations (e.g.
+        # writes through a NumPy alias) can be signalled via invalidate().
+        if value.is_inference():
+            return object()
+        return (torch.Tensor, id(value), value._version, value)
+    if isinstance(value, dict):
+        return (dict, frozenset((k, _stats_key(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return (type(value), tuple(_stats_key(v) for v in value))
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return (type(value), value)
+    # Opaque mutable statistics have no reliable version. Refit on use.
+    return object()
+
+
 class CartridgeRuntime:
     """Thread-safe LRU hot-swapping runtime for pre-carved checkpoints or cartridge objects."""
 
@@ -63,14 +80,17 @@ class CartridgeRuntime:
         *,
         cache_size: int = 4,
         apply_quantization: bool = False,
-        device: str | torch.device = "cpu",
+        device: str | torch.device | None = None,
         dtype: Optional[torch.dtype] = None,
     ) -> None:
         self.vault = vault
         self.cache_size = max(1, int(cache_size))
         self.apply_quantization = apply_quantization
-        self.device = torch.device(vault.device if vault is not None else device)
-        self.dtype = vault.dtype if vault is not None else dtype
+        if vault is not None:
+            device = vault.device if device is None else device
+            dtype = vault.dtype if dtype is None else dtype
+        self.device = torch.device("cpu" if device is None else device)
+        self.dtype = dtype
         self._lock = threading.RLock()
         self._registry: Dict[str, Any] = {}
         self._revisions: Dict[str, int] = {}
@@ -95,16 +115,14 @@ class CartridgeRuntime:
     ) -> tuple:
         rev = self._revisions.get(name, 0)
         effective_mode = "exact" if (mode == "exact" or (mode == "auto" and stats is not None)) else "fast"
-        if effective_mode == "exact" and stats is not None:
-            stats_id: object = (id(stats), tuple(sorted((k, id(v)) for k, v in stats.items())))
-        else:
-            stats_id = None
+        stats_key = _stats_key(stats) if stats is not None else None
         return (
             name,
             rev,
             effective_mode,
-            stats_id,
+            stats_key,
             float(damping_alpha),
+            self.apply_quantization,
             str(self.device),
             str(self.dtype),
         )
@@ -120,7 +138,10 @@ class CartridgeRuntime:
 
     def register(self, cartridge: Any, *, name: Optional[str] = None) -> None:
         """Register a cartridge object, a checkpoint directory `Path`, or a `Callable[[], nn.Module]`."""
-        cname = str(name or getattr(cartridge, "name", "") or (cartridge.name if isinstance(cartridge, Path) else ""))
+        cname = str(name or getattr(cartridge, "name", ""))
+        if isinstance(cartridge, Path):
+            self.register_checkpoint_dir(cname, cartridge)
+            return
         if not cname:
             raise ValueError("Cartridge must provide a non-empty name")
         with self._lock:
@@ -139,6 +160,14 @@ class CartridgeRuntime:
         if not (p / STRUCTURE_FILENAME).exists():
             raise FileNotFoundError(f"Missing {STRUCTURE_FILENAME} in {p}")
         self.register((p, model_fn), name=name)
+
+    def invalidate(self, name: str) -> None:
+        """Discard cached variants after external changes to a cartridge or its statistics."""
+        with self._lock:
+            if name not in self._registry:
+                raise KeyError(name)
+            self._revisions[name] += 1
+            self._evict_name_locked(name)
 
     def list_cartridges(self) -> list[str]:
         with self._lock:
@@ -169,7 +198,7 @@ class CartridgeRuntime:
                 ckpt_path, model_fn = entry
                 m = load(ckpt_path, device=self.device, dtype=self.dtype, model_fn=model_fn)
             elif callable(entry):
-                m = entry().to(self.device).eval()
+                m = entry().to(device=self.device, dtype=self.dtype).eval()
             elif hasattr(entry, "apply_to_model"):
                 if self.vault is None:
                     raise RuntimeError("CartridgeRuntime requires a BaseWeightVault to apply cartridge recipes")
@@ -183,7 +212,7 @@ class CartridgeRuntime:
                     damping_alpha=damping_alpha,
                     device=self.device,
                 )
-                m.to(self.device).eval()
+                m.to(device=self.device, dtype=self.dtype).eval()
             else:
                 raise TypeError(f"Unsupported cartridge entry type for '{name}': {type(entry).__name__}")
 
@@ -245,7 +274,7 @@ class CartridgeRuntime:
                 damping_alpha=damping_alpha,
                 device=self.device,
             )
-            m.to(self.device).eval()
+            m.to(device=self.device, dtype=self.dtype).eval()
             self._evict_name_locked(name)
             exact_key = self._make_cache_key(name, "exact", stats, damping_alpha=damping_alpha)
             self._put_cache(exact_key, m)

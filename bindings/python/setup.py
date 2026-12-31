@@ -85,8 +85,11 @@ def _shared_lib_name() -> str:
     return "libkiri_runtime.so"
 
 
-def _avx2_enabled() -> bool:
-    return os.environ.get("KIRI_ENABLE_AVX2", "").strip().lower() in ("1", "true", "on", "yes")
+def _avx2_mode() -> str:
+    mode = os.environ.get("KIRI_ENABLE_AVX2", "").strip().lower()
+    if mode in ("", "auto"):
+        return "AUTO"
+    return "ON" if mode in ("1", "true", "on", "yes") else "OFF"
 
 
 def _find_cxx() -> Optional[str]:
@@ -151,7 +154,7 @@ def _build_with_cmake(src_root: Path, out_lib: Path) -> bool:
     if not cmake or not (src_root / "CMakeLists.txt").is_file():
         return False
     lib_name = out_lib.name
-    avx2_flag = "ON" if _avx2_enabled() else "OFF"
+    avx2_flag = _avx2_mode()
     with tempfile.TemporaryDirectory(prefix="kiri_cmake_build_") as td:
         build_dir = Path(td)
         cfg_cmd: List[str] = [
@@ -233,7 +236,9 @@ def _build_with_cxx(src_root: Path, out_lib: Path) -> bool:
             f"-I{src_root / 'include'}",
             f"-I{src_root / 'core'}",
         ]
-        if _avx2_enabled() and mach in ("x86_64", "amd64"):
+        if _avx2_mode() == "AUTO":
+            cmd.append("-DKIRI_RUNTIME_AVX2=1")
+        elif _avx2_mode() == "ON" and mach in ("x86_64", "amd64"):
             cmd.extend(["-mavx2", "-mfma", "-mf16c"])
         if is_darwin and Path("/System/Library/Frameworks/Accelerate.framework").exists():
             cmd.extend(["-DKIRI_USE_ACCELERATE=1", "-DACCELERATE_NEW_LAPACK=1"])
@@ -263,11 +268,19 @@ def _build_native_runtime(
 
     if src_root is not None:
         _sync_native_sources(src_root, PKG_SRC)
-        if _needs_rebuild(src_root, out_lib):
+        # Keep the stamp outside the package. Never reuse a machine-specific
+        # library when switching back to a portable wheel in the same tree.
+        stamp = BINDING_ROOT / "build" / f".{out_lib.name}.cpu"
+        arch = os.environ.get("CMAKE_OSX_ARCHITECTURES") or platform.machine()
+        target = f"{arch} {_avx2_mode()}".encode()
+        if _needs_rebuild(src_root, out_lib) or not stamp.is_file() or stamp.read_bytes() != target:
             ok = _build_with_cmake(src_root, out_lib)
             if not ok:
                 ok = _build_with_cxx(src_root, out_lib)
-            if not ok and require_lib:
+            if ok:
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.write_bytes(target)
+            elif require_lib:
                 raise RuntimeError(
                     f"Failed to build native library {out_lib.name} from {src_root}"
                 )

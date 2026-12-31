@@ -2,26 +2,23 @@
  * TypeScript definitions for `KiriBundleSession` (Multi-Function Graph IR v2).
  */
 
-import type { KiriWebArenaStats, KiriWebSession, KiriWebSessionOptions } from "./index.js";
+import type {
+  KiriTypedArray, KiriWebArenaStats, KiriWebRunOptions, KiriWebSession, KiriWebSessionOptions,
+} from "./graph_session.js";
 
-export type KiriTypedArray =
-  | Float32Array
-  | Uint16Array
-  | BigInt64Array
-  | Int32Array
-  | Int8Array
-  | Uint8Array;
+export type { KiriTypedArray, KiriWebRunOptions } from "./graph_session.js";
 
 export type KiriShapedArray<T extends KiriTypedArray = Float32Array> = T & {
   shape: number[];
   dtype: string;
 };
 
+type TensorValues = readonly (number | bigint | TensorValues)[];
+type TensorData = (ArrayBufferView & ArrayLike<number | bigint>) | TensorValues;
+
 export type KiriBundleTensorInput =
-  | KiriTypedArray
-  | KiriShapedArray<KiriTypedArray>
-  | { data: KiriTypedArray | ArrayLike<number | bigint>; shape?: number[] | null }
-  | number[];
+  | TensorData
+  | { data: TensorData; shape?: readonly number[] | null; dtype?: string };
 
 export type KiriBundleInputs = Record<string, KiriBundleTensorInput>;
 
@@ -30,8 +27,6 @@ export type KiriBundleOutputs = Record<string, KiriShapedArray<KiriTypedArray>>;
 export interface KiriBundleLoadOptions extends KiriWebSessionOptions {
   /** Override per-function `preferred_backend` when `backend` is explicitly set. */
   overridePreferredBackend?: boolean;
-  /** Throw instead of falling back to WASM when WebGPU is preferred but unavailable. */
-  strictBackend?: boolean;
 }
 
 export interface KiriBundleArenaStats {
@@ -70,18 +65,22 @@ export interface KiriTokenStreamInfo {
 export interface KiriAutoregressiveOptions {
   prefill_function?: string | null;
   step_function?: string;
+  state_pairs?: readonly (readonly [string, string])[];
   token_input?: string;
   tokenInput?: string;
   pos_input?: string | null;
   posInput?: string | null;
   logits_output?: string;
   logitsOutput?: string;
+  lastLogitsOnly?: boolean;
+  /** Keep compatible state_pairs on the GPU across decode steps. Defaults to true. */
+  gpuState?: boolean;
   bos_id?: number | null;
   bosId?: number | null;
   eos_id?: number | null;
   eosId?: number | null;
-  stop_ids?: number[];
-  stopIds?: number[];
+  stop_ids?: Iterable<number>;
+  stopIds?: Iterable<number>;
   max_tokens?: number;
   maxTokens?: number;
   temperature?: number;
@@ -98,6 +97,12 @@ export interface KiriAutoregressiveOptions {
   [key: string]: unknown;
 }
 
+export interface KiriAutoregressiveResult {
+  tokens: number[];
+  logits: KiriShapedArray<KiriTypedArray> | null;
+  aborted?: true;
+}
+
 export interface KiriStepChunkOptions {
   reset?: boolean;
   config?: Record<string, unknown>;
@@ -111,6 +116,11 @@ export interface KiriStepChunkResult {
 }
 
 export declare class KiriBundleSession {
+  constructor(
+    bundleDoc: Record<string, unknown>,
+    sessions: Map<string, KiriWebSession>,
+    ioSpecs: Map<string, object>,
+  );
   readonly functionNames: string[];
   readonly defaultFunction: string;
   readonly pipeline: Record<string, unknown>;
@@ -124,7 +134,7 @@ export declare class KiriBundleSession {
 
   getSession(fnName: string): KiriWebSession;
   arenaStats(): KiriBundleArenaStats;
-  call(fnName: string, inputs: KiriBundleInputs): Promise<KiriBundleOutputs>;
+  call(fnName: string, inputs: KiriBundleInputs, options?: KiriWebRunOptions): Promise<KiriBundleOutputs>;
   resetState(): void;
   destroy(): void;
 
@@ -141,7 +151,15 @@ export declare class KiriBundleSession {
   ): Promise<KiriStepChunkResult>;
 
   runPipeline(
-    inputs: KiriBundleInputs | KiriBundleInputs[],
-    options?: KiriAutoregressiveOptions | Record<string, unknown>,
+    inputs: KiriBundleInputs,
+    options: KiriAutoregressiveOptions & { type: "autoregressive" },
+  ): Promise<KiriAutoregressiveResult>;
+  runPipeline(
+    inputs: KiriBundleInputs,
+    options: { type: "single"; function?: string },
+  ): Promise<KiriBundleOutputs>;
+  runPipeline(
+    inputs: KiriBundleInputs | KiriBundleInputs[] | { chunks: KiriBundleInputs[] },
+    options?: KiriAutoregressiveOptions,
   ): Promise<Record<string, unknown>>;
 }

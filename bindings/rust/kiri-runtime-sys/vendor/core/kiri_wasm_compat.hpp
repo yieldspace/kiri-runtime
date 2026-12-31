@@ -114,6 +114,8 @@ inline float erf(float x) { return std::erf(x); }
 inline float fabs(float x) { return std::fabs(x); }
 inline double fabs(double x) { return std::fabs(x); }
 inline float round(float x) { return std::round(x); }
+inline double floor(double x) { return std::floor(x); }
+inline float trunc(float x) { return std::trunc(x); }
 } // namespace math
 
 } // namespace kiri
@@ -1117,6 +1119,7 @@ inline double ldexp_int(double x, int k) noexcept {
 }
 
 inline double exp(double x) noexcept {
+    if (__builtin_isnan(x)) return x;
     if (x > 709.782712893384) return __builtin_inf();
     if (x < -745.1332191019412) return 0.0;
     constexpr double INV_LN2 = 1.44269504088896340736;
@@ -1149,10 +1152,18 @@ inline float exp(float x) noexcept {
 }
 
 inline double log(double x) noexcept {
-    if (x <= 0.0) return -__builtin_inf();
+    if (x == 0.0) return -__builtin_inf();
+    if (x < 0.0) return __builtin_nan("");
+    if (!__builtin_isfinite(x)) return x;
+    // Normalize double subnormals before extracting the exponent.
+    int adjust = 0;
+    if (x < 0x1p-1022) {
+        x *= 0x1p54;
+        adjust = -54;
+    }
     uint64_t bits = 0;
     __builtin_memcpy(&bits, &x, sizeof(bits));
-    int k = static_cast<int>((bits >> 52) & 0x7FFu) - 1023;
+    int k = static_cast<int>((bits >> 52) & 0x7FFu) - 1023 + adjust;
     bits = (bits & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52);
     double m = 0.0;
     __builtin_memcpy(&m, &bits, sizeof(m));
@@ -1180,21 +1191,22 @@ inline float log(float x) noexcept {
 }
 
 inline double pow(double a, double b) noexcept {
-    if (b == 0.0) return 1.0;
-    if (a == 1.0) return 1.0;
-    if (a == 0.0) {
-        return (b > 0.0) ? 0.0 : __builtin_inf();
+    if (b == 0.0 || a == 1.0) return 1.0;
+    if (__builtin_isnan(a) || __builtin_isnan(b)) return __builtin_nan("");
+    const double abs_a = __builtin_fabs(a);
+    if (__builtin_isinf(b)) {
+        if (abs_a == 1.0) return 1.0;
+        return (abs_a > 1.0) == (b > 0.0) ? __builtin_inf() : 0.0;
     }
-    if (a < 0.0) {
-        double bi = __builtin_trunc(b);
-        if (bi == b) {
-            double mag = exp(b * log(-a));
-            int64_t k = static_cast<int64_t>(bi);
-            return (k & 1) ? -mag : mag;
-        }
-        return __builtin_nan("");
+    const bool integral = b == __builtin_trunc(b);
+    const bool odd = integral && __builtin_fabs(b) < 0x1p53 && (static_cast<int64_t>(b) & 1);
+    if (abs_a == 0.0 || __builtin_isinf(a)) {
+        const double mag = (abs_a == 0.0) == (b > 0.0) ? 0.0 : __builtin_inf();
+        return odd ? __builtin_copysign(mag, a) : mag;
     }
-    return exp(b * log(a));
+    if (a < 0.0 && !integral) return __builtin_nan("");
+    const double mag = exp(b * log(abs_a));
+    return (a < 0.0 && odd) ? -mag : mag;
 }
 
 inline float pow(float a, float b) noexcept {
@@ -1204,6 +1216,8 @@ inline float pow(float a, float b) noexcept {
 inline float fabs(float x) noexcept { return __builtin_fabsf(x); }
 inline double fabs(double x) noexcept { return __builtin_fabs(x); }
 
+inline double floor(double x) noexcept { return __builtin_floor(x); }
+inline float trunc(float x) noexcept { return __builtin_truncf(x); }
 inline float round(float x) noexcept {
     return static_cast<float>(
         x >= 0.0f

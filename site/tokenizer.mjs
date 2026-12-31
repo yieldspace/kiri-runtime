@@ -32,9 +32,33 @@ function buildByteUnicodeMaps() {
 
 const { byteToChar: BYTE_TO_CHAR, charToByte: CHAR_TO_BYTE } = buildByteUnicodeMaps();
 
-// GPT-4 / Qwen2 / Qwen3 ByteLevel pre-tokenization pattern (JS-compatible Unicode regex)
-const QWEN_PRETOKEN_RE =
-  /'(?:[sS]|[tT]|[rR][eE]|[vV][eE]|[mM]|[lL][lL]|[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gu;
+// Qwen2/Qwen3 Split + ByteLevel. Use Unicode White_Space (including
+// U+0085, excluding BOM) instead of ECMAScript's built-in \s.
+const QWEN_SPLIT = String.raw`(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`;
+const QWEN_PRETOKEN_RE = new RegExp(
+  QWEN_SPLIT.replace("(?i:", "(?:").replaceAll("\\s", "\\p{White_Space}").replace("\\S", "\\P{White_Space}"),
+  "giu"
+);
+
+function validateTokenizer({ model, normalizer, decoder, pre_tokenizer: pre }) {
+  if ((model.type ?? "BPE") !== "BPE" || model.dropout || model.byte_fallback ||
+      model.continuing_subword_prefix || model.end_of_word_suffix || model.ignore_merges ||
+      (decoder && decoder.type !== "ByteLevel")) {
+    throw new Error("Expected a Qwen ByteLevel BPE tokenizer");
+  }
+  if (normalizer && normalizer.type !== "NFC") {
+    throw new Error("Only NFC or no normalization is supported");
+  }
+  if (pre === undefined) return; // Vocab-only fixtures default to the Qwen split.
+  const [split, byte] = pre?.pretokenizers ?? [];
+  const pattern = (split?.pattern?.Regex ?? "").replaceAll("?+", "?").replaceAll("++", "+")
+    .replace("\\s*[\\r\\n]|", "\\s*[\\r\\n]+|");
+  if (pre?.type !== "Sequence" || pre.pretokenizers?.length !== 2 ||
+      split?.type !== "Split" || split.behavior !== "Isolated" || split.invert || pattern !== QWEN_SPLIT ||
+      byte?.type !== "ByteLevel" || byte.add_prefix_space !== false || byte.use_regex !== false) {
+    throw new Error("Unsupported Qwen pre_tokenizer settings");
+  }
+}
 
 function escapeRegex(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -46,6 +70,8 @@ export class ByteLevelBPETokenizer {
       throw new Error("Invalid Hugging Face tokenizer.json format");
     }
 
+    validateTokenizer(json);
+    this._nfc = Boolean(json.normalizer);
     this._encoder = new Map();
     this._decoder = new Map();
     for (const [tok, id] of Object.entries(json.model.vocab)) {
@@ -58,7 +84,9 @@ export class ByteLevelBPETokenizer {
     this._specialStrings = [];
     if (Array.isArray(json.added_tokens)) {
       for (const entry of json.added_tokens) {
-        if (!entry || typeof entry.content !== "string") continue;
+        if (typeof entry?.content !== "string" || !entry.content || entry.lstrip || entry.rstrip || entry.single_word) {
+          throw new Error("Unsupported added token");
+        }
         const numId = Number(entry.id);
         this._encoder.set(entry.content, numId);
         this._decoder.set(numId, entry.content);
@@ -86,7 +114,6 @@ export class ByteLevelBPETokenizer {
 
     this._cache = new Map();
     this._utf8Encoder = new TextEncoder();
-    this._utf8Decoder = new TextDecoder("utf-8", { fatal: false });
     this.vocabSize = this._decoder.size;
   }
 
@@ -151,7 +178,7 @@ export class ByteLevelBPETokenizer {
 
   _encodePlainChunk(chunk, outIds) {
     if (!chunk) return;
-    const matches = chunk.match(QWEN_PRETOKEN_RE);
+    const matches = (this._nfc ? chunk.normalize("NFC") : chunk).match(QWEN_PRETOKEN_RE);
     if (!matches) return;
 
     for (const piece of matches) {
@@ -163,9 +190,8 @@ export class ByteLevelBPETokenizer {
       const bpeTokens = this._bpe(byteStr);
       for (const bt of bpeTokens) {
         const id = this._encoder.get(bt);
-        if (id !== undefined) {
-          outIds.push(id);
-        }
+        if (id === undefined) throw new Error(`BPE token missing from vocabulary: ${bt}`);
+        outIds.push(id);
       }
     }
   }
@@ -200,76 +226,27 @@ export class ByteLevelBPETokenizer {
   }
 
   decode(ids, { skipSpecialTokens = true } = {}) {
-    const byteChunks = [];
-    let totalBytes = 0;
-    const textParts = [];
-
-    const flushBytes = () => {
-      if (totalBytes === 0) return;
-      const merged = new Uint8Array(totalBytes);
-      let off = 0;
-      for (const b of byteChunks) {
-        merged.set(b, off);
-        off += b.length;
-      }
-      textParts.push(this._utf8Decoder.decode(merged));
-      byteChunks.length = 0;
-      totalBytes = 0;
-    };
-
-    for (const rawId of ids) {
-      const id = Number(rawId);
-      const tok = this._decoder.get(id);
-      if (tok === undefined) continue;
-      if (this._specialTokenSet.has(id)) {
-        if (!skipSpecialTokens) {
-          flushBytes();
-          textParts.push(tok);
-        }
-        continue;
-      }
-      const arr = [];
-      for (const ch of tok) {
-        const b = CHAR_TO_BYTE.get(ch);
-        if (b !== undefined) {
-          arr.push(b);
-        }
-      }
-      if (arr.length > 0) {
-        const u8 = Uint8Array.from(arr);
-        byteChunks.push(u8);
-        totalBytes += u8.length;
-      } else {
-        flushBytes();
-        textParts.push(tok);
-      }
-    }
-    flushBytes();
-    return textParts.join("");
+    const stream = this.createStreamDecoder({ skipSpecialTokens });
+    return Array.from(ids, stream.push).join("") + stream.flush();
   }
 
   createStreamDecoder({ skipSpecialTokens = false } = {}) {
-    const decoder = new TextDecoder("utf-8", { fatal: false });
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
     return {
       push: (rawId) => {
         const id = Number(rawId);
         const tok = this._decoder.get(id);
-        if (tok === undefined) return "";
-        if (this._specialTokenSet.has(id)) {
-          const flushed = decoder.decode(new Uint8Array(0), { stream: false });
-          return skipSpecialTokens ? flushed : flushed + tok;
+        if (tok === undefined) throw new Error(`Unknown token ID ${id}`);
+        if (skipSpecialTokens && this.isSpecial(id)) return "";
+        const bytes = new Uint8Array(tok.length);
+        for (let i = 0; i < tok.length; i++) {
+          const b = CHAR_TO_BYTE.get(tok[i]);
+          if (b === undefined) return decoder.decode(this._utf8Encoder.encode(tok), { stream: true });
+          bytes[i] = b;
         }
-        const bytes = [];
-        for (const ch of tok) {
-          const b = CHAR_TO_BYTE.get(ch);
-          if (b !== undefined) bytes.push(b);
-        }
-        if (bytes.length === 0) {
-          return decoder.decode(new Uint8Array(0), { stream: false }) + tok;
-        }
-        return decoder.decode(Uint8Array.from(bytes), { stream: true });
+        return decoder.decode(bytes, { stream: true });
       },
-      flush: () => decoder.decode(new Uint8Array(0), { stream: false }),
+      flush: () => decoder.decode(),
     };
   }
 }

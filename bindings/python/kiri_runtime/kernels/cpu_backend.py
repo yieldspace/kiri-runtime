@@ -13,6 +13,7 @@ import platform
 import subprocess
 import tempfile
 import threading
+from operator import index
 from pathlib import Path
 from typing import Optional
 
@@ -37,6 +38,7 @@ _VALID_FWHT_BLOCK_SIZES = (16, 32, 64, 128, 256, 512, 1024)
 
 _CORE_DIR = _build.core_dir()
 _COMMON_HDR = _CORE_DIR / "kiri_common.hpp"
+_RUNTIME_HDR = _CORE_DIR.parent / "include" / "kiri_runtime.h"
 _SRC_PATH = _CORE_DIR / "kiri_cpu_kernels.cpp"
 
 _LOAD_LOCK = threading.Lock()
@@ -47,23 +49,29 @@ _LOAD_ATTEMPTED: bool = False
 _LOAD_ERROR: Optional[str] = None
 
 
-def _candidate_flag_sets(std: str) -> list[list[str]]:
-    inc_dir = _CORE_DIR.parent / "include"
-    base = ["-O3", f"-std={std}", "-shared", "-fPIC", "-pthread", f"-I{_CORE_DIR}", f"-I{inc_dir}"]
-    mach = platform.machine().lower()
-    if mach in ("arm64", "aarch64"):
-        return [
-            base + ["-mcpu=native"],
-            base + ["-march=armv8.2-a+fp16"],
-            base,
-        ]
-    if mach in ("x86_64", "amd64"):
-        return [
-            base + ["-march=native", "-mavx2", "-mfma", "-mf16c"],
-            base + ["-march=native", "-mavx2", "-mfma"],
-            base + ["-march=native"],
-            base,
-        ]
+def _cpu_features() -> frozenset[str]:
+    """OS-enabled features detected by NumPy. Unknown platforms use the baseline."""
+    try:
+        try:
+            from numpy._core._multiarray_umath import __cpu_features__
+        except ImportError:  # NumPy 1.x
+            from numpy.core._multiarray_umath import __cpu_features__
+    except ImportError:
+        return frozenset()
+    return frozenset(key for key, enabled in __cpu_features__.items() if enabled)
+
+
+def _candidate_flag_sets(std: str, features: Optional[frozenset[str]] = None) -> list[list[str]]:
+    base = ["-O3", f"-std={std}", "-shared", "-fPIC", "-pthread", "-DKIRI_RUNTIME_BUILD_SHARED=1",
+            f"-I{_CORE_DIR}", f"-I{_RUNTIME_HDR.parent}"]
+    # Never let a shared cache inherit implicit native architecture flags.
+    # AArch64 already has NEON. FP16 arithmetic is not universally available.
+    if features is None:
+        features = _cpu_features()
+    if (platform.machine().lower() in ("x86_64", "amd64")
+            and os.environ.get("KIRI_ENABLE_AVX2", "").strip().lower() not in ("0", "false", "no", "off")
+            and {"AVX", "AVX2", "FMA3", "F16C"} <= features):
+        return [base + ["-mavx2", "-mfma", "-mf16c"], base]
     return [base]
 
 
@@ -99,6 +107,9 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int,                              # group_size
     ]
     lib.kiri_cpu_w8_linear.restype = ctypes.c_int
+    if hasattr(lib, "kiri_cpu_w8_linear_ex"):
+        lib.kiri_cpu_w8_linear_ex.argtypes = lib.kiri_cpu_w4_linear.argtypes
+        lib.kiri_cpu_w8_linear_ex.restype = ctypes.c_int
 
     lib.kiri_cpu_e8_linear.argtypes = [
         ctypes.c_int, ctypes.c_int, ctypes.c_int,  # M, N, K
@@ -164,7 +175,8 @@ def _build_and_load() -> Optional[ctypes.CDLL]:
                 _LOAD_ERROR = f"Failed to load prebuilt {prebuilt}: {exc}"
 
         # 2. Fall back to JIT-compiling core/kiri_cpu_kernels.cpp
-        if not _SRC_PATH.is_file() or not _COMMON_HDR.is_file():
+        hash_inputs = [_COMMON_HDR, _RUNTIME_HDR, _SRC_PATH]
+        if not all(p.is_file() for p in hash_inputs):
             _LOAD_ERROR = f"Missing C++ core sources in {_CORE_DIR}"
             return None
         cxx = _build.find_cxx()
@@ -175,12 +187,13 @@ def _build_and_load() -> Optional[ctypes.CDLL]:
         std = _build.detect_cpp_std(cxx)
         cid = _build.compiler_id(cxx)
         cache_dir = _build.cache_dir()
-        ext = ".dylib" if platform.system() == "Darwin" else ".so"
-        hash_inputs = [_COMMON_HDR, _SRC_PATH]
+        ext = {"Darwin": ".dylib", "Windows": ".dll"}.get(platform.system(), ".so")
+        features = _cpu_features()
+        target = [platform.system(), platform.machine().lower(), *sorted(features)]
 
         last_err = ""
-        for flags in _candidate_flag_sets(std):
-            digest = _build.hash_files(hash_inputs, [cid, " ".join(flags)])
+        for flags in _candidate_flag_sets(std, features):
+            digest = _build.hash_files(hash_inputs, [cxx, cid, *target, *flags])
             so_path = cache_dir / f"kiri_cpu_{digest}{ext}"
             if not so_path.is_file():
                 fd, tmp_name = tempfile.mkstemp(
@@ -266,6 +279,51 @@ def _dtype_code(dt: torch.dtype, allow_i8: bool = False) -> int:
     return code
 
 
+def _check_linear_buffers(
+    x, packed, scales, bias, width, group, *, bits=None, zeros=None, level=None,
+):
+    if x.ndim < 1 or not 0 < width <= 0x1FFFFFFF or x.shape[-1] != width:
+        raise ValueError("Invalid kernel input width")
+    if packed.ndim != 2 or not 0 <= group <= 0x7FFFFFFF:
+        raise ValueError("Expected a weight matrix and a nonnegative int group size")
+    n = packed.shape[0]
+    if max(x.numel(), n * (x.numel() // width), n * width) > 0x7FFFFFFF:
+        raise ValueError("Matrix size exceeds the C kernel index range")
+    if level is not None:
+        if not 2 <= level <= 6:
+            raise ValueError("E8 level must be in [2, 6]")
+        units = (width + 7) // 8
+        row_bytes = (units * 4 * level + 7) // 8
+        expected_dtype = torch.uint8
+    else:
+        units = width
+        row_bytes = (width + 1) // 2 if bits == 4 else width
+        expected_dtype = torch.uint8 if bits == 4 else torch.int8
+    if packed.dtype != expected_dtype or packed.shape[1] != row_bytes:
+        raise ValueError(f"Expected {expected_dtype} packed rows of width {row_bytes}")
+    groups = (units + group - 1) // group if group else 1
+    for label, value in (("scales", scales), ("zeros", zeros)):
+        if label == "zeros" and value is None:
+            continue
+        if value is None or not (value.shape == (n, groups) or (groups == 1 and value.shape == (n,))):
+            raise ValueError(f"{label} must have shape ({n}, {groups})")
+        if value.device.type != "cpu":
+            raise ValueError(f"{label} must reside on CPU")
+        _dtype_code(value.dtype, allow_i8=label == "zeros")
+    if bias is not None and (bias.shape != (n,) or bias.device.type != "cpu"):
+        raise ValueError(f"bias must be a CPU vector of length {n}")
+    if bias is not None:
+        _dtype_code(bias.dtype)
+
+
+def _check_fwht(x, signs, block_size, head):
+    if (x.ndim < 1 or not 0 < head <= x.shape[-1] <= 0x7FFFFFFF or x.numel() > 0x7FFFFFFF
+            or block_size not in _VALID_FWHT_BLOCK_SIZES or head % block_size):
+        raise ValueError("Invalid FWHT input, head width, or block size")
+    if signs.dtype != torch.int8 or signs.device.type != "cpu" or signs.numel() < head:
+        raise ValueError("FWHT requires one int8 CPU sign per transformed column")
+
+
 def w4_linear(
     x: torch.Tensor,
     qweight_packed: torch.Tensor,
@@ -276,6 +334,8 @@ def w4_linear(
     group_size: int,
     symmetric: bool,
 ) -> torch.Tensor:
+    in_features, group_size = index(in_features), index(group_size)
+    _check_linear_buffers(x, qweight_packed, scales, bias, in_features, group_size, bits=4, zeros=zeros)
     lib = _get_lib()
     x_c = _ensure_cpu_contig(x)
     qp_c = _ensure_cpu_contig(qweight_packed)
@@ -284,7 +344,7 @@ def w4_linear(
     s_dt = _dtype_code(sc_c.dtype, allow_i8=False)
 
     orig_shape = x_c.shape
-    K = int(in_features)
+    K = in_features
     if orig_shape[-1] != K:
         raise ValueError(f"x last dim {orig_shape[-1]} != in_features {K}")
     N = int(qp_c.shape[0])
@@ -315,7 +375,7 @@ def w4_linear(
         zp_ptr, z_dt,
         b_ptr, b_dt,
         out.data_ptr(),
-        int(group_size), 1 if use_sym else 0,
+        group_size, 1 if use_sym else 0,
     )
     if rc != 0:
         raise RuntimeError(f"kiri_cpu_w4_linear failed with error code {rc}")
@@ -332,6 +392,8 @@ def w8_linear(
     group_size: int,
     symmetric: bool,
 ) -> torch.Tensor:
+    in_features, group_size = index(in_features), index(group_size)
+    _check_linear_buffers(x, qweight, scales, bias, in_features, group_size, bits=8, zeros=zeros)
     lib = _get_lib()
     x_c = _ensure_cpu_contig(x)
     qw_c = _ensure_cpu_contig(qweight)
@@ -340,7 +402,7 @@ def w8_linear(
     s_dt = _dtype_code(sc_c.dtype, allow_i8=False)
 
     orig_shape = x_c.shape
-    K = int(in_features)
+    K = in_features
     if orig_shape[-1] != K:
         raise ValueError(f"x last dim {orig_shape[-1]} != in_features {K}")
     N = int(qw_c.shape[0])
@@ -351,9 +413,8 @@ def w8_linear(
         return out
 
     use_sym = bool(symmetric) or (zeros is None)
-    if not use_sym:
-        # Native C ABI kiri_cpu_w8_linear is symmetric INT8; fall back to PyTorch for asymmetric W8.
-        return None  # type: ignore[return-value]
+    if not use_sym and not hasattr(lib, "kiri_cpu_w8_linear_ex"):
+        return None  # Older prebuilt library. Use the PyTorch fallback.
 
     if bias is None:
         b_ptr, b_dt = None, _DT_NONE
@@ -361,15 +422,15 @@ def w8_linear(
         b_c = _ensure_cpu_contig(bias)
         b_ptr, b_dt = b_c.data_ptr(), _dtype_code(b_c.dtype, allow_i8=False)
 
-    rc = lib.kiri_cpu_w8_linear(
-        M, N, K,
-        x_2d.data_ptr(), x_dt,
-        qw_c.data_ptr(),
-        sc_c.data_ptr(), s_dt,
-        b_ptr, b_dt,
-        out.data_ptr(),
-        int(group_size),
-    )
+    args = (M, N, K, x_2d.data_ptr(), x_dt, qw_c.data_ptr(), sc_c.data_ptr(), s_dt)
+    if use_sym:
+        rc = lib.kiri_cpu_w8_linear(*args, b_ptr, b_dt, out.data_ptr(), group_size)
+    else:
+        zp = _ensure_cpu_contig(zeros)
+        rc = lib.kiri_cpu_w8_linear_ex(
+            *args, zp.data_ptr(), _dtype_code(zp.dtype, allow_i8=True),
+            b_ptr, b_dt, out.data_ptr(), group_size, 0,
+        )
     if rc != 0:
         raise RuntimeError(f"kiri_cpu_w8_linear failed with error code {rc}")
     return out
@@ -396,6 +457,8 @@ def e8_linear(
     k: int,
     group_blocks: int,
 ) -> torch.Tensor:
+    in_features, group_blocks, k = index(in_features), index(group_blocks), index(k)
+    _check_linear_buffers(x, codes, scales, bias, in_features, group_blocks, level=k)
     lib = _get_lib()
     x_c = _ensure_cpu_contig(x)
     c_c = _ensure_cpu_contig(codes)
@@ -404,7 +467,7 @@ def e8_linear(
     s_dt = _dtype_code(sc_c.dtype, allow_i8=False)
 
     orig_shape = x_c.shape
-    K = int(in_features)
+    K = in_features
     if orig_shape[-1] != K:
         raise ValueError(f"x last dim {orig_shape[-1]} != in_features {K}")
     N = int(c_c.shape[0])
@@ -435,7 +498,7 @@ def e8_linear(
                     sc_c.data_ptr(), s_dt,
                     w_slice.data_ptr(),
                     n0, cn, N, K,
-                    int(k), int(group_blocks),
+                    k, group_blocks,
                 )
                 if rc != 0:
                     raise RuntimeError(f"kiri_cpu_e8_dequant_rows failed with error code {rc}")
@@ -462,7 +525,7 @@ def e8_linear(
         sc_c.data_ptr(), s_dt,
         b_ptr, b_dt,
         out.data_ptr(),
-        int(k), int(group_blocks),
+        k, group_blocks,
     )
     if rc != 0:
         raise RuntimeError(f"kiri_cpu_e8_linear failed with error code {rc}")
@@ -480,6 +543,10 @@ def fwht_e8_linear(
     group_blocks: int,
     block_size: int,
 ) -> Optional[torch.Tensor]:
+    in_features, group_blocks, k = index(in_features), index(group_blocks), index(k)
+    _check_linear_buffers(x, codes, scales, bias, in_features, group_blocks, level=k)
+    block_size = index(block_size)
+    _check_fwht(x, signs_i8, block_size, in_features)
     lib = _get_lib()
     if not hasattr(lib, "kiri_cpu_fwht_e8_linear"):
         return None
@@ -491,7 +558,7 @@ def fwht_e8_linear(
     s_dt = _dtype_code(sc_c.dtype, allow_i8=False)
 
     orig_shape = x_c.shape
-    K = int(in_features)
+    K = in_features
     N = int(c_c.shape[0])
     x_2d = x_c.reshape(-1, K)
     M = int(x_2d.shape[0])
@@ -508,12 +575,12 @@ def fwht_e8_linear(
     rc = lib.kiri_cpu_fwht_e8_linear(
         M, N, K,
         x_2d.data_ptr(), x_dt,
-        sg_c.data_ptr(), int(block_size),
+        sg_c.data_ptr(), block_size,
         c_c.data_ptr(),
         sc_c.data_ptr(), s_dt,
         b_ptr, b_dt,
         out.data_ptr(),
-        int(k), int(group_blocks),
+        k, group_blocks,
     )
     if rc != 0:
         return None
@@ -528,10 +595,13 @@ def fwht_block(
     n_head: Optional[int] = None,
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    bs = int(block_size)
+    bs = index(block_size)
+    if n_head is not None:
+        n_head = index(n_head)
     if bs not in _VALID_FWHT_BLOCK_SIZES:
         raise ValueError(f"Unsupported block_size={bs} for cpu_backend.fwht_block")
 
+    _check_fwht(x, signs_i8, bs, n_head if n_head is not None else (x.shape[-1] if x.ndim else 0))
     lib = _get_lib()
     x_c = _ensure_cpu_contig(x)
     if signs_i8.device.type == "cpu" and signs_i8.dtype == torch.int8 and signs_i8.is_contiguous():
@@ -543,7 +613,7 @@ def fwht_block(
     orig_shape = x_c.shape
     x2d = x_c if x_c.ndim == 2 else x_c.reshape(-1, orig_shape[-1]).contiguous()
     M, k_in = int(x2d.shape[0]), int(x2d.shape[1])
-    eff_head = k_in if n_head is None else int(n_head)
+    eff_head = k_in if n_head is None else n_head
 
     if out is None:
         y2d = torch.empty((M, eff_head), dtype=x2d.dtype, device="cpu")
@@ -556,6 +626,7 @@ def fwht_block(
             or out.shape[0] != M
             or out.shape[1] < eff_head
             or out.stride(1) != 1
+            or not eff_head <= out.stride(0) <= 0x7FFFFFFF
         ):
             raise ValueError("out must be a CPU 2D tensor with shape (M, >=n_head) and stride(1) == 1")
         y2d = out

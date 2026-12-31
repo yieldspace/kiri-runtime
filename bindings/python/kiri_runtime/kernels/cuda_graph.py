@@ -24,6 +24,15 @@ def _clone_tree(obj: Any, *, detach: bool = True) -> Any:
 
 
 def _copy_tree_(dst: Any, src: Any) -> None:
+    # A source may be a view of a different static input, including swaps.
+    # Stage only reads that overlap an earlier write or their own target.
+    copies = []
+    _plan_copies(dst, src, copies, set())
+    for target, value in copies:
+        target.copy_(value, non_blocking=True)
+
+
+def _plan_copies(dst: Any, src: Any, copies: list, targets: set) -> None:
     if isinstance(dst, torch.Tensor):
         if not isinstance(src, torch.Tensor):
             raise TypeError(f"Expected Tensor matching static input, got {type(src).__name__}")
@@ -35,26 +44,32 @@ def _copy_tree_(dst: Any, src: Any) -> None:
             raise ValueError(
                 f"Input dtype mismatch for CUDA Graph replay: expected {dst.dtype}, got {src.dtype}"
             )
-        if dst.data_ptr() != src.data_ptr():
-            dst.copy_(src, non_blocking=True)
+        if (dst.device == src.device and dst.data_ptr() == src.data_ptr()
+                and dst.stride() == src.stride() and dst.is_conj() == src.is_conj()
+                and dst.is_neg() == src.is_neg()):
+            return
+        targets.add((dst.device, dst.untyped_storage().data_ptr()))
+        if (src.device, src.untyped_storage().data_ptr()) in targets:
+            src = src.clone()
+        copies.append((dst, src))
         return
     if isinstance(dst, tuple):
         if not isinstance(src, tuple) or len(dst) != len(src):
             raise ValueError("Tuple structure mismatch for CUDA Graph replay")
         for d, s in zip(dst, src):
-            _copy_tree_(d, s)
+            _plan_copies(d, s, copies, targets)
         return
     if isinstance(dst, list):
         if not isinstance(src, list) or len(dst) != len(src):
             raise ValueError("List structure mismatch for CUDA Graph replay")
         for d, s in zip(dst, src):
-            _copy_tree_(d, s)
+            _plan_copies(d, s, copies, targets)
         return
     if isinstance(dst, dict):
         if not isinstance(src, dict) or dst.keys() != src.keys():
             raise ValueError("Dict structure mismatch for CUDA Graph replay")
         for k in dst:
-            _copy_tree_(dst[k], src[k])
+            _plan_copies(dst[k], src[k], copies, targets)
         return
     if dst != src:
         raise ValueError(f"Static non-tensor input changed between capture ({dst!r}) and replay ({src!r})")
@@ -157,7 +172,9 @@ class CUDAGraphRunner:
         *,
         clone_output: bool = False,
         device: Optional[torch.device] = None,
+        scratch: Tuple[torch.Tensor, ...] = (),
     ) -> None:
+        self._scratch = scratch
         self.graph = graph
         self.static_inputs = static_inputs
         self.static_output = static_output
@@ -206,12 +223,14 @@ def capture_cuda_graph(
     torch.cuda.synchronize(dev)
 
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, pool=pool, stream=side_stream), torch.no_grad(), scope_fn():
-        static_output = fn(*static_inputs)
+    with cuda_backend._capture_scratch() as retained:
+        with torch.cuda.graph(graph, pool=pool, stream=side_stream), torch.no_grad(), scope_fn():
+            static_output = fn(*static_inputs)
     torch.cuda.synchronize(dev)
 
     return CUDAGraphRunner(
         graph=graph,
+        scratch=tuple(retained),
         static_inputs=static_inputs,
         static_output=static_output,
         clone_output=clone_output,

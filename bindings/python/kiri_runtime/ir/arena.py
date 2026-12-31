@@ -10,6 +10,7 @@ as mixed FP32 / FP16 activation arenas.
 from __future__ import annotations
 
 import ast
+import heapq
 import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -196,7 +197,24 @@ def plan_static_arena(
         key=lambda i: (-align_up(int(tensors[i]["bytes"]), align), birth[i], int(tensors[i]["id"])),
     )
 
-    placed: List[Tuple[int, int, int]] = []  # (idx, start, end)
+    # Equal-size chains are already ordered by birth. For other graphs keep
+    # an interval tree in birth order. A subtree whose last death precedes
+    # this birth cannot conflict, even when size ordering revisits old ops.
+    chronological = all(birth[a] <= birth[b] for a, b in zip(order, order[1:]))
+    if chronological:
+        active: Dict[int, Tuple[int, int]] = {}
+        expires: List[Tuple[int, int]] = []
+    else:
+        base = 1 << (nt - 1).bit_length()
+        first = [inf_op] * (2 * base)
+        last = [-inf_op] * (2 * base)
+        rank = [0] * nt
+        spans = [(0, 0)] * nt
+        for leaf, i in enumerate(sorted(range(nt), key=birth.__getitem__), base):
+            first[leaf] = birth[i]
+            rank[i] = leaf
+        for node in range(base - 1, 0, -1):
+            first[node] = first[2 * node]
     peak_bytes = 0
     unique_offsets: set[int] = set()
     offsets: Dict[int, int] = {}
@@ -211,11 +229,23 @@ def plan_static_arena(
 
         b_i = birth[idx]
         d_i = death[idx]
-        conflicts: List[Tuple[int, int]] = []
-        for p_idx, p_start, p_end in placed:
-            if birth[p_idx] <= d_i and b_i <= death[p_idx]:
-                conflicts.append((p_start, p_end))
-        conflicts.sort()
+        if chronological:
+            while expires and expires[0][0] < b_i:
+                del active[heapq.heappop(expires)[1]]
+            conflicts = sorted(active.values())
+        else:
+            conflicts = []
+            pending = [1]
+            while pending:
+                node = pending.pop()
+                if first[node] > d_i or last[node] < b_i:
+                    continue
+                if node >= base:
+                    conflicts.append(spans[node - base])
+                else:
+                    pending.append(2 * node)
+                    pending.append(2 * node + 1)
+            conflicts.sort()
 
         best_offset: int | None = None
         best_gap: int | None = None
@@ -233,7 +263,15 @@ def plan_static_arena(
         end_off = chosen + sz
         tensors[idx]["arena_offset"] = chosen
         offsets[tid] = chosen
-        placed.append((idx, chosen, end_off))
+        if chronological:
+            active[idx] = (chosen, end_off)
+            heapq.heappush(expires, (d_i, idx))
+        else:
+            node = rank[idx]
+            spans[node - base] = (chosen, end_off)
+            while node and last[node] < d_i:
+                last[node] = d_i
+                node //= 2
         unique_offsets.add(chosen)
         if end_off > peak_bytes:
             peak_bytes = end_off

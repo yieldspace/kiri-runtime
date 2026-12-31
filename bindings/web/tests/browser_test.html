@@ -17,7 +17,7 @@
 
   <script type="module">
     import {
-      KIRI_DT,
+      KIRI_DT, f16BitsToF32, f32ToF16Bits,
       KiriBundleSession,
       KiriWebSession,
       loadKiriWasmRuntime,
@@ -77,6 +77,7 @@
       let m = 0;
       for (let i = 0; i < a.length; i++) {
         const d = Math.abs(a[i] - b[i]);
+        if (!Number.isFinite(d)) throw new Error("Non-finite error at " + i);
         if (d > m) m = d;
       }
       return m;
@@ -270,6 +271,10 @@
         log(`WebGPU API present: ${Boolean(navigator.gpu)}`);
 
         const wasmRt = await loadKiriWasmRuntime(WASM_URL);
+        for (let h = 0; h < 65536; ++h) {
+          const x = f16BitsToF32(h);
+          assert(Number.isNaN(x) || f32ToF16Bits(x) === h, "half round trip " + h);
+        }
         log(`[WASM Runtime] simd128=${wasmRt.hasSimd128()}, exports=${wasmRt.exportNames().length}, imports=${wasmRt.imports().length}`);
         assert(wasmRt.imports().length === 0, "WASM binary must have 0 imports");
 
@@ -285,6 +290,9 @@
           assert(wasmPipe.backend === "wasm", `Expected wasm, got ${wasmPipe.backend}`);
 
           const ids = BigInt64Array.from([1n, 5n, 3n, 11n, 0n, 15n]);
+          let rejected = false;
+          try { wasmPipe.setInput("ids", ids.subarray(1)); } catch { rejected = true; }
+          assert(rejected, "short WASM input");
           wasmPipe.setInput("ids", ids, [1, T]);
           wasmPipe.run();
           const st1 = wasmPipe.arenaStats();
@@ -292,6 +300,13 @@
           assert(st1.run_alloc_count === 0, `Test 1 run_alloc_count must be 0, got ${st1.run_alloc_count}`);
 
           const out1 = wasmPipe.getOutput("probs");
+          if (location.search === "?compare") {
+            const rebuilt = await KiriWebSession.load(graph, stBuf, { backend: "wasm", wasmUrl: "../dist/ci.wasm" });
+            rebuilt.setInput("ids", ids);
+            rebuilt.run();
+            assert(maxAbsDiff(out1, rebuilt.getOutput("probs")) < 1e-6, "shipped vs rebuilt WASM");
+            rebuilt.destroy();
+          }
           const outShape = wasmPipe.getShape("probs");
           assert(outShape.length === 3 && outShape[0] === 1 && outShape[1] === T && outShape[2] === D / 2, `Unexpected output shape: ${outShape}`);
 

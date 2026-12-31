@@ -502,13 +502,22 @@ fn unpack_e8_code_c(row_base: u32, b: u32, k_level: u32) -> u32 {
 //            p3=k_packed
 //    Bindings: 0=P, 1=x, 2=qw, 3=scales, 4=zeros, 5=bias, 6=out
 // ---------------------------------------------------------------------------
+// Fold excess X and Y workgroups into Z. Reconstruct the logical tile
+// before indexing, including partial tiles at the end of a row.
+fn logical_tile(id: vec3<u32>, grid: vec3<u32>, width: u32) -> vec2<u32> {
+    let tiles = (width + grid.x - 1u) / grid.x;
+    return id.xy + vec2<u32>(id.z % tiles, id.z / tiles) * grid.xy;
+}
+
 @compute @workgroup_size(64)
 fn w4_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.z * 32768u + wg_id.x;
-    let m0 = wg_id.y * 4u;
+    let tile = logical_tile(wg_id, grid, P.n);
+    let n = tile.x;
+    let m0 = tile.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
     }
@@ -631,10 +640,12 @@ fn w4_linear(
 @compute @workgroup_size(64)
 fn w8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.z * 32768u + wg_id.x;
-    let m0 = wg_id.y * 4u;
+    let tile = logical_tile(wg_id, grid, P.n);
+    let n = tile.x;
+    let m0 = tile.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
     }
@@ -754,10 +765,12 @@ fn w8_linear(
 @compute @workgroup_size(64)
 fn e8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.z * 32768u + wg_id.x;
-    let m0 = wg_id.y * 4u;
+    let tile = logical_tile(wg_id, grid, P.n);
+    let n = tile.x;
+    let m0 = tile.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
     }
@@ -894,12 +907,14 @@ fn e8_linear(
 @compute @workgroup_size(64)
 fn fwht_block(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let bs = P.k;
     let n_full = P.n / bs;
-    let b = wg_id.x;
-    let m = wg_id.y;
+    let tile = logical_tile(wg_id, grid, n_full);
+    let b = tile.x;
+    let m = tile.y;
     if (b >= n_full || m >= P.m) {
         return;
     }
@@ -961,10 +976,12 @@ fn fwht_block(
 @compute @workgroup_size(64)
 fn fwht_e8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.z * 32768u + wg_id.x;
-    let m = wg_id.y;
+    let tile = logical_tile(wg_id, grid, P.n);
+    let n = tile.x;
+    let m = tile.y;
     if (n >= P.n || m >= P.m) {
         return;
     }
@@ -1070,10 +1087,13 @@ fn fwht_e8_linear(
 // ---------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn lrq_u_add(
-    @builtin(global_invocation_id) gid: vec3<u32>
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = gid.x;
-    let m = gid.y;
+    let tile = logical_tile(wg_id, grid, (P.n + 63u) / 64u);
+    let n = tile.x * 64u + lid.x;
+    let m = tile.y;
     if (n >= P.n || m >= P.m) {
         return;
     }
@@ -1170,10 +1190,12 @@ fn e8_build_lut(
 @compute @workgroup_size(64)
 fn e8_linear_lut(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.z * 32768u + wg_id.x;
-    let m0 = wg_id.y * 4u;
+    let tile = logical_tile(wg_id, grid, P.n);
+    let n = tile.x;
+    let m0 = tile.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
     }
@@ -1373,13 +1395,15 @@ fn e8_linear_lut(
 @compute @workgroup_size(8, 8, 1)
 fn e8_linear_lut_tiled(
     @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
     let tx = lid.x;
     let ty = lid.y;
     let tid = ty * 8u + tx;
-    let n_base = wg_id.x * 32u;
-    let m_base = wg_id.y * 32u;
+    let tile = logical_tile(wg_id, grid, (P.n + 31u) / 32u);
+    let n_base = tile.x * 32u;
+    let m_base = tile.y * 32u;
     let M = P.m;
     let N = P.n;
     let K = P.k;

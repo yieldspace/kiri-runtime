@@ -904,6 +904,10 @@ def test_dynamic_rope_pos_offset_and_negative_slice_kv_cache() -> None:
                 f"Prefill max diff={np.max(np.abs(got_pf - ref_logits[0]))}"
             )
 
+            bs.run_pipeline({"input_ids": prompt_ids[:, :-1].numpy()}, max_tokens=0)
+            split = bs.run_pipeline({"input_ids": prompt_ids[:, -1:].numpy()}, reset=False, max_tokens=0)
+            np.testing.assert_allclose(split["logits"], got_pf, atol=1e-4)
+
             # 4 decode steps S=1 at pos_offset=4, 5, 6, 7
             for step_idx, tok in enumerate(decode_ids):
                 got_step = bs.call(

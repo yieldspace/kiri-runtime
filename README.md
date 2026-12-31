@@ -4,11 +4,11 @@
 
 [![Live Demo: GitHub Pages](https://img.shields.io/badge/Live%20Demo-WebGPU%20Playground-6366f1.svg)](https://yieldspace.github.io/kiri-runtime/#demo)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
-[![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
+[![WASM: 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-0%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
 [![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
-[![Runtime Heap Allocs: 0](https://img.shields.io/badge/run()%20Heap%20Allocs-0-brightgreen.svg)](#why-kiri-runtime)
+[![Static arena](https://img.shields.io/badge/Memory-Static%20arena-brightgreen.svg)](#why-kiri-runtime)
 
-**KIRI** (**K**eep **I**nvariant **R**otated **I**ntervention) — the standalone, zero-allocation inference runtime for **KIRI-family quantized models**, running seamlessly across **C/C++20**, **Rust**, **Python**, and **Web browsers (Core WebGPU & 526 KB zero-import WASM32+SIMD128)**.
+**KIRI** (**K**eep **I**nvariant **R**otated **I**ntervention) — the standalone inference runtime with a static activation arena for **KIRI-family quantized models**, running seamlessly across **C/C++20**, **Rust**, **Python**, and **Web browsers (Core WebGPU & zero-import WASM32+SIMD128)**.
 
 > **Live Browser Playground**: Try **Qwen3-0.6B** shrunk from **1.2 GB FP16 → 309 MB (3.9× smaller)** with Thinking Mode (`/think` ↔ `/no_think`), live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support — 100% locally in your browser at **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)**. To preview locally:
 > ```bash
@@ -22,8 +22,8 @@
 
 Most inference stacks ship gigabytes of framework dependencies, allocate dynamic tensors every forward pass, or rely on browser-specific WebGPU extensions. **`kiri-runtime`** takes the opposite approach:
 
-- **Zero Runtime Heap Allocations (`run_alloc_count == 0`)**: Tensor lifetimes are planned once at model load time into a single aligned static activation arena (FP32 or FP16). Even with dynamic sequence lengths and stateful KV-caches, `run()` performs zero `malloc`s, zero GC pauses, and zero GPU buffer reallocations.
-- **526 KB Freestanding WASM (0 Host Imports) + Core WebGPU**: Runs natively on browser GPUs using pure Core WGSL (`requiredFeatures: []`, including 3D workgroup tiling for 150k+ vocabulary LLMs) and falls back automatically to a single **526 KB** `WASM32+SIMD128` binary compiled directly from the C++20 core — zero external JS dependencies, zero host imports, and zero bytes sent to a server.
+- **Memory reuse**. Sessions reserve an activation arena and kernel scratch space on load. `scratch_bytes` measures temporary buffer capacity outside the arena. `run_alloc_count` counts native kernel buffer growths, WASM allocator calls, or WebGPU buffer allocations in the last run. Python and JavaScript objects and driver allocations are outside its scope.
+- **Freestanding WASM (0 Host Imports) + Core WebGPU**: Runs natively on browser GPUs using pure Core WGSL (`requiredFeatures: []`, including 3D workgroup tiling for 150k+ vocabulary LLMs) and falls back automatically to a single `WASM32+SIMD128` binary compiled directly from the C++20 core — zero external JS dependencies, zero host imports, and zero bytes sent to a server.
 - **One Bundle, Multi-Function & Multi-Modal**: A single `kiri_graph.json` (Multi-Function Graph IR v2) + zero-copy `model.safetensors` bundle (with automatic shared-weight deduplication) powers autoregressive LLMs, streaming speech recognition (ASR), neural TTS vocoders, and vision models — routing each function to its optimal backend (e.g., WebGPU for heavy encoders, WASM for low-latency decoders).
 - **No Framework Lock-In**: Embed one C++20 core through a stable C11 ABI (`include/kiri_runtime.h`), safe Rust crates (`bindings/rust`), lightweight **NumPy-only Python** (`bindings/python`, PyTorch optional), or zero-dependency browser ES modules (`bindings/web`), with bit-consistent outputs across targets.
 - **Reproducible & Auditable**: The checked-in WASM binary rebuilds bit-for-bit deterministically from source (`bindings/web/scripts/build_wasm.py`), with zero private or undocumented dependencies.
@@ -48,7 +48,7 @@ Measured live in Chrome (Apple Silicon M4, Core WebGPU + 0-import WASM, zero ser
 | **C / C++20** | SIMD (Apple NEON, x86-64 AVX2/FMA/F16C) + Apple Accelerate / OpenBLAS, CUDA, Metal | CMake ≥ 3.18, C++20 compiler (Clang / GCC / MSVC) |
 | **Rust** | Safe wrapper over the C++20 static-arena core (`kiri-runtime` + `kiri-runtime-sys`) | Rust toolchain (`cargo`), CMake or C++20 compiler |
 | **Python** | Native C ABI via `ctypes` (optional PyTorch CUDA / Metal kernels & Graph IR exporter) | Python ≥ 3.10, NumPy ≥ 1.24 (optional `[torch]`: PyTorch ≥ 2.2, `safetensors` ≥ 0.4) |
-| **Web (Browser)** | Core WGSL WebGPU + automatic 526 KB freestanding `WASM32+SIMD128` fallback | Modern browser with WebGPU and/or WASM SIMD128 (Chrome, Edge, Safari, Firefox) |
+| **Web (Browser)** | Core WGSL WebGPU + automatic freestanding `WASM32+SIMD128` fallback | Modern browser with WebGPU and/or WASM SIMD128 (Chrome, Edge, Safari, Firefox) |
 
 ---
 
@@ -61,6 +61,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
+
+On x86-64, `KIRI_ENABLE_AVX2=AUTO` checks CPU and OS support at runtime. `ON` requires AVX2, FMA and F16C. `OFF` disables those kernels. CMake enables a linkable CBLAS by default. Pass `-DKIRI_ENABLE_BLAS=OFF` to disable it. Check `kiri_cpu_features()` for the active implementation.
+
+Existing build directories keep their cached AVX2 setting. To adopt runtime dispatch, configure with `-DKIRI_ENABLE_AVX2=AUTO` and rebuild. For a two-core starting point, try `KIRI_CPU_THREADS=2 OPENBLAS_NUM_THREADS=1 ./build/bench_native`. Measure single-token and longer inputs separately. If you run multiple processes, divide the available cores among them.
 
 ```c
 #include "kiri_runtime.h"
@@ -77,7 +81,7 @@ int main(void) {
         kiri_session_free(sess);
         return 1;
     }
-    if (kiri_session_run(sess) != KIRI_OK) {  // zero heap allocations
+    if (kiri_session_run(sess) != KIRI_OK) {
         kiri_session_free(sess);
         return 1;
     }
@@ -140,6 +144,8 @@ with kr.BundleSession.load("bundle/kiri_graph.json") as bundle:
     result = bundle.run_pipeline({"input_ids": prompt_ids}, max_tokens=128)
 ```
 
+Pass all inputs to `NativeSession.run`. To reuse inputs from the last successful run, pass `reuse_inputs=True`. Use separate sessions for concurrent requests. Call `reset_state()` after a failure that modified the KV cache.
+
 Or install with optional PyTorch support for checkpoint loading, GPU kernels (CUDA / Metal), and graph export:
 
 ```bash
@@ -164,7 +170,7 @@ import { KiriBundleSession, KiriWebSession } from "@yieldspace/kiri-runtime";
 const bundle = await KiriBundleSession.load(
   "model/kiri_graph.json",
   "model/model.safetensors",
-  { backend: "auto" } // Core WebGPU with automatic 526 KB WASM fallback
+  { backend: "auto" } // Core WebGPU with automatic WASM fallback
 );
 await bundle.runPipeline(
   { input_ids: { data: BigInt64Array.from(promptIds, BigInt), shape: [1, promptIds.length] } },
@@ -196,7 +202,7 @@ python3 -m http.server 8080
 
 ### Qwen3-0.6B Local Chat (`yieldspace/qwen3-0.6b-kiri`)
 
-Run a real 28-layer, 151,936-vocab **Qwen3-0.6B** bundle shrunk from **1.2 GB FP16 → 309 MB (3.9× smaller, no PyTorch required)** with token-by-token streaming and zero runtime heap allocations — see [`examples/qwen3/`](examples/qwen3/):
+Run a real 28-layer, 151,936-vocab **Qwen3-0.6B** bundle shrunk from **1.2 GB FP16 → 309 MB (3.9× smaller, no PyTorch required)** with token-by-token streaming. See the [Qwen3 example](examples/qwen3/).
 
 ```bash
 pip install ./bindings/python   # NumPy only (optional: `pip install tokenizers` for faster tokenization)
@@ -209,7 +215,7 @@ python3 examples/qwen3/run_qwen3.py --prompt "Write a concise Rust dot product f
 python3 examples/qwen3/run_qwen3.py --interactive
 ```
 
-Or run the exact same Hugging Face bundle in your **Web browser (Core WebGPU / 526 KB WASM)** at **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)** (or preview locally from [`site/`](site/index.html)):
+Or run the exact same Hugging Face bundle in your **Web browser (Core WebGPU / WASM)** at **[https://yieldspace.github.io/kiri-runtime/#demo](https://yieldspace.github.io/kiri-runtime/#demo)** (or preview locally from [`site/`](site/index.html)):
 
 ```bash
 python3 -m http.server 8000

@@ -691,6 +691,10 @@ class CompactLMHead(nn.Module):
     ) -> None:
         super().__init__()
         self.remap = VocabRemapWrapper(kept_ids, orig_vocab_size, device=weight.device)
+        if weight.ndim != 2 or weight.shape[0] != orig_vocab_size:
+            raise ValueError("CompactLMHead weight must contain one row per original token")
+        if bias is not None and (bias.shape != (orig_vocab_size,) or bias.dtype != weight.dtype or bias.device != weight.device):
+            raise ValueError("CompactLMHead bias must match the original vocabulary, dtype and device")
         self.expand_output = expand_output
         self.shared_embedding = shared_embedding
         if shared_embedding is None:
@@ -706,11 +710,34 @@ class CompactLMHead(nn.Module):
                 if bias is not None and self.proj.bias is not None:
                     self.proj.bias.copy_(bias[self.remap.new_to_orig])
         else:
+            self._bind_shared(weight.shape[1], weight.dtype, weight.device)
             self.proj = None
             if bias is not None:
                 self.register_parameter("bias_param", nn.Parameter(bias[self.remap.new_to_orig].clone()))
             else:
                 self.register_parameter("bias_param", None)
+
+    def _bind_shared(self, width: int, dtype: torch.dtype, device: torch.device) -> None:
+        self._validate_shared(width, dtype, device)
+        self._shared_width = width
+        self.register_load_state_dict_post_hook(self._check_loaded_shared)
+
+    @staticmethod
+    def _check_loaded_shared(head, incompatible_keys) -> None:
+        # Both remap buffers are children and only final after recursive loading.
+        ref = head.bias_param if head.bias_param is not None else head.shared_embedding.weight
+        head._validate_shared(head._shared_width, ref.dtype, ref.device)
+
+    def _validate_shared(self, width: int, dtype: torch.dtype, device: torch.device) -> None:
+        shared = self.shared_embedding
+        if (shared.weight.shape != (self.remap.new_vocab_size, width)
+                or shared.weight.dtype != dtype or shared.weight.device != device
+                or shared.remap.orig_vocab_size != self.remap.orig_vocab_size
+                or any(t.dtype != torch.long for r in (shared.remap, self.remap)
+                       for t in (r.new_to_orig, r.orig_to_new))
+                or not torch.equal(shared.remap.new_to_orig, self.remap.new_to_orig)
+                or not torch.equal(shared.remap.orig_to_new, self.remap.orig_to_new)):
+            raise ValueError("CompactLMHead shared embedding must match the vocabulary mapping, width, dtype and device")
 
     @property
     def weight(self) -> torch.Tensor:

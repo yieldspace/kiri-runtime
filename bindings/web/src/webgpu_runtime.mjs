@@ -15,6 +15,35 @@ export const KIRI_U_MODE = Object.freeze({
   LINEAR: 2,
 });
 
+// The quantized kernels reconstruct X/Y from @builtin(num_workgroups)
+// and the Z tile. Keep the common one-tile dispatch unchanged.
+export function kernelGrid(gx, gy, limit) {
+  const nx = Math.ceil(gx / limit), ny = Math.ceil(gy / limit);
+  if (![gx, gy, limit].every(n => Number.isSafeInteger(n) && n > 0) || nx * ny > limit) {
+    throw new RangeError(`WebGPU dispatch exceeds device limits (${gx} x ${gy})`);
+  }
+  return [Math.ceil(gx / nx), Math.ceil(gy / ny), nx * ny];
+}
+
+// Error scopes belong to a device and are stack ordered. Pop them before
+// awaiting anything so concurrent sessions cannot consume each other's errors.
+export async function checkedGPU(device, submit) {
+  device.pushErrorScope("out-of-memory");
+  device.pushErrorScope("validation");
+  let result;
+  try {
+    result = submit();
+  } catch (error) {
+    result = Promise.reject(error);
+  }
+  const checks = [device.popErrorScope(), device.popErrorScope(), result];
+  const settled = await Promise.allSettled(checks);
+  for (const r of settled) if (r.status === "rejected") throw r.reason;
+  const error = settled[0].value || settled[1].value;
+  if (error) throw new Error(`WebGPU: ${error.message}`);
+  return settled[2].value;
+}
+
 const PIPELINE_NAMES = Object.freeze([
   "w4_linear",
   "w8_linear",
@@ -27,8 +56,12 @@ const PIPELINE_NAMES = Object.freeze([
   "lrq_u_add",
 ]);
 
-function align4(n) {
-  return Math.max(4, (n + 3) & ~3);
+function align4(n, limit = Number.MAX_SAFE_INTEGER) {
+  const size = Math.max(4, Math.ceil(n / 4) * 4);
+  if (!Number.isSafeInteger(n) || n < 0 || size > limit) {
+    throw new RangeError(`Invalid WebGPU buffer size: ${n}`);
+  }
+  return size;
 }
 
 function toUint8View(src) {
@@ -46,14 +79,14 @@ function toUint8View(src) {
 function bytesEqual(a, b) {
   if (a.byteLength !== b.byteLength) return false;
   const len = a.byteLength;
-  const len4 = len & ~3;
+  const words = Math.floor(len / 4);
   if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
-    const u32a = new Uint32Array(a.buffer, a.byteOffset, len4 >> 2);
-    const u32b = new Uint32Array(b.buffer, b.byteOffset, len4 >> 2);
+    const u32a = new Uint32Array(a.buffer, a.byteOffset, words);
+    const u32b = new Uint32Array(b.buffer, b.byteOffset, words);
     for (let i = 0; i < u32a.length; i++) {
       if (u32a[i] !== u32b[i]) return false;
     }
-    for (let i = len4; i < len; i++) {
+    for (let i = words * 4; i < len; i++) {
       if (a[i] !== b[i]) return false;
     }
     return true;
@@ -180,6 +213,7 @@ export class KiriWebGPURuntime {
   constructor(device, adapter, wgslSource, options = {}) {
     this.backend = "webgpu";
     this.device = device;
+    this._ownsDevice = Boolean(options.ownsDevice);
     this.adapter = adapter || null;
     this._adapterInfo = {};
     this._destroyed = false;
@@ -284,7 +318,7 @@ export class KiriWebGPURuntime {
 
   uploadBuffer(src, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) {
     const view = toUint8View(src);
-    const paddedSize = align4(view.byteLength);
+    const paddedSize = align4(view.byteLength, this.device.limits?.maxBufferSize);
     const buf = this.device.createBuffer({
       size: paddedSize,
       usage,
@@ -301,7 +335,7 @@ export class KiriWebGPURuntime {
 
   createStorageBuffer(byteSize, usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST) {
     return this.device.createBuffer({
-      size: align4(byteSize),
+      size: align4(byteSize, this.device.limits?.maxBufferSize),
       usage,
     });
   }
@@ -323,20 +357,21 @@ export class KiriWebGPURuntime {
   }
 
   async readFloat32(gpuBuf, count) {
-    const byteSize = align4(count * 4);
+    const byteSize = align4(count * 4, this.device.limits?.maxBufferSize);
     const staging = this.device.createBuffer({
       size: byteSize,
       usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
     });
-    const enc = this.device.createCommandEncoder();
-    enc.copyBufferToBuffer(gpuBuf, 0, staging, 0, byteSize);
-    this.device.queue.submit([enc.finish()]);
-    await staging.mapAsync(GPUMapMode.READ);
-    const mapped = staging.getMappedRange(0, count * 4);
-    const out = new Float32Array(mapped.slice(0));
-    staging.unmap();
-    staging.destroy();
-    return out;
+    try {
+      const enc = this.device.createCommandEncoder();
+      enc.copyBufferToBuffer(gpuBuf, 0, staging, 0, byteSize);
+      this.device.queue.submit([enc.finish()]);
+      await staging.mapAsync(GPUMapMode.READ);
+      return new Float32Array(staging.getMappedRange(0, count * 4)).slice();
+    } finally {
+      if (staging.mapState === "mapped") staging.unmap();
+      staging.destroy();
+    }
   }
 
   _makeBindGroup(uniformBuf, b1, b2, b3, b4, b5, b6) {
@@ -355,6 +390,9 @@ export class KiriWebGPURuntime {
   }
 
   _dispatch(encoder, pipelineName, bindGroup, gx, gy = 1, gz = 1) {
+    const limit = this.device.limits.maxComputeWorkgroupsPerDimension;
+    if (gz !== 1) throw new RangeError("WebGPU Z is reserved for dispatch tiles");
+    [gx, gy, gz] = kernelGrid(gx, gy, limit);
     const pass = encoder.beginComputePass();
     pass.setPipeline(this._pipelines[pipelineName]);
     pass.setBindGroup(0, bindGroup);
@@ -567,25 +605,36 @@ export class KiriWebGPURuntime {
   // High-level TypedArray async API (matching KiriWasmRuntime)
   // -------------------------------------------------------------------------
 
+  async _withBuffers(submit) {
+    const owned = [];
+    const own = buffer => { owned.push(buffer); return buffer; };
+    const upload = (data, usage) => own(this.uploadBuffer(data, usage));
+    try {
+      return await checkedGPU(this.device, () => submit(upload, own));
+    } finally {
+      for (const buf of owned) buf.destroy();
+    }
+  }
+
   async w4Linear({
     M, N, K, x, qweightPacked, scales, zeros = null, bias = null,
     groupSize = 0, symmetric = true,
     xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32,
     zDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
   }) {
-    const xBuf = this.uploadBuffer(x);
-    const qwBuf = this.uploadBuffer(qweightPacked);
-    const sBuf = this.uploadBuffer(scales);
-    const zBuf = zeros != null ? this.uploadBuffer(zeros) : null;
-    const bBuf = bias != null ? this.uploadBuffer(bias) : null;
-    const { outBuf } = this.w4LinearGpu({
-      M, N, K, xBuf, qwBuf, scalesBuf: sBuf, zerosBuf: zBuf, biasBuf: bBuf,
-      groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
+    return this._withBuffers((upload, own) => {
+      const xBuf = upload(x);
+      const qwBuf = upload(qweightPacked);
+      const sBuf = upload(scales);
+      const zBuf = zeros != null ? upload(zeros) : null;
+      const bBuf = bias != null ? upload(bias) : null;
+      const outBuf = own(this.createStorageBuffer(M * N * 4));
+      this.w4LinearGpu({
+        outBuf, M, N, K, xBuf, qwBuf, scalesBuf: sBuf, zerosBuf: zBuf, biasBuf: bBuf,
+        groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
+      });
+      return this.readFloat32(outBuf, M * N);
     });
-    const out = await this.readFloat32(outBuf, M * N);
-    xBuf.destroy(); qwBuf.destroy(); sBuf.destroy();
-    zBuf?.destroy(); bBuf?.destroy(); outBuf.destroy();
-    return out;
   }
 
   async w8Linear({
@@ -594,19 +643,19 @@ export class KiriWebGPURuntime {
     xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32,
     zDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
   }) {
-    const xBuf = this.uploadBuffer(x);
-    const qwBuf = this.uploadBuffer(qweight);
-    const sBuf = this.uploadBuffer(scales);
-    const zBuf = zeros != null ? this.uploadBuffer(zeros) : null;
-    const bBuf = bias != null ? this.uploadBuffer(bias) : null;
-    const { outBuf } = this.w8LinearGpu({
-      M, N, K, xBuf, qwBuf, scalesBuf: sBuf, zerosBuf: zBuf, biasBuf: bBuf,
-      groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
+    return this._withBuffers((upload, own) => {
+      const xBuf = upload(x);
+      const qwBuf = upload(qweight);
+      const sBuf = upload(scales);
+      const zBuf = zeros != null ? upload(zeros) : null;
+      const bBuf = bias != null ? upload(bias) : null;
+      const outBuf = own(this.createStorageBuffer(M * N * 4));
+      this.w8LinearGpu({
+        outBuf, M, N, K, xBuf, qwBuf, scalesBuf: sBuf, zerosBuf: zBuf, biasBuf: bBuf,
+        groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
+      });
+      return this.readFloat32(outBuf, M * N);
     });
-    const out = await this.readFloat32(outBuf, M * N);
-    xBuf.destroy(); qwBuf.destroy(); sBuf.destroy();
-    zBuf?.destroy(); bBuf?.destroy(); outBuf.destroy();
-    return out;
   }
 
   async e8Linear({
@@ -614,18 +663,18 @@ export class KiriWebGPURuntime {
     kLevel = 4, groupBlocks = 0, useLut = undefined,
     xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
   }) {
-    const xBuf = this.uploadBuffer(x);
-    const cBuf = this.uploadBuffer(codes);
-    const sBuf = this.uploadBuffer(scales);
-    const bBuf = bias != null ? this.uploadBuffer(bias) : null;
-    const { outBuf } = this.e8LinearGpu({
-      M, N, K, xBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: bBuf,
-      kLevel, groupBlocks, useLut, xDtype, sDtype, bDtype,
+    return this._withBuffers((upload, own) => {
+      const xBuf = upload(x);
+      const cBuf = upload(codes);
+      const sBuf = upload(scales);
+      const bBuf = bias != null ? upload(bias) : null;
+      const outBuf = own(this.createStorageBuffer(M * N * 4));
+      this.e8LinearGpu({
+        outBuf, M, N, K, xBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: bBuf,
+        kLevel, groupBlocks, useLut, xDtype, sDtype, bDtype,
+      });
+      return this.readFloat32(outBuf, M * N);
     });
-    const out = await this.readFloat32(outBuf, M * N);
-    xBuf.destroy(); cBuf.destroy(); sBuf.destroy();
-    bBuf?.destroy(); outBuf.destroy();
-    return out;
   }
 
   async fwhtBlock({
@@ -633,15 +682,16 @@ export class KiriWebGPURuntime {
     strideIn = nHead, strideOut = nHead,
     inverse = false, xDtype = KIRI_DT.F32,
   }) {
-    const xBuf = this.uploadBuffer(x);
-    const sBuf = this.uploadBuffer(signs);
-    const { outBuf } = this.fwhtBlockGpu({
-      M, nHead, blockSize, xBuf, signsBuf: sBuf,
-      strideIn, strideOut, inverse, xDtype,
+    return this._withBuffers((upload, own) => {
+      const xBuf = upload(x);
+      const sBuf = upload(signs);
+      const outBuf = own(this.createStorageBuffer(M * strideOut * 4));
+      this.fwhtBlockGpu({
+        outBuf, M, nHead, blockSize, xBuf, signsBuf: sBuf,
+        strideIn, strideOut, inverse, xDtype,
+      });
+      return this.readFloat32(outBuf, M * strideOut);
     });
-    const out = await this.readFloat32(outBuf, M * strideOut);
-    xBuf.destroy(); sBuf.destroy(); outBuf.destroy();
-    return out;
   }
 
   async fwhtCached({
@@ -651,21 +701,29 @@ export class KiriWebGPURuntime {
   }) {
     const xView = toUint8View(x);
     const signsView = toUint8View(signs);
-    const key = `${M}:${nHead}:${strideIn}:${strideOut}:${blockSize}:${inverse ? 1 : 0}:${xDtype}`;
-    let outBuf = this.fwhtCache.lookup(key, xView, signsView);
-    if (!outBuf) {
-      const xBuf = this.uploadBuffer(xView);
-      const sBuf = this.uploadBuffer(signsView);
-      const res = this.fwhtBlockGpu({
-        M, nHead, blockSize, xBuf, signsBuf: sBuf,
-        strideIn, strideOut, inverse, xDtype,
+    const key = [M, nHead, strideIn, strideOut, blockSize, Boolean(inverse), xDtype].join(":");
+    const cached = this.fwhtCache.lookup(key, xView, signsView);
+    if (cached) return checkedGPU(this.device, () => this.readFloat32(cached, M * strideOut));
+    // Snapshot keys before the first await: callers may reuse their inputs.
+    const xCopy = new Uint8Array(xView), signsCopy = new Uint8Array(signsView);
+    let outBuf;
+    try {
+      const result = await this._withBuffers(upload => {
+        outBuf = this.createStorageBuffer(M * strideOut * 4);
+        this.fwhtBlockGpu({
+          M, nHead, blockSize, xBuf: upload(xCopy), signsBuf: upload(signsCopy),
+          strideIn, strideOut, inverse, xDtype, outBuf,
+        });
+        return this.readFloat32(outBuf, M * strideOut);
       });
-      outBuf = res.outBuf;
-      this.fwhtCache.store(key, xView, signsView, outBuf, M * strideOut * 4);
-      xBuf.destroy();
-      sBuf.destroy();
+      if (!this._destroyed) {
+        this.fwhtCache.store(key, xCopy, signsCopy, outBuf, M * strideOut * 4);
+        outBuf = null;
+      }
+      return result;
+    } finally {
+      outBuf?.destroy();
     }
-    return this.readFloat32(outBuf, M * strideOut);
   }
 
   async fwhtE8Linear({
@@ -673,19 +731,19 @@ export class KiriWebGPURuntime {
     kLevel = 4, groupBlocks = 0, blockSize = 128,
     xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
   }) {
-    const xBuf = this.uploadBuffer(x);
-    const sgBuf = this.uploadBuffer(signs);
-    const cBuf = this.uploadBuffer(codes);
-    const sBuf = this.uploadBuffer(scales);
-    const bBuf = bias != null ? this.uploadBuffer(bias) : null;
-    const { outBuf } = this.fwhtE8LinearGpu({
-      M, N, K, xBuf, signsBuf: sgBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: bBuf,
-      kLevel, groupBlocks, blockSize, xDtype, sDtype, bDtype,
+    return this._withBuffers((upload, own) => {
+      const xBuf = upload(x);
+      const sgBuf = upload(signs);
+      const cBuf = upload(codes);
+      const sBuf = upload(scales);
+      const bBuf = bias != null ? upload(bias) : null;
+      const outBuf = own(this.createStorageBuffer(M * N * 4));
+      this.fwhtE8LinearGpu({
+        outBuf, M, N, K, xBuf, signsBuf: sgBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: bBuf,
+        kLevel, groupBlocks, blockSize, xDtype, sDtype, bDtype,
+      });
+      return this.readFloat32(outBuf, M * N);
     });
-    const out = await this.readFloat32(outBuf, M * N);
-    xBuf.destroy(); sgBuf.destroy(); cBuf.destroy(); sBuf.destroy();
-    bBuf?.destroy(); outBuf.destroy();
-    return out;
   }
 
   async lrqUAdd({
@@ -694,20 +752,19 @@ export class KiriWebGPURuntime {
     hDtype = KIRI_DT.F32, uWDtype = KIRI_DT.F32,
     uSDtype = KIRI_DT.F32, uZDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
   }) {
-    const hBuf = this.uploadBuffer(h);
-    const uwBuf = this.uploadBuffer(uWeight);
-    const usBuf = uScales != null ? this.uploadBuffer(uScales) : null;
-    const uzBuf = uZeros != null ? this.uploadBuffer(uZeros) : null;
-    const bBuf = bias != null ? this.uploadBuffer(bias) : null;
-    const yBuf = this.uploadBuffer(y, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
-    this.lrqUAddGpu({
-      M, N, R, hBuf, uWeightBuf: uwBuf, uScalesBuf: usBuf, uZerosBuf: uzBuf, biasBuf: bBuf, yBuf,
-      uMode, uGroupSize, uSymmetric, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
+    return this._withBuffers((upload) => {
+      const hBuf = upload(h);
+      const uwBuf = upload(uWeight);
+      const usBuf = uScales != null ? upload(uScales) : null;
+      const uzBuf = uZeros != null ? upload(uZeros) : null;
+      const bBuf = bias != null ? upload(bias) : null;
+      const yBuf = upload(y, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+      this.lrqUAddGpu({
+        M, N, R, hBuf, uWeightBuf: uwBuf, uScalesBuf: usBuf, uZerosBuf: uzBuf, biasBuf: bBuf, yBuf,
+        uMode, uGroupSize, uSymmetric, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
+      });
+      return this.readFloat32(yBuf, M * N);
     });
-    const out = await this.readFloat32(yBuf, M * N);
-    hBuf.destroy(); uwBuf.destroy(); usBuf?.destroy(); uzBuf?.destroy();
-    bBuf?.destroy(); yBuf.destroy();
-    return out;
   }
 
   async e8LrqLinear({
@@ -719,36 +776,35 @@ export class KiriWebGPURuntime {
     hDtype = KIRI_DT.F32, uWDtype = KIRI_DT.F32,
     uSDtype = KIRI_DT.F32, uZDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
   }) {
-    const xBuf = this.uploadBuffer(x);
-    const hBuf = this.uploadBuffer(h);
-    const cBuf = this.uploadBuffer(codes);
-    const sBuf = this.uploadBuffer(scales);
-    const uwBuf = this.uploadBuffer(uWeight);
-    const usBuf = uScales != null ? this.uploadBuffer(uScales) : null;
-    const uzBuf = uZeros != null ? this.uploadBuffer(uZeros) : null;
-    const bBuf = bias != null ? this.uploadBuffer(bias) : null;
-    const yBuf = this.createStorageBuffer(M * N * 4);
+    return this._withBuffers((upload, own) => {
+      const xBuf = upload(x);
+      const hBuf = upload(h);
+      const cBuf = upload(codes);
+      const sBuf = upload(scales);
+      const uwBuf = upload(uWeight);
+      const usBuf = uScales != null ? upload(uScales) : null;
+      const uzBuf = uZeros != null ? upload(uZeros) : null;
+      const bBuf = bias != null ? upload(bias) : null;
+      const yBuf = own(this.createStorageBuffer(M * N * 4));
 
-    // Encode E8 + LRQ-U(+bias) into a single command submission
-    const enc = this.device.createCommandEncoder();
-    const e8Res = this.e8LinearGpu({
-      M, N, K, xBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: null,
-      outBuf: yBuf, encoder: enc,
-      kLevel, groupBlocks, xDtype, sDtype, bDtype,
-    });
-    const uRes = this.lrqUAddGpu({
-      M, N, R, hBuf, uWeightBuf: uwBuf, uScalesBuf: usBuf, uZerosBuf: uzBuf, biasBuf: bBuf,
-      yBuf, encoder: enc,
-      uMode, uGroupSize, uSymmetric, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
-    });
-    this.device.queue.submit([enc.finish()]);
+      // Encode E8 + LRQ-U(+bias) into a single command submission
+      const enc = this.device.createCommandEncoder();
+      const e8Res = this.e8LinearGpu({
+        M, N, K, xBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: null,
+        outBuf: yBuf, encoder: enc,
+        kLevel, groupBlocks, xDtype, sDtype, bDtype,
+      });
+      own(e8Res.uniformBuf);
+      const uRes = this.lrqUAddGpu({
+        M, N, R, hBuf, uWeightBuf: uwBuf, uScalesBuf: usBuf, uZerosBuf: uzBuf, biasBuf: bBuf,
+        yBuf, encoder: enc,
+        uMode, uGroupSize, uSymmetric, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
+      });
+      own(uRes.uniformBuf);
+      this.device.queue.submit([enc.finish()]);
 
-    const out = await this.readFloat32(yBuf, M * N);
-    e8Res.uniformBuf.destroy(); uRes.uniformBuf.destroy();
-    xBuf.destroy(); hBuf.destroy(); cBuf.destroy(); sBuf.destroy();
-    uwBuf.destroy(); usBuf?.destroy(); uzBuf?.destroy(); bBuf?.destroy();
-    yBuf.destroy();
-    return out;
+      return this.readFloat32(yBuf, M * N);
+    });
   }
 
   destroy() {
@@ -769,7 +825,7 @@ export class KiriWebGPURuntime {
       // ignore
     }
     try {
-      this.device.destroy();
+      if (this._ownsDevice) this.device.destroy();
     } catch {
       // ignore
     }
@@ -803,19 +859,24 @@ export async function loadKiriWebGPU(options = {}) {
     typeof options === "string" || (typeof URL !== "undefined" && options instanceof URL)
       ? { wgslUrl: options }
       : options || {};
-  if (!globalThis.navigator?.gpu) {
-    throw new Error("WebGPU is not available in this runtime (navigator.gpu missing)");
-  }
-  const adapter = opts.adapter || (await globalThis.navigator.gpu.requestAdapter());
-  if (!adapter) {
-    throw new Error("WebGPU adapter unavailable (requestAdapter returned null)");
-  }
-  // Core WGSL only — request zero optional features!
-  const device = opts.device || (await adapter.requestDevice({ requiredFeatures: [] }));
+  const adapter = opts.adapter || (!opts.device && await globalThis.navigator?.gpu?.requestAdapter({
+    powerPreference: opts.powerPreference,
+  }));
+  if (!adapter && !opts.device) throw new Error("WebGPU adapter unavailable");
   const wgslSource = await resolveWgslSource(opts);
-  const runtime = new KiriWebGPURuntime(device, adapter, wgslSource, opts);
-  await runtime._checkCompilation();
-  return runtime;
+  const device = opts.device || (await adapter.requestDevice({ requiredFeatures: [] }));
+  let runtime;
+  try {
+    await checkedGPU(device, () => {
+      runtime = new KiriWebGPURuntime(device, adapter, wgslSource, { ...opts, ownsDevice: !opts.device });
+      return runtime._checkCompilation();
+    });
+    return runtime;
+  } catch (error) {
+    if (runtime) runtime.destroy();
+    else if (!opts.device) device.destroy();
+    throw error;
+  }
 }
 
 export async function loadKiriWebRuntime({

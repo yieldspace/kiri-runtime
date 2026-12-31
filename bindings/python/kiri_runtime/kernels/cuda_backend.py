@@ -9,6 +9,7 @@ with `torch.cuda.CUDAGraph` capture and replay).
 from __future__ import annotations
 
 import ctypes
+from contextlib import contextmanager
 import os
 import subprocess
 import tempfile
@@ -528,16 +529,39 @@ def _chunk_m_threshold(dtype: torch.dtype) -> int:
     return 32
 
 
+@contextmanager
+def _capture_scratch():
+    """Keep every address used by a graph alive, even if a later op grows a buffer."""
+    previous = getattr(_SCRATCH_TLS, "capture", None)
+    retained = []
+    _SCRATCH_TLS.capture = ({}, retained)
+    try:
+        yield retained
+    finally:
+        _SCRATCH_TLS.capture = previous
+
+
 def _get_chunk_scratch(device: torch.device, dtype: torch.dtype, chunk_n: int, k_dim: int) -> torch.Tensor:
-    cache: Optional[Dict[Tuple[torch.device, torch.dtype], torch.Tensor]] = getattr(_SCRATCH_TLS, "cache", None)
-    if cache is None:
-        cache = {}
-        _SCRATCH_TLS.cache = cache
-    key = (device, dtype)
+    stream = torch.cuda.current_stream(device)
+    key = (stream.device, stream.cuda_stream, dtype)
+    scope = getattr(_SCRATCH_TLS, "capture", None)
+    if scope is not None:
+        cache, retained = scope
+    elif torch.cuda.is_current_stream_capturing():
+        # External captures use the graph-private PyTorch allocator.
+        return torch.empty((chunk_n, k_dim), device=device, dtype=dtype)
+    else:
+        if not hasattr(_SCRATCH_TLS, "cache"):
+            _SCRATCH_TLS.cache = {}
+        cache, retained = _SCRATCH_TLS.cache, None
     needed = chunk_n * k_dim
     buf = cache.get(key)
     if buf is None or buf.numel() < needed:
         buf = torch.empty((needed,), device=device, dtype=dtype)
+        if retained is not None:
+            retained.append(buf)
+        elif len(cache) >= 16 and key not in cache:
+            cache.pop(next(iter(cache)))
         cache[key] = buf
     return buf[:needed].view(chunk_n, k_dim)
 

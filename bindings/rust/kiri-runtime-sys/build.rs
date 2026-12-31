@@ -28,6 +28,31 @@ fn has_core_sources(root: &Path) -> bool {
         && root.join("core/kiri_graph_executor.cpp").is_file()
 }
 
+fn avx2_flags(target_arch: &str, msvc: bool) -> &'static [&'static str] {
+    if target_arch != "x86_64" {
+        return &[];
+    }
+    let mode = env::var("KIRI_ENABLE_AVX2").unwrap_or_else(|_| {
+        // A target requiring AVX2 alone need not support FMA or F16C.
+        let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+        if ["avx2", "fma", "f16c"]
+            .iter()
+            .all(|flag| features.split(',').any(|f| f == *flag))
+        {
+            "on".into()
+        } else {
+            "auto".into()
+        }
+    });
+    match (mode.trim().to_ascii_lowercase().as_str(), msvc) {
+        ("" | "auto", true) => &["/DKIRI_RUNTIME_AVX2=1"],
+        ("" | "auto", false) => &["-DKIRI_RUNTIME_AVX2=1"],
+        ("1" | "on" | "true" | "yes", true) => &["/arch:AVX2"],
+        ("1" | "on" | "true" | "yes", false) => &["-mavx2", "-mfma", "-mf16c"],
+        _ => &[],
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     // Prefer repository root (../../../) when building inside the monorepo, and
@@ -80,13 +105,7 @@ fn main() {
     let force_source = env::var("KIRI_FORCE_BUILD_FROM_SOURCE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let enable_avx2 = env::var("KIRI_ENABLE_AVX2")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or_else(|_| {
-            env::var("CARGO_CFG_TARGET_FEATURE")
-                .map(|feats| feats.split(',').any(|f| f == "avx2"))
-                .unwrap_or(false)
-        });
+    let cpu_flags = avx2_flags(&target_arch, is_msvc);
 
     let linux_openblas = if target_os == "linux" {
         detect_linux_openblas()
@@ -136,7 +155,7 @@ fn main() {
         });
         out_dir
     } else if is_msvc {
-        compile_static_lib_msvc(&include_dir, &core_dir, &out_dir, &target_arch, enable_avx2);
+        compile_static_lib_msvc(&include_dir, &core_dir, &out_dir, cpu_flags);
         out_dir
     } else {
         // 2. Compile C++20 sources directly into OUT_DIR/libkiri_runtime.a
@@ -145,8 +164,7 @@ fn main() {
             &core_dir,
             &out_dir,
             &target_os,
-            &target_arch,
-            enable_avx2,
+            cpu_flags,
             &linux_openblas,
         );
         out_dir
@@ -323,8 +341,7 @@ fn compile_static_lib_msvc(
     include_dir: &Path,
     core_dir: &Path,
     out_dir: &Path,
-    target_arch: &str,
-    enable_avx2: bool,
+    cpu_flags: &[&str],
 ) {
     let sources = [
         core_dir.join("kiri_cpu_kernels.cpp"),
@@ -354,9 +371,7 @@ fn compile_static_lib_msvc(
             .arg(format!("/I{}", include_dir.display()))
             .arg(format!("/I{}", core_dir.display()));
 
-        if enable_avx2 && target_arch == "x86_64" {
-            cmd.arg("/arch:AVX2");
-        }
+        cmd.args(cpu_flags);
 
         cmd.arg("/c").arg(src).arg(format!("/Fo{}", obj.display()));
 
@@ -394,8 +409,7 @@ fn compile_static_lib_unix(
     core_dir: &Path,
     out_dir: &Path,
     target_os: &str,
-    target_arch: &str,
-    enable_avx2: bool,
+    cpu_flags: &[&str],
     linux_openblas: &LinuxOpenBlas,
 ) {
     let sources = [
@@ -425,9 +439,7 @@ fn compile_static_lib_unix(
             .arg(format!("-I{}", include_dir.display()))
             .arg(format!("-I{}", core_dir.display()));
 
-        if enable_avx2 && target_arch == "x86_64" {
-            cmd.arg("-mavx2").arg("-mfma").arg("-mf16c");
-        }
+        cmd.args(cpu_flags);
         if target_os == "macos" || target_os == "ios" {
             cmd.arg("-DKIRI_USE_ACCELERATE=1")
                 .arg("-DACCELERATE_NEW_LAPACK=1");

@@ -263,6 +263,16 @@ def _resolve_zeros(
     return z, _dtype_code(z)
 
 
+def _check_quant_params(x, scales, zeros, bias, n, k, g) -> None:
+    shape = (n, (k + g - 1) // g)
+    if scales.shape != shape or scales.device != x.device or scales.dtype not in _DTYPE_SUFFIX:
+        raise ValueError(f"Metal scales must be floating point with shape {shape} on the input device")
+    if zeros is not None and (zeros.shape != shape or zeros.device != x.device):
+        raise ValueError(f"Metal zero points must have shape {shape} on the input device")
+    if bias is not None and (bias.shape != (n,) or bias.device != x.device):
+        raise ValueError(f"Metal bias must have shape ({n},) on the input device")
+
+
 def w4_linear(
     x: torch.Tensor,
     qweight_packed: torch.Tensor,
@@ -289,11 +299,15 @@ def w4_linear(
     b, bias_dt, has_bias = _resolve_bias(bias, x.device)
 
     g = k if group_size <= 0 else min(k, int(group_size))
+    if qw.shape != (n, (k + 1) // 2) or qw.dtype != torch.uint8 or qw.device != x.device:
+        raise ValueError("Expected packed uint8 Metal W4 weights on the input device")
+    _check_quant_params(x, sc, None if symmetric else zeros, bias, n, k, g)
     n_g = int(sc.shape[1])
     packed_stride = int(qw.shape[1])
     scale_dt = _dtype_code(sc)
 
     suffix = _DTYPE_SUFFIX[x2d.dtype]
+    symmetric = bool(symmetric) or zeros is None
     sym_tag = "sym" if symmetric else "asym"
     y2d = torch.empty((m, n), dtype=x2d.dtype, device=x2d.device)
 
@@ -379,10 +393,14 @@ def w8_linear(
     b, bias_dt, has_bias = _resolve_bias(bias, x.device)
 
     g = k if group_size <= 0 else min(k, int(group_size))
+    if qw.shape != (n, k) or qw.dtype != torch.int8 or qw.device != x.device:
+        raise ValueError("Expected int8 Metal W8 weights on the input device")
+    _check_quant_params(x, sc, None if symmetric else zeros, bias, n, k, g)
     n_g = int(sc.shape[1])
     scale_dt = _dtype_code(sc)
 
     suffix = _DTYPE_SUFFIX[x2d.dtype]
+    symmetric = bool(symmetric) or zeros is None
     sym_tag = "sym" if symmetric else "asym"
     y2d = torch.empty((m, n), dtype=x2d.dtype, device=x2d.device)
 
