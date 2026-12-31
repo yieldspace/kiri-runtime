@@ -15,6 +15,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ._cache import autocast_enabled, versions
+from .ops import _linear
 
 from kiri_runtime.kernels import fused_e8_linear, fused_fwht_block, fused_fwht_e8_linear
 from kiri_runtime.layers.quant import dct_sign_orthogonal
@@ -1271,7 +1272,7 @@ class SeedVQLinear(_SeedVQBase):
         else:
             w = self.dequantize_weight(dtype=x.dtype)
         b = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x, w, b)
+        return _linear(x, w, b)
 
     def extra_repr(self) -> str:
         return (

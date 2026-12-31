@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from kiri_runtime.kernels import fused_w4_linear, fused_w8_linear
+from .ops import _linear
 
 
 @dataclass(frozen=True)
@@ -398,7 +399,7 @@ class QuantizedLinear(_QuantizedModuleBase):
                 return out
         w = self._dequantize_2d(dtype=x.dtype)
         b = self.bias.to(x.dtype) if self.bias is not None else None
-        return F.linear(x, w, b)
+        return _linear(x, w, b)
 
     def extra_repr(self) -> str:
         return (

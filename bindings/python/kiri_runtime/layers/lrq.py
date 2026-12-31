@@ -6,9 +6,9 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from kiri_runtime.kernels import fused_lrq_linear
+from .ops import _linear
 
 
 def _mod_weight_2d(m: nn.Module, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
@@ -38,7 +38,7 @@ def _apply_lrq_branch(m: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if isinstance(m, nn.Linear) and m.weight.dtype != x.dtype:
         w = m.weight.to(x.dtype)
         b = m.bias.to(x.dtype) if m.bias is not None else None
-        return F.linear(x, w, b)
+        return _linear(x, w, b)
     return m(x)
 
 

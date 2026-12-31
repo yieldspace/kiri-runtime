@@ -7,7 +7,8 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+
+from .ops import _linear
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +212,7 @@ class ResidualBypassBlock(nn.Module):
     @staticmethod
     def _apply_linear_like(mod: nn.Module, z: torch.Tensor, dt: torch.dtype) -> torch.Tensor:
         if isinstance(mod, nn.Linear):
-            return F.linear(z, mod.weight.to(dt), mod.bias.to(dt) if mod.bias is not None else None)
+            return _linear(z, mod.weight.to(dt), mod.bias.to(dt) if mod.bias is not None else None)
         return mod(z)
 
     def _apply_transform(self, x: torch.Tensor) -> torch.Tensor:
@@ -745,7 +746,7 @@ class CompactLMHead(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.shared_embedding is not None:
-            logits = F.linear(x, self.shared_embedding.weight, self.bias_param)
+            logits = _linear(x, self.shared_embedding.weight, self.bias_param)
         else:
             logits = self.proj(x)
         if self.expand_output:

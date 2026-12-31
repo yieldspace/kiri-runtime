@@ -13,6 +13,15 @@ import torch
 import torch.nn as nn
 
 
+def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
+    # Multi-row F.linear can silently drop the bias on virtualized MPS
+    # (pytorch/pytorch#212046). Use addmm to keep a single rounding step.
+    if bias is not None and x.device.type == "mps" and x.ndim >= 2:
+        out = torch.addmm(bias, x.flatten(0, -2), weight.t())
+        return out.reshape(x.shape[:-1] + (weight.size(0),))
+    return torch.nn.functional.linear(x, weight, bias)
+
+
 class RelShift(nn.Module):
     """Relative positional attention shift (`rel_shift` Graph IR op).
 
