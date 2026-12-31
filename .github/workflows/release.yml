@@ -190,27 +190,5 @@ jobs:
           cargo publish -p kiri-runtime-sys --no-verify
           sleep 30
           cargo publish -p kiri-runtime --no-verify
-
-  publish-npm:
-    name: Publish to npm (Opt-in)
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package-npm, github-release]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: npm-tarball
-          path: dist-npm
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
-      - name: Publish tarball when NPM_TOKEN is configured
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "NPM_TOKEN not set; skipping npm publish."
-            exit 0
-          fi
-          npm publish --access public dist-npm/*.tgz
+  # npm publishing is handled by the dedicated `.github/workflows/publish-npm.yml`
+  # workflow (supports npm Trusted Publishing via OIDC as well as NPM_TOKEN).

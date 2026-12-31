@@ -1,0 +1,81 @@
+name: Publish npm
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish @yieldspace/kiri-runtime to npm
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          echo "Tag version:     $TAG_VERSION"
+          echo "Package version: $PKG_VERSION"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+
+      - name: Verify syntax, tarball contents, and clean ESM import
+        run: |
+          node --check src/index.mjs
+          node --check src/graph_session.mjs
+          node --check src/bundle_session.mjs
+          node --check src/wasm_runtime.mjs
+          node --check src/webgpu_runtime.mjs
+          node --check src/web_runtime.mjs
+
+          npm pack --dry-run
+          TGZ="$(npm pack --silent)"
+          TMP_DIR="$(mktemp -d)"
+          tar -xzf "$TGZ" -C "$TMP_DIR"
+          rm -f "$TGZ"
+
+          node --input-type=module -e "
+            const root = await import('${TMP_DIR}/package/src/index.mjs');
+            const bundle = await import('${TMP_DIR}/package/src/bundle_session.mjs');
+            if (typeof root.KiriWebSession !== 'function') throw new Error('Missing KiriWebSession');
+            if (typeof root.KiriBundleSession !== 'function') throw new Error('Missing KiriBundleSession');
+            if (typeof bundle.KiriBundleSession !== 'function') throw new Error('Missing bundle KiriBundleSession');
+            console.log('Verified tarball exports:', Object.keys(root).join(', '));
+          "
+          test -f "${TMP_DIR}/package/dist/kiri_runtime.wasm"
+          test -f "${TMP_DIR}/package/LICENSE"
+          rm -rf "$TMP_DIR"
+
+      - name: Publish @yieldspace/kiri-runtime to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          DIST_TAG_ARGS=()
+          if [[ "$PKG_VERSION" == *-* ]]; then
+            DIST_TAG_ARGS=(--tag next)
+          fi
+
+          if [ -n "$NPM_TOKEN" ]; then
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+            npm publish --provenance --access public "${DIST_TAG_ARGS[@]}"
+          else
+            # npm Trusted Publishing (OIDC) requires npm >= 11.5.1
+            npm install -g npm@latest
+            npm publish --access public "${DIST_TAG_ARGS[@]}"
+          fi
