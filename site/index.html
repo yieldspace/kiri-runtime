@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KIRI Runtime — Zero-Allocation Inference Engine for Edge &amp; Browser</title>
+    <title>KIRI Runtime — Dedicated Inference Runtime for KIRI-Optimized Models</title>
     <meta
       name="description"
-      content="A lightweight, static-arena inference runtime for KIRI-family models across C/C++20, Rust, Python, and Web browsers (Core WebGPU & 526 KB zero-import WASM)."
+      content="The standalone, zero-allocation inference runtime built specifically to execute models optimized by KIRI Optimizer — across C/C++20, Rust, NumPy-only Python, and Web browsers (Core WebGPU & 526 KB zero-import WASM)."
     />
     <link rel="stylesheet" href="./style.css" />
   </head>
@@ -18,10 +18,10 @@
           <span class="brand-name">KIRI Runtime</span>
         </a>
         <nav class="nav-links" aria-label="Primary Navigation">
-          <a href="#features">Features</a>
-          <a href="#benchmarks">Benchmarks</a>
+          <a href="#workflow">How It Works</a>
+          <a href="#features">Runtime Design</a>
+          <a href="#benchmarks">Optimized Models</a>
           <a href="#demo">Live Demo</a>
-          <a href="#architecture">Backends</a>
           <a href="#quickstart">Quick Start</a>
         </nav>
         <div class="nav-actions">
@@ -42,25 +42,29 @@
       <!-- HERO SECTION -->
       <section class="hero-section">
         <div class="hero-eyebrow">
-          <span class="pill accent">Apache-2.0 Open Source</span>
+          <span class="pill accent">Built for KIRI Optimizer</span>
           <span class="pill ok"><span class="dot"></span>Zero Runtime Allocations</span>
           <span class="pill violet">526 KB · 0-Import WASM</span>
+          <span class="pill">Apache-2.0 Open Source</span>
         </div>
 
         <h1 class="hero-title">
-          One ultra-compact inference runtime.<br />
-          <span>From C++ &amp; Rust to Browser WebGPU.</span>
+          The inference runtime for<br />
+          <span>KIRI-optimized models.</span>
         </h1>
 
         <p class="hero-lead">
-          <strong>KIRI Runtime</strong> (<em>Keep Invariant Rotated Intervention</em>) executes KIRI-family
-          models with pre-planned static memory arenas, zero heap allocations during inference, and a single
-          portable graph format — spanning LLMs, real-time streaming speech recognition, neural TTS, and
-          vision across native and browser targets.
+          <strong>KIRI Runtime</strong> is the standalone, zero-allocation execution engine built specifically
+          to run models compressed and optimized by <strong>KIRI Optimizer</strong>
+          (<em>Keep Invariant Rotated Intervention</em>). Take any optimized
+          <code>kiri_graph.json</code> + <code>model.safetensors</code> bundle and execute its fused
+          quantized &amp; structural kernels natively across <strong>C/C++20, Rust, NumPy-only Python, and
+          Web browsers</strong> — with zero optimizer dependencies and zero heap allocations during inference.
         </p>
 
         <div class="hero-cta">
-          <a href="#demo" class="btn primary lg">Try Live WebGPU Demo ↓</a>
+          <a href="#demo" class="btn primary lg">Run an Optimized Model Live ↓</a>
+          <a href="#workflow" class="btn lg">Optimizer → Runtime Flow</a>
           <a href="#quickstart" class="btn lg">Quick Start</a>
           <a
             href="https://github.com/yieldspace/kiri-runtime"
@@ -74,102 +78,175 @@
 
         <div class="stat-strip" aria-label="Runtime Highlights">
           <div class="stat-item">
-            <div class="stat-num">526 KB</div>
-            <div class="stat-label">Standalone WASM32+SIMD128 binary with 0 host imports</div>
+            <div class="stat-num accent">Native KIRI Ops</div>
+            <div class="stat-label">Fused E8 lattice, W4/W8, FWHT, LRQ &amp; compiled graph kernels for KIRI-optimized weights</div>
           </div>
           <div class="stat-item">
             <div class="stat-num emerald">0</div>
-            <div class="stat-label">Heap allocations or GC pauses inside <code>run()</code></div>
+            <div class="stat-label">Heap allocations or GC pauses inside <code>run()</code> via pre-planned static arenas</div>
           </div>
           <div class="stat-item">
-            <div class="stat-num accent">Core WGSL</div>
-            <div class="stat-label">WebGPU compute shaders with <code>requiredFeatures: []</code></div>
+            <div class="stat-num violet">526 KB</div>
+            <div class="stat-label">Freestanding WASM32+SIMD128 binary (0 imports) + Core WGSL WebGPU</div>
           </div>
           <div class="stat-item">
-            <div class="stat-num violet">4 Targets</div>
-            <div class="stat-label">C/C++20 · Rust · NumPy-only Python · Browser ES Modules</div>
+            <div class="stat-num">4 Targets</div>
+            <div class="stat-label">Deploy one optimized bundle to C/C++20 · Rust · NumPy-only Python · Browser</div>
           </div>
         </div>
       </section>
 
-      <!-- SECTION 1: WHY KIRI RUNTIME -->
+      <!-- SECTION 1: OPTIMIZER -> RUNTIME WORKFLOW -->
+      <section id="workflow" class="section">
+        <div class="section-head">
+          <span class="section-kicker">Two-Stage Architecture</span>
+          <h2>Optimize offline with KIRI Optimizer. Run anywhere with KIRI Runtime.</h2>
+          <p>
+            KIRI cleanly separates <strong>offline model optimization</strong> from
+            <strong>production inference</strong>. KIRI Optimizer does the heavy lifting once;
+            KIRI Runtime ships only the ultra-compact engine required to execute the optimized output at full speed.
+          </p>
+        </div>
+
+        <div class="pipeline-grid" aria-label="KIRI Optimizer to KIRI Runtime Pipeline">
+          <article class="pipeline-card">
+            <div class="pipeline-head">
+              <span class="pipeline-step">Stage 01 · Offline</span>
+              <span class="pill violet">Optimization</span>
+            </div>
+            <h3>KIRI Optimizer</h3>
+            <p>
+              Compresses and transforms standard models offline — applying structural optimization,
+              quantization (E8 lattice, W4/W8, FWHT, LRQ), and static graph lowering — without
+              touching production dependencies.
+            </p>
+            <ul class="pipeline-list">
+              <li>Compresses FP16 models (e.g. 1.2 GB → 309 MB)</li>
+              <li>Lowers graphs into Multi-Function Graph IR</li>
+              <li>Never needed at deployment or inference time</li>
+            </ul>
+          </article>
+
+          <div class="pipeline-connector" aria-hidden="true">→</div>
+
+          <article class="pipeline-card bundle">
+            <div class="pipeline-head">
+              <span class="pipeline-step">Portable Artifact</span>
+              <span class="pill">2 Files</span>
+            </div>
+            <h3>KIRI-Optimized Bundle</h3>
+            <p>
+              A self-contained, framework-independent pair of files that captures the optimized
+              weights, fused operator schedule, and pre-planned activation memory layout.
+            </p>
+            <ul class="pipeline-list">
+              <li><code>kiri_graph.json</code> — Multi-Function Graph IR</li>
+              <li><code>model.safetensors</code> — Zero-copy optimized weights</li>
+              <li>Bit-consistent across native &amp; browser targets</li>
+            </ul>
+          </article>
+
+          <div class="pipeline-connector" aria-hidden="true">→</div>
+
+          <article class="pipeline-card highlight">
+            <div class="pipeline-head">
+              <span class="pipeline-step">Stage 02 · Deployment</span>
+              <span class="pill accent">This Runtime</span>
+            </div>
+            <h3>KIRI Runtime</h3>
+            <p>
+              The dedicated inference engine that executes KIRI-optimized bundles directly on edge
+              CPUs, GPUs, and browsers — executing fused quantized kernels inside a static memory arena.
+            </p>
+            <ul class="pipeline-list">
+              <li>Direct execution of KIRI-optimized formats</li>
+              <li><code>run_alloc_count == 0</code> static arena execution</li>
+              <li>WebGPU · 526 KB WASM · C/C++20 · Rust · Python</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <!-- SECTION 2: WHY KIRI RUNTIME -->
       <section id="features" class="section">
         <div class="section-head">
-          <span class="section-kicker">Core Design</span>
-          <h2>Built for predictable latency and minimal footprint</h2>
+          <span class="section-kicker">Purpose-Built Runtime</span>
+          <h2>Engineered specifically for KIRI-optimized representations</h2>
           <p>
-            Instead of shipping gigabytes of framework dependencies, KIRI Runtime compiles models into a
-            compact Multi-Function Graph IR paired with zero-copy <code>.safetensors</code> weights.
+            Generic inference engines force compressed models back into dense float buffers or pull in
+            gigabytes of framework runtime. KIRI Runtime executes KIRI Optimizer outputs natively end-to-end.
           </p>
         </div>
 
         <div class="feature-grid">
           <article class="feature-card">
-            <div class="feature-icon accent">◫</div>
-            <h3>Static Activation Arena</h3>
+            <div class="feature-icon accent">◈</div>
+            <h3>Fused KIRI-Optimized Kernels</h3>
             <p>
-              Tensor lifetimes are planned once at load time into a single aligned contiguous buffer
-              (FP32 or FP16). Forward passes execute with <code>run_alloc_count == 0</code> and dynamic
-              sequence shapes without reallocating memory.
+              Executes KIRI Optimizer's quantized and factorized operators directly — including E8
+              lattice, W4/W8, FWHT transforms, and low-rank residual (LRQ) paths — without
+              materializing dense FP16/FP32 weight matrices in memory.
             </p>
           </article>
 
           <article class="feature-card">
-            <div class="feature-icon emerald">⚡</div>
-            <h3>Core WebGPU + Automatic WASM Fallback</h3>
+            <div class="feature-icon emerald">◫</div>
+            <h3>Static Activation Arena (Zero Allocs)</h3>
             <p>
-              Runs natively on browser GPUs using standard Core WGSL with zero optional extensions,
-              and seamlessly falls back to the freestanding 526 KB WASM32+SIMD128 engine when WebGPU
-              is unavailable — 100% client-side, zero bytes sent to a server.
+              Tensor lifetimes in the exported Graph IR are planned once at load time into a single
+              aligned contiguous buffer (FP32 or FP16). Forward passes run with
+              <code>run_alloc_count == 0</code> across dynamic shapes and stateful KV-caches.
             </p>
           </article>
 
           <article class="feature-card">
-            <div class="feature-icon violet">◈</div>
-            <h3>Multi-Function Graph IR v2</h3>
+            <div class="feature-icon violet">⚡</div>
+            <h3>Core WebGPU + 526 KB WASM Fallback</h3>
             <p>
-              Package multi-stage pipelines — autoregressive KV-cached LLM decoding, streaming speech
-              encoders + decoders, or TTS backbones — into one <code>kiri_graph.json</code> bundle
-              with per-function backend routing and shared weight deduplication.
+              Runs KIRI-optimized bundles directly on browser GPUs using standard Core WGSL
+              (<code>requiredFeatures: []</code>, 3D tiling for 150k+ vocab) and falls back
+              automatically to a freestanding 526 KB WASM32+SIMD128 binary with 0 host imports.
             </p>
           </article>
 
           <article class="feature-card">
             <div class="feature-icon amber">⌘</div>
-            <h3>Single C++20 Core, Four Idiomatic Bindings</h3>
+            <h3>Zero Optimizer or Framework Lock-In</h3>
             <p>
-              Embed the stable C11/C++20 ABI directly in native apps, call it safely from Rust, run
-              Python inference with only NumPy installed (PyTorch optional), or import the zero-dependency
-              browser ES module directly from any static host.
+              Ship zero training or optimizer packages to production. Load the same optimized bundle
+              from C/C++20 (stable C11 ABI), safe Rust crates, NumPy-only Python (no PyTorch
+              required), or zero-dependency browser ES modules.
             </p>
           </article>
         </div>
       </section>
 
-      <!-- SECTION 2: REAL-WORLD WORKLOADS & BENCHMARKS -->
+      <!-- SECTION 3: REAL-WORLD WORKLOADS & BENCHMARKS -->
       <section id="benchmarks" class="section">
         <div class="section-head">
-          <span class="section-kicker">Verified Workloads</span>
-          <h2>One engine across LLMs, streaming speech, and edge devices</h2>
+          <span class="section-kicker">Optimized Models in Action</span>
+          <h2>Real KIRI-optimized models running locally in the browser</h2>
           <p>
-            Measured directly in Chrome on Apple Silicon (M4, Core WebGPU + 0-import WASM) with
-            zero server round-trips and zero runtime heap allocations.
+            Each model below was compressed and exported by <strong>KIRI Optimizer</strong>, then
+            executed directly by <strong>KIRI Runtime</strong> in Chrome (Apple Silicon M4, Core
+            WebGPU + 0-import WASM) with zero server round-trips and zero runtime heap allocations.
           </p>
         </div>
 
         <div class="bench-grid">
           <article class="bench-card">
             <div class="bench-top">
-              <span class="pill accent">Autoregressive LLM</span>
+              <span class="pill accent">KIRI-Optimized LLM</span>
               <span class="bench-tag">1.2 GB FP16 → 309 MB (3.9× smaller)</span>
             </div>
             <h3>Qwen3-0.6B (151,936 Vocab · Thinking Mode)</h3>
             <p>
-              Full 28-layer causal LLM compressed 3.9× from 1.2 GB FP16 to 309 MB, running with
-              stateful KV-cache, dynamic RoPE offsets, and live token streaming in the browser.
+              Full 28-layer causal LLM optimized 3.9× by KIRI Optimizer from 1.2 GB FP16 into a
+              309 MB bundle, executed by KIRI Runtime with stateful KV-cache, dynamic RoPE offsets,
+              and live token streaming in the browser.
             </p>
             <dl class="bench-metrics">
-              <div><dt>Bundle Size</dt><dd class="emerald">309 MB</dd></div>
+              <div><dt>Optimized Bundle</dt><dd class="emerald">309 MB</dd></div>
               <div><dt>Static Arena</dt><dd>28.0 MB</dd></div>
               <div><dt>Chrome WebGPU</dt><dd class="emerald">~12 tok/s</dd></div>
               <div><dt>Heap Allocs</dt><dd class="emerald">0</dd></div>
@@ -178,13 +255,14 @@
 
           <article class="bench-card">
             <div class="bench-top">
-              <span class="pill ok">Streaming Speech ASR</span>
+              <span class="pill ok">KIRI-Optimized ASR</span>
               <span class="bench-tag">2.78× faster than real-time</span>
             </div>
             <h3>Streaming Bilingual Speech Recognition</h3>
             <p>
-              Hybrid multi-function bundle routing chunked audio encoding to WebGPU and low-latency
-              token decoding to WASM SIMD128 in the same browser tab.
+              Multi-function KIRI-optimized speech bundle executed with per-function backend routing —
+              chunked audio encoding on Core WebGPU and low-latency token decoding on WASM SIMD128 in
+              the same browser tab.
             </p>
             <dl class="bench-metrics">
               <div><dt>WebGPU RTF</dt><dd class="emerald">0.360×</dd></div>
@@ -196,23 +274,24 @@
         </div>
       </section>
 
-      <!-- SECTION 3: EMBEDDED LIVE DEMO (QWEN3-0.6B) -->
+      <!-- SECTION 4: EMBEDDED LIVE DEMO (QWEN3-0.6B) -->
       <section id="demo" class="section demo-section">
         <div class="section-head">
           <span class="section-kicker">Interactive Demo</span>
-          <h2>See what KIRI Runtime can do — right inside this tab</h2>
+          <h2>Run a KIRI-optimized model — right inside this tab</h2>
           <p>
-            As a concrete example, test <strong>Qwen3-0.6B</strong> compressed from
-            <strong>1.2 GB FP16 → 309 MB (3.9× smaller)</strong> running 100% locally in your browser
-            via WebGPU or WASM — or run an instant zero-download engine self-test first.
+            Try a real <strong>Qwen3-0.6B</strong> bundle compressed by <strong>KIRI Optimizer</strong>
+            from <strong>1.2 GB FP16 → 309 MB (3.9× smaller)</strong> and executed 100% locally by
+            <strong>KIRI Runtime</strong> on WebGPU or WASM — or run an instant zero-download runtime
+            self-test first.
           </p>
         </div>
 
         <!-- Zero-Download Instant Browser Self-Test -->
         <div class="selftest-banner">
           <div class="selftest-copy">
-            <strong>Instant Browser Verification (0 MB download)</strong>
-            <span>Compile and execute an in-memory graph on both WASM SIMD128 and WebGPU to verify this browser.</span>
+            <strong>Instant Runtime Self-Test (0 MB download)</strong>
+            <span>Execute an in-memory KIRI Graph IR on both WASM SIMD128 and WebGPU to verify this browser.</span>
           </div>
           <div class="selftest-actions">
             <button id="btn-selftest" class="btn">Run Self-Test</button>
@@ -224,9 +303,9 @@
         <div class="demo-frame">
           <div class="demo-frame-header">
             <div class="demo-frame-title">
-              <span class="pill accent">Live Demo</span>
-              <strong>Qwen3-0.6B Local Chat</strong>
-              <span class="demo-frame-sub">1.2 GB → 309 MB (3.9× smaller) · Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Offline Cacheable</span>
+              <span class="pill accent">KIRI-Optimized Bundle</span>
+              <strong>Qwen3-0.6B on KIRI Runtime</strong>
+              <span class="demo-frame-sub">Optimized 1.2 GB → 309 MB (3.9× smaller) · Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Offline Cacheable</span>
             </div>
             <div class="demo-frame-badges">
               <span id="badge-offline" class="pill">Not Cached</span>
@@ -362,12 +441,12 @@
 
             <div id="chat-thread" class="chat-thread" aria-live="polite">
               <div class="empty-state" id="chat-empty">
-                <h3>Try KIRI Runtime with Qwen3-0.6B</h3>
+                <h3>Execute a KIRI-Optimized Qwen3-0.6B Bundle</h3>
                 <p>
-                  Click <strong>Load Model</strong> above (or pick a local exported bundle folder) to load
-                  <code>kiri_graph.json</code>, <code>model.safetensors</code>, and
-                  <code>tokenizer.json</code> into the browser's WebGPU or WASM engine. Once cached,
-                  it continues working completely offline.
+                  Click <strong>Load Model</strong> above (or select any local folder exported by
+                  <strong>KIRI Optimizer</strong>) to load <code>kiri_graph.json</code>,
+                  <code>model.safetensors</code>, and <code>tokenizer.json</code> directly into
+                  KIRI Runtime's WebGPU or WASM engine. Once cached, it works completely offline.
                 </p>
               </div>
             </div>
@@ -384,36 +463,15 @@
         </div>
       </section>
 
-      <!-- SECTION 4: ARCHITECTURE & BACKENDS -->
+      <!-- SECTION 5: CROSS-PLATFORM BACKENDS -->
       <section id="architecture" class="section">
         <div class="section-head">
-          <span class="section-kicker">Architecture &amp; Portability</span>
-          <h2>Export once, execute anywhere</h2>
+          <span class="section-kicker">Cross-Platform Execution</span>
+          <h2>One KIRI-optimized bundle, every hardware target</h2>
           <p>
-            Every binding reads the exact same Graph IR and <code>.safetensors</code> bundle,
-            selecting the fastest hardware backend available on each target.
+            Export once from <strong>KIRI Optimizer</strong> and run the exact same Graph IR +
+            <code>.safetensors</code> bundle across browser and native backends with bit-consistent outputs.
           </p>
-        </div>
-
-        <div class="arch-flow" aria-label="Execution Pipeline Diagram">
-          <div class="arch-node">
-            <div class="arch-node-label">Model Bundle</div>
-            <strong>kiri_graph.json + model.safetensors</strong>
-            <span>Multi-function IR · Shared zero-copy weights</span>
-          </div>
-          <div class="arch-arrow" aria-hidden="true">→</div>
-          <div class="arch-node highlight">
-            <div class="arch-node-label">Static Planner</div>
-            <strong>KIRI Static Arena Engine</strong>
-            <span>Single-buffer allocation · Dynamic shapes · 0 run() allocs</span>
-          </div>
-          <div class="arch-arrow" aria-hidden="true">→</div>
-          <div class="arch-targets">
-            <span class="arch-chip">WebGPU (Core WGSL)</span>
-            <span class="arch-chip">WASM32 SIMD128 (526 KB)</span>
-            <span class="arch-chip">Apple Silicon (NEON / Metal)</span>
-            <span class="arch-chip">x86-64 CPU &amp; NVIDIA CUDA</span>
-          </div>
         </div>
 
         <div class="table-wrap">
@@ -462,12 +520,16 @@
         </div>
       </section>
 
-      <!-- SECTION 5: MULTI-LANGUAGE QUICK START -->
+      <!-- SECTION 6: MULTI-LANGUAGE QUICK START -->
       <section id="quickstart" class="section">
         <div class="section-head">
-          <span class="section-kicker">Developer Experience</span>
-          <h2>Quick Start in your language</h2>
-          <p>Drop KIRI Runtime into a web app, Python service, Rust binary, or C++ codebase in minutes.</p>
+          <span class="section-kicker">Deploy Optimized Bundles</span>
+          <h2>Run your KIRI-optimized model in minutes</h2>
+          <p>
+            Point KIRI Runtime at any <code>kiri_graph.json</code> + <code>model.safetensors</code>
+            bundle exported by <strong>KIRI Optimizer</strong> — zero optimizer or training framework
+            dependencies required in production.
+          </p>
         </div>
 
         <div class="code-showcase">
@@ -479,8 +541,9 @@
             <button id="btn-copy-code" class="btn copy-btn" type="button">Copy</button>
           </div>
 
-          <pre class="code-pane active" data-lang-pane="web"><code>import { KiriBundleSession } from "@kiri-runtime/web";
+          <pre class="code-pane active" data-lang-pane="web"><code>import { KiriBundleSession } from "@yieldspace/kiri-runtime";
 
+// Load a bundle exported by KIRI Optimizer
 const bundle = await KiriBundleSession.load(
   "./kiri_graph.json",
   "./model.safetensors",
@@ -495,12 +558,13 @@ await bundle.runPipeline(
   }
 );</code></pre>
 
-          <pre class="code-pane" data-lang-pane="python"><code># Install (NumPy-only inference — PyTorch not required)
+          <pre class="code-pane" data-lang-pane="python"><code># Install (NumPy-only inference — no PyTorch or optimizer required)
 pip install kiri-runtime
 
 from kiri_runtime import BundleSession
 import numpy as np
 
+# Load a bundle exported by KIRI Optimizer
 with BundleSession.load("kiri_graph.json") as sess:
     out = sess.run_pipeline(
         {"input_ids": np.array([[151644, 872, 198]], dtype=np.int64)},
@@ -512,6 +576,7 @@ with BundleSession.load("kiri_graph.json") as sess:
 use kiri_runtime::Session;
 
 fn main() -> Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    // Load a model bundle exported by KIRI Optimizer
     let mut sess = Session::load("kiri_graph.json", "model.safetensors")?;
     let input = [0.5_f32, -0.25, 1.0, -0.75];
     sess.set_input_f32("x", &amp;input, &amp;[1, 4])?;
@@ -525,6 +590,7 @@ fn main() -> Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
 #include &lt;stdio.h&gt;
 
 int main(void) {
+    // Load a model bundle exported by KIRI Optimizer
     KiriSession* sess = kiri_session_load("kiri_graph.json", "model.safetensors");
     const float input[4] = {0.5f, -0.25f, 1.0f, -0.75f};
     const int64_t shape[2] = {1, 4};
@@ -545,7 +611,7 @@ int main(void) {
 
       <footer class="footer">
         <div class="footer-left">
-          <strong>KIRI Runtime</strong> · Apache-2.0 License · Built by Yieldspace
+          <strong>KIRI Runtime</strong> · Dedicated runtime for KIRI-optimized models · Apache-2.0 License · Built by Yieldspace
         </div>
         <div class="footer-links">
           <a href="https://github.com/yieldspace/kiri-runtime" target="_blank" rel="noopener noreferrer">GitHub</a>
