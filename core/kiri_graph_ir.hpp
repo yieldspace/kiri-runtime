@@ -1150,7 +1150,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     for (int32_t id : graph.input_ids) if (!check_io(id, true)) return false;
     for (size_t i = 0; i < graph.ops.size(); ++i) {
         const auto& op = graph.ops[i];
-        if (op.inputs.empty() || op.outputs.size() != 1) {
+        if ((op.inputs.empty() && op.op != "constant") || op.outputs.size() != 1) {
             err = "Op #" + to_str(i) + " requires inputs and exactly one output";
             return false;
         }

@@ -103,6 +103,19 @@ def _is_quantized_embedding(mod: nn.Module) -> bool:
     )
 
 
+def _is_seed_vq_embedding(mod: nn.Module) -> bool:
+    return (
+        mod.__class__.__name__ == "SeedVQEmbedding"
+        and hasattr(mod, "codes")
+        and hasattr(mod, "scales")
+        and hasattr(mod, "spec")
+    )
+
+
+def _is_snake1d(mod: nn.Module) -> bool:
+    return mod.__class__.__name__ == "Snake1d" and hasattr(mod, "alpha")
+
+
 def _is_lrq_linear(mod: nn.Module) -> bool:
     if isinstance(mod, LRQLinear):
         return True
@@ -1314,6 +1327,43 @@ class _GraphBuilder:
             sym_exprs=out_sym,
         )
 
+    def _emit_seed_vq_embedding(
+        self,
+        mod: Any,
+        x_t: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+        in_sym: List[SymDim],
+    ) -> "_TracedTensor":
+        out_sym = list(in_sym) + [int(mod.embedding_dim)]
+        spec = mod.spec
+        n_blocks = (int(mod.embedding_dim) + 7) // 8
+        g_blk = n_blocks if int(spec.group_size) <= 0 else max(1, int(spec.group_size) // 8)
+        w_map: Dict[str, str] = {
+            "codes": self.add_weight(f"{prefix}.codes", mod.codes),
+            "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+        }
+        if getattr(mod, "scale_row", None) is not None:
+            w_map["scale_row"] = self.add_weight(f"{prefix}.scale_row", mod.scale_row)
+        attrs: Dict[str, Any] = {
+            "k_level": int(spec.e8_k),
+            "group_blocks": int(g_blk),
+            "embedding_dim": int(mod.embedding_dim),
+        }
+        if bool(getattr(spec, "use_fwht", False)):
+            eff_bs = int(spec.fwht_block_size) if int(spec.fwht_block_size) > 0 else int(mod.embedding_dim)
+            w_map["fwht_signs"] = self.add_fwht_signs(int(mod.embedding_dim), int(spec.fwht_seed))
+            attrs["fwht_block_size"] = eff_bs
+        return self.emit_op(
+            "e8_embedding",
+            [x_t.kiri_tid],
+            out_raw,
+            weights=w_map,
+            attrs=attrs,
+            out_name=f"{prefix}.out",
+            sym_exprs=out_sym,
+        )
+
     def _emit_leaf_module(
         self,
         mod: nn.Module,
@@ -1467,6 +1517,13 @@ class _GraphBuilder:
 
         if _is_quantized_embedding(mod):
             return self._emit_quantized_embedding(mod, x_t, prefix, out_raw, in_sym)
+
+        if _is_seed_vq_embedding(mod):
+            return self._emit_seed_vq_embedding(mod, x_t, prefix, out_raw, in_sym)
+
+        if _is_snake1d(mod):
+            w_map = {"alpha": self.add_weight(f"{prefix}.alpha", mod.alpha.detach().reshape(-1), force_f32=True)}
+            return self.emit_op("snake1d", [x_t.kiri_tid], out_raw, weights=w_map, out_name=f"{prefix}.out", sym_exprs=in_sym)
 
         if isinstance(mod, nn.SiLU):
             return self.emit_op("silu", [x_t.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=in_sym)
@@ -1913,6 +1970,8 @@ def _is_leaf_module(mod: nn.Module) -> bool:
     if (
         _is_seed_vq_linear(mod)
         or _is_seed_vq_conv1d(mod)
+        or _is_seed_vq_embedding(mod)
+        or _is_snake1d(mod)
         or _is_quantized_linear(mod)
         or _is_quantized_conv1d(mod)
         or _is_quantized_embedding(mod)
@@ -2021,6 +2080,10 @@ class _TracedTensor(torch.Tensor):
             return builder.emit_op("relu", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
         if func in (torch.tanh, torch.Tensor.tanh, F.tanh) and isinstance(args[0], _TracedTensor):
             return builder.emit_op("tanh", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
+        if func in (torch.sin, torch.Tensor.sin) and isinstance(args[0], _TracedTensor):
+            return builder.emit_op("sin", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
+        if func in (torch.cos, torch.Tensor.cos) and isinstance(args[0], _TracedTensor):
+            return builder.emit_op("cos", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid))
         if func in (torch.sigmoid, torch.Tensor.sigmoid, F.sigmoid) and isinstance(args[0], _TracedTensor):
             return builder.emit_op(
                 "sigmoid", [args[0].kiri_tid], raw_out, sym_exprs=builder.get_sym_exprs(args[0].kiri_tid)
@@ -2403,19 +2466,35 @@ class _TracedTensor(torch.Tensor):
                 return builder.emit_op("matmul", [a.kiri_tid, b.kiri_tid], raw_out, sym_exprs=out_sym)
 
         # Elementwise add / sub / mul / div / scalar scale
+        def _as_const(obj: Any) -> Optional["_TracedTensor"]:
+            if isinstance(obj, _TracedTensor):
+                return obj
+            if isinstance(obj, torch.Tensor):
+                c_raw = obj.detach().contiguous()
+                wname = builder.add_weight(f"const_{len(builder.ops)}_{len(builder.weights)}", c_raw, force_f32=c_raw.is_floating_point())
+                return builder.emit_op("constant", [], c_raw, weights={"value": wname}, sym_exprs=[int(d) for d in c_raw.shape])
+            return None
+
         if func in (torch.add, torch.Tensor.add, torch.Tensor.__add__, torch.Tensor.__radd__):
             a, b = args[0], args[1]
             alpha = float(kwargs.get("alpha", 1.0))
-            if isinstance(a, _TracedTensor) and isinstance(b, _TracedTensor):
-                op_name = "residual_add" if alpha != 1.0 else "add"
-                attrs = {"alpha": alpha} if alpha != 1.0 else None
-                out_sym = _broadcast_sym(builder.get_sym_exprs(a.kiri_tid), builder.get_sym_exprs(b.kiri_tid))
-                return builder.emit_op(op_name, [a.kiri_tid, b.kiri_tid], raw_out, attrs=attrs, sym_exprs=out_sym)
+            if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+                ta, tb = _as_const(a), _as_const(b)
+                if ta is not None and tb is not None:
+                    op_name = "residual_add" if alpha != 1.0 else "add"
+                    attrs = {"alpha": alpha} if alpha != 1.0 else None
+                    out_sym = _broadcast_sym(builder.get_sym_exprs(ta.kiri_tid), builder.get_sym_exprs(tb.kiri_tid))
+                    return builder.emit_op(op_name, [ta.kiri_tid, tb.kiri_tid], raw_out, attrs=attrs, sym_exprs=out_sym)
 
             if isinstance(a, _TracedTensor) and isinstance(b, (int, float)) and a._raw.is_floating_point():
                 return builder.emit_op(
                     "scale", [a.kiri_tid], raw_out, attrs={"alpha": 1.0, "bias": alpha * float(b)},
                     sym_exprs=builder.get_sym_exprs(a.kiri_tid),
+                )
+            if isinstance(b, _TracedTensor) and isinstance(a, (int, float)) and b._raw.is_floating_point():
+                return builder.emit_op(
+                    "scale", [b.kiri_tid], raw_out, attrs={"alpha": 1.0, "bias": float(a)},
+                    sym_exprs=builder.get_sym_exprs(b.kiri_tid),
                 )
 
         if func in (torch.sub, torch.Tensor.sub, torch.Tensor.__sub__):
@@ -2431,9 +2510,11 @@ class _TracedTensor(torch.Tensor):
 
         if func in (torch.mul, torch.Tensor.mul, torch.Tensor.__mul__, torch.Tensor.__rmul__):
             a, b = args[0], args[1]
-            if isinstance(a, _TracedTensor) and isinstance(b, _TracedTensor):
-                out_sym = _broadcast_sym(builder.get_sym_exprs(a.kiri_tid), builder.get_sym_exprs(b.kiri_tid))
-                return builder.emit_op("mul", [a.kiri_tid, b.kiri_tid], raw_out, sym_exprs=out_sym)
+            if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+                ta, tb = _as_const(a), _as_const(b)
+                if ta is not None and tb is not None:
+                    out_sym = _broadcast_sym(builder.get_sym_exprs(ta.kiri_tid), builder.get_sym_exprs(tb.kiri_tid))
+                    return builder.emit_op("mul", [ta.kiri_tid, tb.kiri_tid], raw_out, sym_exprs=out_sym)
             if isinstance(a, _TracedTensor) and isinstance(b, (int, float)):
                 return builder.emit_op(
                     "scale",

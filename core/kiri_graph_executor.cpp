@@ -653,6 +653,10 @@ enum class OpKind : uint8_t {
     Log,
     Sqrt,
     Tanh,
+    Sin,
+    Cos,
+    Snake1d,
+    Constant,
     Sigmoid,
     Pow,
     Scale,
@@ -667,6 +671,7 @@ enum class OpKind : uint8_t {
     ReduceMean,
     Argmax,
     Embedding,
+    E8Embedding,
     Transpose,
     Reshape,
     Concat,
@@ -1052,6 +1057,11 @@ struct CompiledOp {
     bool flag1 = false; // u_is_int8 / has_inner_ffn / transpose_a / interleaved / pad_reflect / has_out_len / unbatched
     bool flag2 = false; // normalized / istft_mag_phase / reduce_scalar_1d / rope_has_dyn_pos
     ActKind act = ActKind::Silu;
+
+    // Optional fused vertical epilogue (linear / e8_linear / w4_linear / w8_linear)
+    ActKind fused_act = ActKind::None;
+    bool fused_residual = false;
+    float fused_residual_alpha = 1.0f;
 
     // Float attributes
     float f0 = 0.0f; // eps / alpha / scale / rope_theta / exponent
@@ -1629,6 +1639,9 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
         case OpKind::Log:
         case OpKind::Sqrt:
         case OpKind::Tanh:
+        case OpKind::Sin:
+        case OpKind::Cos:
+        case OpKind::Snake1d:
         case OpKind::Sigmoid:
         case OpKind::Scale:
         case OpKind::Cast: {
@@ -1938,12 +1951,19 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
             }
             break;
         }
-        case OpKind::Embedding: {
+        case OpKind::Embedding:
+        case OpKind::E8Embedding: {
             if (s0.ndim + 1 > KIRI_MAX_RANK) return false;
             sout.ndim = s0.ndim + 1;
             for (int i = 0; i < s0.ndim; ++i) sout.dims[i] = s0.dims[i];
             sout.dims[s0.ndim] = cop.K;
             cop.M = static_cast<int>(cop.in_numels[0]);
+            break;
+        }
+        case OpKind::Constant: {
+            if (!cop.w0) return false;
+            sout.ndim = static_cast<int>(cop.w0->shape.size());
+            for (int i = 0; i < sout.ndim; ++i) sout.dims[i] = cop.w0->shape[static_cast<size_t>(i)];
             break;
         }
         case OpKind::Transpose: {
@@ -2371,6 +2391,13 @@ bool validate_op_layout(const CompiledOp& op) {
         case OpKind::Embedding:
             return (op.in_dtypes[0] == KIRI_DTYPE_I64 || op.in_dtypes[0] == KIRI_DTYPE_I32) &&
                    is_float_dtype(op.out_dtype) && valid_lrank(op.w0, op.w1, op.N, op.K, op.group_size);
+        case OpKind::E8Embedding:
+            return (op.in_dtypes[0] == KIRI_DTYPE_I64 || op.in_dtypes[0] == KIRI_DTYPE_I32) &&
+                   is_float_dtype(op.out_dtype) && op.w0 && op.w0->dtype == KIRI_DTYPE_U8 && op.w1;
+        case OpKind::Snake1d:
+            return is_float_dtype(op.in_dtypes[0]) && is_float_dtype(op.out_dtype) && op.w0 && op.w0->numel() > 0;
+        case OpKind::Constant:
+            return op.w0 != nullptr;
         case OpKind::Gather:
             return op.in_dtypes[0] == op.out_dtype &&
                    (op.in_dtypes[1] == KIRI_DTYPE_I32 || op.in_dtypes[1] == KIRI_DTYPE_I64);
@@ -2381,19 +2408,64 @@ bool validate_op_layout(const CompiledOp& op) {
             return op.in_dtypes[0] == op.out_dtype;
         case OpKind::Argmax:
             return op.out_dtype == KIRI_DTYPE_I64;
+        case OpKind::Linear:
+        case OpKind::E8Linear:
+        case OpKind::W4Linear:
+        case OpKind::W8Linear:
+            return fp && (!op.fused_residual || (op.num_inputs >= 2 && is_float_dtype(op.in_dtypes[1])));
         default: return fp;
     }
 }
 
 bool valid_arity(const Str& name, int n) {
+    if (name == "constant") return n == 0;
     if (name == "concat") return n > 0;
     if (name == "sdpa") return n == 3 || n == 4;
     if (name == "where") return n == 3;
+    if (name == "linear" || name == "e8_linear" || name == "w4_linear" || name == "w8_linear") return n == 1 || n == 2;
     if (name == "rope" || name == "istft" || name == "pow" || name == "div") return n == 1 || n == 2;
     if (name == "add" || name == "mul" || name == "residual_add" || name == "matmul" ||
         name == "gather" || name == "sub" || name == "length_regulate" ||
         name == "repeat_interleave") return n == 2;
     return n == 1;
+}
+
+bool parse_fused_epilogue(
+    const OpDesc& od,
+    const TensorDesc* out_td,
+    const TensorDesc* in1_td,
+    CompiledOp& cop,
+    kiri::Str& err
+) {
+    kiri::Str act_str = od.attrs.get_string("fused_act", "");
+    if (act_str.empty() || act_str == "none") {
+        cop.fused_act = ActKind::None;
+    } else if (act_str == "silu") {
+        cop.fused_act = ActKind::Silu;
+    } else if (act_str == "gelu") {
+        cop.fused_act = ActKind::Gelu;
+    } else if (act_str == "gelu_tanh") {
+        cop.fused_act = ActKind::GeluTanh;
+    } else if (act_str == "relu") {
+        cop.fused_act = ActKind::Relu;
+    } else {
+        err = "Unsupported fused_act '" + act_str + "' on op '" + od.op + "'";
+        return false;
+    }
+
+    cop.fused_residual = od.attrs.get_bool("fused_residual", false);
+    cop.fused_residual_alpha = static_cast<float>(od.attrs.get_double("fused_residual_alpha", 1.0));
+    if (cop.fused_residual) {
+        if (cop.num_inputs < 2 || in1_td == nullptr || out_td == nullptr) {
+            err = "fused_residual on '" + od.op + "' requires residual tensor at inputs[1]";
+            return false;
+        }
+        if (in1_td->numel() != out_td->numel()) {
+            err = "fused_residual shape mismatch on '" + od.op + "'";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool compile_session(KiriSession& sess, kiri::Str& err) {
@@ -2603,6 +2675,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 uint64_t need = (uint64_t(cop.M) * cop.K + uint64_t(cop.M) * cop.N) * sizeof(float);
                 max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
             }
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "e8_linear") {
             cop.kind = OpKind::E8Linear;
@@ -2681,6 +2754,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 if (cop.w5) reserve_quant(cop.M, cop.N, cop.R, group_count(cop.R, cop.group_size),
                                           cop.w3->dtype == KIRI_DTYPE_U8 ? cop.M : 0, false, false, false);
             }
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "w4_linear" || name == "w8_linear") {
             const bool w4 = name == "w4_linear";
@@ -2710,6 +2784,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             }
             reserve_quant(cop.M, cop.N, cop.K, ng, w4 && gemv_split(cop.M), !cop.flag0,
                           cop.in_dtypes[0] != KIRI_DTYPE_F32, cop.w3 != nullptr);
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "shared_fwht") {
             cop.kind = OpKind::SharedFwht;
@@ -3168,6 +3243,43 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.M = static_cast<int>(cop.in_numels[0]);
             cop.group_size = static_cast<int>(od.attrs.get_int("group_size", 0));
         }
+        else if (name == "e8_embedding") {
+            cop.kind = OpKind::E8Embedding;
+            if (!in0_td || !out_td || out_td->shape.empty()) { err = "e8_embedding missing indices input"; return false; }
+            cop.w0 = require_weight({"codes", "weight_codes", "weight"}, "codes");
+            if (!cop.w0 || cop.w0->shape.size() != 2 || cop.w0->dtype != KIRI_DTYPE_U8) {
+                err = "e8_embedding codes must be 2D U8 [V, row_bytes]"; return false;
+            }
+            cop.w1 = require_weight({"scales", "weight_scales"}, "scales");
+            if (!cop.w1) return false;
+            if (!optional_weight({"fwht_signs", "signs"}, cop.w2)) return false;
+            if (!optional_weight({"scale_row"}, cop.w3)) return false;
+            cop.N = static_cast<int>(cop.w0->shape[0]);
+            cop.K = static_cast<int>(od.attrs.get_int("embedding_dim", out_td->shape.back()));
+            cop.M = static_cast<int>(cop.in_numels[0]);
+            cop.k_level = static_cast<int>(od.attrs.get_int("k_level", 4));
+            cop.group_blocks = static_cast<int>(od.attrs.get_int("group_blocks", 0));
+            cop.block_size = static_cast<int>(od.attrs.get_int("fwht_block_size", 128));
+            if (cop.k_level < 2 || cop.k_level > 6 || cop.K <= 0) {
+                err = "Invalid e8_embedding k_level or embedding_dim"; return false;
+            }
+            int B_blk = (cop.K + 7) / 8;
+            int g_blk = (cop.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, cop.group_blocks);
+            int n_g = (B_blk + g_blk - 1) / g_blk;
+            int row_bytes = (B_blk * 4 * cop.k_level + 7) / 8;
+            if (cop.w0->shape[1] != row_bytes || cop.w1->shape.size() != 2 ||
+                cop.w1->shape[0] != cop.N || cop.w1->shape[1] != n_g) {
+                err = "e8_embedding codes or scales shape mismatch"; return false;
+            }
+            if (cop.w1->dtype == KIRI_DTYPE_U8 && (!cop.w3 || cop.w3->numel() != static_cast<size_t>(cop.N))) {
+                err = "e8_embedding U8 scales require scale_row [V]"; return false;
+            }
+            if (cop.w2 && !fwht_layout(cop.w2, cop.K, cop.block_size)) {
+                err = "e8_embedding invalid fwht_signs"; return false;
+            }
+            plan.uses_e8 = true;
+            max_scratch_bytes = kiri::max_val(max_scratch_bytes, static_cast<uint64_t>(cop.K + n_g) * sizeof(float));
+        }
         else if (name == "transpose") {
             cop.kind = OpKind::Transpose;
             if (!in0_td) { err = "transpose missing input"; return false; }
@@ -3376,6 +3488,21 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         else if (name == "log")     { cop.kind = OpKind::Log; }
         else if (name == "sqrt")    { cop.kind = OpKind::Sqrt; }
         else if (name == "tanh")    { cop.kind = OpKind::Tanh; }
+        else if (name == "sin")     { cop.kind = OpKind::Sin; }
+        else if (name == "cos")     { cop.kind = OpKind::Cos; }
+        else if (name == "snake1d") {
+            cop.kind = OpKind::Snake1d;
+            if (!in0_td || in0_td->shape.size() != 3) { err = "snake1d requires 3D [B, C, L] input"; return false; }
+            cop.w0 = require_weight({"alpha", "weight"}, "alpha");
+            if (!cop.w0 || static_cast<int64_t>(cop.w0->numel()) != in0_td->shape[1]) {
+                err = "snake1d alpha must have C elements"; return false;
+            }
+        }
+        else if (name == "constant") {
+            cop.kind = OpKind::Constant;
+            cop.w0 = require_weight({"value", "weight"}, "value");
+            if (!cop.w0) return false;
+        }
         else if (name == "sigmoid") { cop.kind = OpKind::Sigmoid; }
         else if (name == "pow") {
             cop.kind = OpKind::Pow;
@@ -3789,7 +3916,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
 
         if (int64_t(cop.M) * cop.R > max_index || int64_t(cop.M) * cop.R2 > max_index ||
-            (cop.kind != OpKind::Embedding && int64_t(cop.M) * cop.N > max_index)) {
+            (cop.kind != OpKind::Embedding && cop.kind != OpKind::E8Embedding && int64_t(cop.M) * cop.N > max_index)) {
             err = "Op #" + to_str(oi) + " (" + name + ") matrix size overflow";
             return false;
         }
@@ -3913,6 +4040,36 @@ void run_dense_linear_typed(
 // Op Execution (Strictly Zero Heap Allocations)
 // =========================================================================
 
+inline void apply_fused_epilogue(const CompiledOp& op) {
+    if (op.fused_act == ActKind::None && !op.fused_residual) return;
+    const size_t n = op.out_numel;
+    const KiriDType ydt = op.out_dtype;
+    const ActKind act = op.fused_act;
+    const bool do_res = op.fused_residual;
+    const float alpha = op.fused_residual_alpha;
+    const uint8_t* res_ptr = do_res ? op.in_ptrs[1] : nullptr;
+    const KiriDType rdt = do_res ? op.in_dtypes[1] : KIRI_DTYPE_F32;
+
+    if (ydt == KIRI_DTYPE_F32 && (!do_res || rdt == KIRI_DTYPE_F32)) {
+        float* y = reinterpret_cast<float*>(op.out_ptr);
+        const float* r = do_res ? reinterpret_cast<const float*>(res_ptr) : nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            float v = y[i];
+            if (act != ActKind::None) v = apply_act(v, act);
+            if (do_res) v = r[i] + alpha * v;
+            y[i] = v;
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        float v = read_act_f32(op.out_ptr, ydt, i);
+        if (act != ActKind::None) v = apply_act(v, act);
+        if (do_res) v = read_act_f32(res_ptr, rdt, i) + alpha * v;
+        write_act_f32(op.out_ptr, ydt, i, v);
+    }
+}
+
 int execute_op(KiriSession& sess, CompiledOp& op) {
     // Empty slices and zero-duration expansions have no elements to write.
     // Only these two operations determine their output length during execution.
@@ -3926,6 +4083,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 op.M, op.N, op.K,
                 sess.scratch, sess.w_chunk
             );
+            apply_fused_epilogue(op);
             return KIRI_OK;
         }
 
@@ -4036,6 +4194,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 );
                 if (rc != 0) return rc;
             }
+            apply_fused_epilogue(op);
             return KIRI_OK;
         }
 
@@ -4044,7 +4203,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
             int z_dtype = op.w2 ? static_cast<int>(op.w2->dtype) : KIRI_DT_NONE;
             const void* b_ptr = op.w3 ? op.w3->ptr : nullptr;
             int b_dtype = op.w3 ? static_cast<int>(op.w3->dtype) : KIRI_DT_NONE;
-            return kiri_cpu_w4_linear(
+            int rc = kiri_cpu_w4_linear(
                 op.M, op.N, op.K,
                 op.in_ptrs[0], static_cast<int>(op.in_dtypes[0]),
                 op.w0->ptr,
@@ -4054,10 +4213,13 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 op.out_ptr,
                 op.group_size, op.flag0 ? 1 : 0
             );
+            if (rc != 0) return rc;
+            apply_fused_epilogue(op);
+            return KIRI_OK;
         }
 
         case OpKind::W8Linear: {
-            return kiri_cpu_w8_linear_ex(
+            int rc = kiri_cpu_w8_linear_ex(
                 op.M, op.N, op.K,
                 op.in_ptrs[0], static_cast<int>(op.in_dtypes[0]),
                 reinterpret_cast<const int8_t*>(op.w0->ptr),
@@ -4066,6 +4228,9 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 op.w3 ? op.w3->ptr : nullptr, op.w3 ? static_cast<int>(op.w3->dtype) : KIRI_DT_NONE,
                 op.out_ptr, op.group_size, op.flag0 ? 1 : 0
             );
+            if (rc != 0) return rc;
+            apply_fused_epilogue(op);
+            return KIRI_OK;
         }
 
         case OpKind::SharedFwht: {
@@ -5157,6 +5322,67 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
             return KIRI_OK;
         }
 
+        case OpKind::E8Embedding: {
+            const int V = op.N;
+            const int D = op.K;
+            const int B_blk = (D + 7) / 8;
+            const int g_blk = (op.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, op.group_blocks);
+            const int n_g = (B_blk + g_blk - 1) / g_blk;
+            const size_t row_bytes = static_cast<size_t>((B_blk * 4 * op.k_level + 7) / 8);
+            const uint8_t* cptr = op.w0->ptr;
+            const KiriDType ydt = op.out_dtype;
+            float* row_buf = sess.scratch;
+            float* sc_buf = row_buf + D;
+
+            for (int m = 0; m < op.M; ++m) {
+                int64_t idx = 0;
+                if (op.in_dtypes[0] == KIRI_DTYPE_I64) {
+                    idx = reinterpret_cast<const int64_t*>(op.in_ptrs[0])[m];
+                } else if (op.in_dtypes[0] == KIRI_DTYPE_I32) {
+                    idx = static_cast<int64_t>(reinterpret_cast<const int32_t*>(op.in_ptrs[0])[m]);
+                } else {
+                    return KIRI_ERR_INVALID_ARG;
+                }
+                if (idx < 0 || idx >= V) return KIRI_ERR_INVALID_ARG;
+                int rc = KIRI_OK;
+                if (op.w1->dtype == KIRI_DTYPE_U8 && op.w3) {
+                    const float rmax = read_weight_f32(op.w3->ptr, op.w3->dtype, static_cast<size_t>(idx));
+                    const uint8_t* sq = op.w1->ptr + static_cast<size_t>(idx) * static_cast<size_t>(n_g);
+                    for (int g = 0; g < n_g; ++g) {
+                        sc_buf[g] = rmax * (static_cast<float>(sq[g]) * (1.0f / 255.0f));
+                    }
+                    rc = kiri_cpu_e8_dequant_rows(
+                        cptr + static_cast<size_t>(idx) * row_bytes,
+                        sc_buf, KIRI_DTYPE_F32, row_buf,
+                        0, 1, 1, D, op.k_level, g_blk
+                    );
+                } else {
+                    rc = kiri_cpu_e8_dequant_rows(
+                        cptr, op.w1->ptr, op.w1->dtype, row_buf,
+                        static_cast<int>(idx), 1, V, D, op.k_level, g_blk
+                    );
+                }
+                if (rc != KIRI_OK) return rc;
+                if (op.w2) {
+                    const int bs = (op.block_size > 0) ? op.block_size : D;
+                    rc = kiri_cpu_fwht_block(
+                        row_buf, reinterpret_cast<const int8_t*>(op.w2->ptr), row_buf,
+                        1, D, D, D, bs, 1, KIRI_DTYPE_F32
+                    );
+                    if (rc != KIRI_OK) return rc;
+                }
+                const size_t y_row = static_cast<size_t>(m) * static_cast<size_t>(D);
+                if (ydt == KIRI_DTYPE_F32) {
+                    kiri::mem_copy(reinterpret_cast<float*>(op.out_ptr) + y_row, row_buf, static_cast<size_t>(D) * sizeof(float));
+                } else {
+                    for (int d = 0; d < D; ++d) {
+                        write_act_f32(op.out_ptr, ydt, y_row + static_cast<size_t>(d), row_buf[d]);
+                    }
+                }
+            }
+            return KIRI_OK;
+        }
+
         case OpKind::Transpose: {
             const int nd = op.ndim;
             const size_t n = op.out_numel;
@@ -5511,6 +5737,59 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
         }
         case OpKind::Tanh: {
             run_elementwise_unary(op, [](float v) { return kiri::math::tanh(v); });
+            return KIRI_OK;
+        }
+        case OpKind::Sin: {
+            run_elementwise_unary(op, [](float v) { return static_cast<float>(kiri::math::sin(static_cast<double>(v))); });
+            return KIRI_OK;
+        }
+        case OpKind::Cos: {
+            run_elementwise_unary(op, [](float v) { return static_cast<float>(kiri::math::cos(static_cast<double>(v))); });
+            return KIRI_OK;
+        }
+        case OpKind::Snake1d: {
+            const auto& sh = sess.runtime_shapes[op.in_tensor_idx[0]];
+            const int64_t B = sh.dims[0], C = sh.dims[1], L = sh.dims[2];
+            const KiriDType xdt = op.in_dtypes[0], ydt = op.out_dtype;
+            const uint8_t* xptr = op.in_ptrs[0];
+            uint8_t* yptr = op.out_ptr;
+            const int64_t total_bc = B * C;
+            auto run_bc = [&](int64_t i0, int64_t i1) {
+                for (int64_t bc = i0; bc < i1; ++bc) {
+                    const int64_t c = bc % C;
+                    const float a = read_weight_f32(op.w0->ptr, op.w0->dtype, static_cast<size_t>(c));
+                    const float inv_a = 1.0f / (a + 1e-9f);
+                    const size_t base = static_cast<size_t>(bc * L);
+                    if (xdt == KIRI_DTYPE_F32 && ydt == KIRI_DTYPE_F32) {
+                        const float* xf = reinterpret_cast<const float*>(xptr) + base;
+                        float* yf = reinterpret_cast<float*>(yptr) + base;
+                        for (int64_t l = 0; l < L; ++l) {
+                            const float v = xf[l];
+                            const float s = static_cast<float>(kiri::math::sin(static_cast<double>(a * v)));
+                            yf[l] = v + (s * s) * inv_a;
+                        }
+                    } else {
+                        for (int64_t l = 0; l < L; ++l) {
+                            const float v = read_act_f32(xptr, xdt, base + static_cast<size_t>(l));
+                            const float s = static_cast<float>(kiri::math::sin(static_cast<double>(a * v)));
+                            write_act_f32(yptr, ydt, base + static_cast<size_t>(l), v + (s * s) * inv_a);
+                        }
+                    }
+                }
+            };
+            if (total_bc >= 4 && total_bc * L >= 16384) kiri_parallel_for(static_cast<int>(total_bc), 1, [&](int a, int b) { run_bc(a, b); });
+            else run_bc(0, total_bc);
+            return KIRI_OK;
+        }
+        case OpKind::Constant: {
+            const size_t n = op.out_numel;
+            if (op.w0->dtype == op.out_dtype) {
+                kiri::mem_copy(op.out_ptr, op.w0->ptr, n * dtype_nbytes(op.out_dtype));
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    write_act_f32(op.out_ptr, op.out_dtype, i, read_weight_f32(op.w0->ptr, op.w0->dtype, i));
+                }
+            }
             return KIRI_OK;
         }
         case OpKind::Sigmoid: {
