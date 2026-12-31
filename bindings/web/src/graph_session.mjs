@@ -752,6 +752,31 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
   if (op === "reshape") {
     const spec = attrs.shape || attrs.target_shape;
     if (!Array.isArray(spec)) {
+      if (Array.isArray(existingOutShape) && existingOutShape.length > 0) {
+        const total = numelOf(in0);
+        const expTotal = numelOf(existingOutShape);
+        if (total === expTotal) {
+          return existingOutShape.slice();
+        }
+        // Single dynamic dim fallback when total changed
+        if (expTotal > 0 && (total % expTotal === 0 || expTotal % total === 0)) {
+          const out = existingOutShape.slice();
+          let fixedProd = 1;
+          let dynIdx = -1;
+          for (let i = 0; i < out.length; i++) {
+            if (out[i] > 1 && dynIdx < 0) {
+              dynIdx = i;
+            } else {
+              fixedProd *= out[i];
+            }
+          }
+          if (dynIdx >= 0 && fixedProd > 0 && total % fixedProd === 0) {
+            out[dynIdx] = Math.trunc(total / fixedProd);
+            return out;
+          }
+        }
+        return existingOutShape.slice();
+      }
       return in0.slice();
     }
     const total = numelOf(in0);
@@ -1607,7 +1632,7 @@ fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
 //    writes (or accumulates if p6!=0) to arena[out_wOff] or scratch_out[out_wOff]
 @compute @workgroup_size(64)
 fn dense_linear_ext(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let n = wg.x;
+    let n = wg.z * 32768u + wg.x;
     let m = wg.y;
     if (n >= U.p1 || m >= U.p0) { return; }
     let K = U.p2;
@@ -2939,6 +2964,7 @@ export class KiriWebSession {
     this._gpuScratchOutBuf = null;
     this._gpuScratchOutFloats = 0;
     this._gpuBasisTmpBuf = null;
+    this._gpuFwhtTmpBuf = null;
     this._gpuLrqTmpBuf = null;
     this._gpuFfnTmp0Buf = null;
     this._gpuFfnTmp1Buf = null;
@@ -3279,8 +3305,9 @@ export class KiriWebSession {
     });
     this._gpuOwnedBufs.push(this._gpuArenaBuf);
 
-    // 3. Determine max scratch sizes (kernel input copy + F16 output staging + shared_basis/LRQ/FFN tmp)
+    // 3. Determine max scratch sizes (kernel input copy + F16 output staging + FWHT/shared_basis/LRQ/FFN tmp)
     let maxKernelInBytes = 0;
+    let maxFwhtTmpFloats = 0;
     let maxBasisTmpFloats = 0;
     let maxLrqTmpFloats = 0;
     let maxFfnTmp0Floats = 0;
@@ -3308,6 +3335,13 @@ export class KiriWebSession {
       ) {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
         if (inAlloc.size > maxKernelInBytes) maxKernelInBytes = inAlloc.size;
+        if (op.op === "e8_linear") {
+          const sKey = op.weights.fwht_signs || op.weights.signs;
+          const isPreRot = op.attrs.pre_rotated !== undefined ? Boolean(op.attrs.pre_rotated) : !sKey;
+          if (!isPreRot && sKey && inAlloc.numel > maxFwhtTmpFloats) {
+            maxFwhtTmpFloats = inAlloc.numel;
+          }
+        }
         if (op.op === "e8_linear" && op.weights.lrq_u && op.weights.lrq_v) {
           const K = inAlloc.shape[inAlloc.shape.length - 1];
           const M = inAlloc.numel / K;
@@ -3356,6 +3390,14 @@ export class KiriWebSession {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this._gpuOwnedBufs.push(this._gpuScratchInBuf);
+    }
+    if (maxFwhtTmpFloats > 0) {
+      this._gpuFwhtTmpBuf = device.createBuffer({
+        label: "kiri_fwht_tmp_scratch",
+        size: align4(maxFwhtTmpFloats * 4),
+        usage: GPUBufferUsage.STORAGE,
+      });
+      this._gpuOwnedBufs.push(this._gpuFwhtTmpBuf);
     }
 
     if (maxF16OutFloats > 0) {
@@ -5073,8 +5115,9 @@ export class KiriWebSession {
             const M = numelOf(inS) / K;
             const N = outS[outS.length - 1];
             this._writeGraphUniform(u2, [M, N, R, 0, dstW, biasBuf ? 1 : 0, 0], 0, 0, outScratch);
-            step2.gx = Math.max(1, N);
+            step2.gx = Math.max(1, Math.min(N, 32768));
             step2.gy = Math.max(1, M);
+            step2.gz = Math.max(1, ceilDiv(N, 32768));
           },
         };
         step2.update();
@@ -5140,8 +5183,9 @@ export class KiriWebSession {
               const M = numelOf(inS) / K;
               const N = outS[outS.length - 1];
               this._writeGraphUniform(uBb, [M, N, R, 0, dstW, bBiasBuf ? 1 : 0, 0], 0, 0, outScratch);
-              sBb.gx = Math.max(1, N);
+              sBb.gx = Math.max(1, Math.min(N, 32768));
               sBb.gy = Math.max(1, M);
+              sBb.gz = Math.max(1, ceilDiv(N, 32768));
             },
           };
           sBb.update();
@@ -5165,8 +5209,9 @@ export class KiriWebSession {
               const M = numelOf(inS) / K;
               const N = outS[outS.length - 1];
               this._writeGraphUniform(uBb, [M, N, K, in0W, dstW, bBiasBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
-              sBb.gx = Math.max(1, N);
+              sBb.gx = Math.max(1, Math.min(N, 32768));
               sBb.gy = Math.max(1, M);
+              sBb.gz = Math.max(1, ceilDiv(N, 32768));
             },
           };
           sBb.update();
@@ -5329,8 +5374,9 @@ export class KiriWebSession {
               const M = numelOf(inS) / inS[inS.length - 1];
               const N = outS[outS.length - 1];
               this._writeGraphUniform(u2, [M, N, R2, 0, dstW, b2Buf ? 1 : 0, 1], 0, 0, outScratch);
-              s2.gx = Math.max(1, N);
+              s2.gx = Math.max(1, Math.min(N, 32768));
               s2.gy = Math.max(1, M);
+              s2.gz = Math.max(1, ceilDiv(N, 32768));
             },
           };
           s2.update();
@@ -5423,47 +5469,144 @@ export class KiriWebSession {
           ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
           : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
 
+        const useGpuLut = kLevel === 2 || kLevel === 3 || kLevel === 4;
         if (!preRotated && signsKey) {
           const signsBuf = this._getGpuWeightRaw(signsKey);
           const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
-          const uRec = this._allocKernelUniform();
-          const bg = this._makeKernelBindGroup(
-            uRec.uBuf,
-            this._gpuScratchInBuf,
-            signsBuf,
-            codesBuf,
-            scalesBuf,
-            biasBuf,
-            outSlice,
-          );
-          const step = {
-            kind: "kernel",
-            copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-            pipeline: rt._pipelines.fwht_e8_linear,
-            bindGroup: bg,
-            gx: 1,
-            gy: 1,
-            gz: 1,
-            update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const outS = this._activeShapes.get(out0Name);
-              const K = inS[inS.length - 1];
-              const M = numelOf(inS) / K;
-              const N = outS[outS.length - 1];
-              const B = (K + 7) >> 3;
-              const rowBytes = (B * 4 * kLevel + 7) >> 3;
-              step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-              this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes]);
-              step.gx = Math.max(1, Math.min(N, 32768));
-              step.gy = Math.max(1, M);
-              step.gz = Math.max(1, ceilDiv(N, 32768));
-            },
-          };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          const inKStatic = in0.shape[in0.shape.length - 1];
+          const canSplitFwht =
+            this._gpuFwhtTmpBuf &&
+            blockSize > 0 &&
+            blockSize <= 256 &&
+            (blockSize & (blockSize - 1)) === 0 &&
+            (inKStatic % blockSize) === 0;
+
+          if (canSplitFwht) {
+            // Fast 2-step path: run FWHT ONCE into _gpuFwhtTmpBuf (keeping unrotated x in _gpuScratchInBuf for LRQ),
+            // then run the tiled GPU LUT E8 kernel (avoids recomputing FWHT N times!).
+            const uFwht = this._allocKernelUniform();
+            const fwhtOutSlice = {
+              buffer: this._gpuFwhtTmpBuf,
+              offset: 0,
+              size: align4(in0.numel * 4),
+            };
+            const bgFwht = this._makeKernelBindGroup(
+              uFwht.uBuf,
+              this._gpuScratchInBuf,
+              signsBuf,
+              null,
+              null,
+              null,
+              fwhtOutSlice,
+            );
+            const stepFwht = {
+              kind: "kernel",
+              copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
+              pipeline: rt._pipelines.fwht_block,
+              bindGroup: bgFwht,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                stepFwht.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
+                this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
+                stepFwht.gx = Math.max(1, Math.floor(K / blockSize));
+                stepFwht.gy = Math.max(1, M);
+                stepFwht.gz = 1;
+              },
+            };
+            stepFwht.update();
+            this._gpuCompiledOps.push(stepFwht);
+
+            const rotFlags =
+              (KIRI_DT.F32 & 0xf) |
+              ((sDtype & 0xf) << 4) |
+              ((bDtype & 0xf) << 12) |
+              (biasBuf ? 1 << 16 : 0);
+            const uRec = this._allocKernelUniform();
+            const lutBuf = useGpuLut ? rt.ensureE8Lut(kLevel) : null;
+            const bg = this._makeKernelBindGroup(
+              uRec.uBuf,
+              this._gpuFwhtTmpBuf,
+              codesBuf,
+              scalesBuf,
+              lutBuf,
+              biasBuf,
+              outSlice,
+            );
+            const step = {
+              kind: "kernel",
+              pipeline: rt._pipelines.e8_linear,
+              bindGroup: bg,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const outS = this._activeShapes.get(out0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                const N = outS[outS.length - 1];
+                const B = (K + 7) >> 3;
+                const rowBytes = (B * 4 * kLevel + 7) >> 3;
+                const useTiled = useGpuLut && M >= 4 && N >= 32;
+                step.pipeline = rt._pipelines[useTiled ? "e8_linear_lut_tiled" : useGpuLut ? "e8_linear_lut" : "e8_linear"];
+                this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, rotFlags, rowBytes, 0]);
+                if (useTiled) {
+                  step.gx = Math.max(1, ceilDiv(N, 32));
+                  step.gy = Math.max(1, ceilDiv(M, 32));
+                  step.gz = 1;
+                } else {
+                  step.gx = Math.max(1, Math.min(N, 32768));
+                  step.gy = Math.max(1, ceilDiv(M, 4));
+                  step.gz = Math.max(1, ceilDiv(N, 32768));
+                }
+              },
+            };
+            step.update();
+            this._gpuCompiledOps.push(step);
+          } else {
+            const uRec = this._allocKernelUniform();
+            const bg = this._makeKernelBindGroup(
+              uRec.uBuf,
+              this._gpuScratchInBuf,
+              signsBuf,
+              codesBuf,
+              scalesBuf,
+              biasBuf,
+              outSlice,
+            );
+            const step = {
+              kind: "kernel",
+              copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
+              pipeline: rt._pipelines.fwht_e8_linear,
+              bindGroup: bg,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const outS = this._activeShapes.get(out0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                const N = outS[outS.length - 1];
+                const B = (K + 7) >> 3;
+                const rowBytes = (B * 4 * kLevel + 7) >> 3;
+                step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
+                this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes]);
+                step.gx = Math.max(1, Math.min(N, 32768));
+                step.gy = Math.max(1, M);
+                step.gz = Math.max(1, ceilDiv(N, 32768));
+              },
+            };
+            step.update();
+            this._gpuCompiledOps.push(step);
+          }
         } else {
           const uRec = this._allocKernelUniform();
-          const useGpuLut = kLevel === 2 || kLevel === 3 || kLevel === 4;
           const lutBuf = useGpuLut ? rt.ensureE8Lut(kLevel) : null;
           const bg = this._makeKernelBindGroup(
             uRec.uBuf,
