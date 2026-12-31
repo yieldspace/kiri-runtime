@@ -77,8 +77,23 @@ export interface KiriWebArenaStats {
   savings_ratio: number;
 }
 
+export interface KiriWebStats extends KiriWebArenaStats {
+  repacked_bytes: number;
+  ops_before: number;
+  ops_after: number;
+  zero_copy_reshapes: number;
+  fused_residual_rms: number;
+  fused_swiglu: number;
+  fused_horiz_linears: number;
+  gpu_ops_dispatched: number;
+  cpu_fallback_ops: number;
+  device_name: string;
+}
+
 export interface KiriWebSessionOptions {
-  backend?: "auto" | "webgpu" | "wasm";
+  /** Unified device selector: `"auto" | "webgpu" | "wasm" | "cpu"` (`"cpu"` maps to `"wasm"`). */
+  device?: "auto" | "webgpu" | "wasm" | "cpu";
+  backend?: "auto" | "webgpu" | "wasm" | "cpu";
   /** Reject unsupported graphs instead of falling back when WebGPU is requested. */
   strictBackend?: boolean;
   wasmRuntime?: KiriWasmRuntime;
@@ -87,6 +102,19 @@ export interface KiriWebSessionOptions {
   wasmUrl?: string | URL;
   wgslSource?: string;
   wgslUrl?: string | URL;
+}
+
+export interface KiriWebGenerateOptions {
+  tokenInput?: string;
+  posInput?: string | null;
+  logitsOutput?: string;
+  stopIds?: readonly number[];
+  maxNewTokens?: number;
+  temperature?: number;
+  topP?: number;
+  topK?: number;
+  seed?: number;
+  reset?: boolean;
 }
 
 export interface KiriWebRunOptions {
@@ -99,6 +127,7 @@ export interface KiriWebRunOptions {
 export declare class KiriWebSession {
   private constructor();
   readonly backend: KiriWebBackend;
+  readonly deviceName: string;
   readonly fallbackReason?: string;
 
   static load(
@@ -107,6 +136,7 @@ export declare class KiriWebSession {
     options?: KiriWebSessionOptions,
   ): Promise<KiriWebSession>;
 
+  stats(): KiriWebStats;
   arenaStats(): KiriWebArenaStats;
   getShape(name: string): number[];
   setInput(
@@ -116,6 +146,7 @@ export declare class KiriWebSession {
   ): void;
   run(options?: KiriWebRunOptions): void | Promise<void>;
   resetState(): void;
+  generate(promptIds: readonly number[], options?: KiriWebGenerateOptions): Promise<number[]>;
   getOutput(name: string): Float32Array;
   getOutputI64(name: string): BigInt64Array;
   getOutputRaw(name: string): KiriTypedArray;

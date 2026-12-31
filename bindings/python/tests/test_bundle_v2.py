@@ -1175,6 +1175,62 @@ def test_autoregressive_streaming_callback_stop_ids_pos_input() -> None:
             assert all(0 <= t < vocab for t in res_samp["tokens"])
 
 
+def test_bundle_v2_device_stats_and_generate() -> None:
+    from safetensors.numpy import save_file
+
+    V, D, gs = 8, 16, 16
+    rng = np.random.default_rng(77)
+    emb_q = rng.integers(0, 255, size=(V, D // 2), dtype=np.uint8)
+    emb_s = np.full((V, 1), 0.1, dtype=np.float32)
+    lm_q = rng.integers(0, 255, size=(V, D // 2), dtype=np.uint8)
+    lm_s = np.full((V, 1), 0.1, dtype=np.float32)
+    bundle = {
+        "format": "kiri_graph_ir",
+        "version": 2,
+        "name": "bundle_gen_test",
+        "default_function": "decode_step",
+        "pipeline": {
+            "type": "autoregressive",
+            "step_function": "decode_step",
+            "token_input": "input_ids",
+            "pos_input": "pos_offset",
+            "logits_output": "logits",
+        },
+        "functions": {
+            "decode_step": {
+                "format": "kiri_graph_ir",
+                "version": 1,
+                "name": "decode_step",
+                "inputs": [0, 1],
+                "outputs": [3],
+                "tensors": [
+                    {"id": 0, "name": "input_ids", "dtype": "i64", "shape": [1, 1]},
+                    {"id": 1, "name": "pos_offset", "dtype": "i64", "shape": [1]},
+                    {"id": 2, "name": "h", "dtype": "f32", "shape": [1, 1, D]},
+                    {"id": 3, "name": "logits", "dtype": "f32", "shape": [1, 1, V]},
+                ],
+                "ops": [
+                    {"op": "embedding", "inputs": [0], "outputs": [2], "weights": {"qweight": "e.q", "scales": "e.s"}, "attrs": {"vocab_size": V, "dim": D, "group_size": gs}},
+                    {"op": "w4_linear", "inputs": [2], "outputs": [3], "weights": {"qweight": "l.q", "scales": "l.s"}, "attrs": {"group_size": gs, "symmetric": True}},
+                ],
+            }
+        },
+    }
+    with tempfile.TemporaryDirectory() as td:
+        st_path = Path(td) / "model.safetensors"
+        save_file({"e.q": emb_q, "e.s": emb_s, "l.q": lm_q, "l.s": lm_s}, str(st_path))
+        w_bytes = st_path.read_bytes()
+        with BundleSession.from_memory(bundle, w_bytes, copy_weights=True, device="cpu") as bs:
+            assert bs.backend == "cpu"
+            assert bs.backends == {"decode_step": "cpu"}
+            assert isinstance(bs.device_name, str) and len(bs.device_name) > 0
+            st = bs.stats()
+            assert st["backend"] == "cpu" and st["total_run_alloc_count"] == 0
+            toks_gen = bs.generate([1, 2], max_new_tokens=5, temperature=0.0)
+            toks_pipe = bs.run_pipeline({"input_ids": np.array([[1, 2]], dtype=np.int64)}, max_tokens=5)["tokens"]
+            assert toks_gen == toks_pipe, f"Bundle generate mismatch: {toks_gen} vs {toks_pipe}"
+
+
 if __name__ == "__main__":
     tests = [
         test_single_v1_v2_weight_dedup_and_duck_typing,
@@ -1184,6 +1240,7 @@ if __name__ == "__main__":
         test_dynamic_rope_pos_offset_and_negative_slice_kv_cache,
         test_tied_w4_embedding_and_lm_head_dedup,
         test_autoregressive_streaming_callback_stop_ids_pos_input,
+        test_bundle_v2_device_stats_and_generate,
     ]
     for fn in tests:
         fn()

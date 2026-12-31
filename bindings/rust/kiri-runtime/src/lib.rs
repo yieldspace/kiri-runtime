@@ -12,8 +12,303 @@ use std::ffi::{c_int, c_void, CStr, CString};
 use std::fmt;
 use std::path::Path;
 use std::ptr;
+use std::str::FromStr;
 
 pub use kiri_runtime_sys as sys;
+
+/// Compute device / backend selection.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
+pub enum Device {
+    #[default]
+    Auto,
+    Cpu,
+    Cuda,
+    Metal,
+    WebGpu,
+}
+
+impl Device {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Device::Auto => "auto",
+            Device::Cpu => "cpu",
+            Device::Cuda => "cuda",
+            Device::Metal => "metal",
+            Device::WebGpu => "webgpu",
+        }
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Device {
+    type Err = KiriError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Device::Auto),
+            "cpu" => Ok(Device::Cpu),
+            "cuda" => Ok(Device::Cuda),
+            "metal" => Ok(Device::Metal),
+            "webgpu" => Ok(Device::WebGpu),
+            other => Err(KiriError::new(
+                sys::KiriStatus::ErrInvalidArg as i32,
+                format!("unsupported device '{other}' (expected auto|cpu|cuda|metal|webgpu)"),
+            )),
+        }
+    }
+}
+
+impl From<sys::KiriBackendKind> for Device {
+    fn from(k: sys::KiriBackendKind) -> Self {
+        match k {
+            sys::KiriBackendKind::Auto => Device::Auto,
+            sys::KiriBackendKind::Cpu => Device::Cpu,
+            sys::KiriBackendKind::Cuda => Device::Cuda,
+            sys::KiriBackendKind::Metal => Device::Metal,
+            sys::KiriBackendKind::WebGpu => Device::WebGpu,
+        }
+    }
+}
+
+impl From<Device> for sys::KiriBackendKind {
+    fn from(d: Device) -> Self {
+        match d {
+            Device::Auto => sys::KiriBackendKind::Auto,
+            Device::Cpu => sys::KiriBackendKind::Cpu,
+            Device::Cuda => sys::KiriBackendKind::Cuda,
+            Device::Metal => sys::KiriBackendKind::Metal,
+            Device::WebGpu => sys::KiriBackendKind::WebGpu,
+        }
+    }
+}
+
+/// Configuration options for loading a [`KiriSession`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub device: Device,
+    pub device_id: i32,
+    pub num_threads: usize,
+    pub enable_fusion: bool,
+    pub enable_repack: bool,
+    pub enable_graph_capture: bool,
+    pub kv_cache_dtype: Option<sys::KiriDType>,
+    pub enable_l2_pin: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            device: Device::Auto,
+            device_id: 0,
+            num_threads: 0,
+            enable_fusion: true,
+            enable_repack: true,
+            enable_graph_capture: true,
+            kv_cache_dtype: None,
+            enable_l2_pin: true,
+        }
+    }
+}
+
+impl SessionOptions {
+    pub fn device(mut self, device: Device) -> Self {
+        self.device = device;
+        self
+    }
+    pub fn device_id(mut self, id: i32) -> Self {
+        self.device_id = id;
+        self
+    }
+    pub fn num_threads(mut self, n: usize) -> Self {
+        self.num_threads = n;
+        self
+    }
+    pub fn enable_fusion(mut self, v: bool) -> Self {
+        self.enable_fusion = v;
+        self
+    }
+    pub fn enable_repack(mut self, v: bool) -> Self {
+        self.enable_repack = v;
+        self
+    }
+    pub fn enable_graph_capture(mut self, v: bool) -> Self {
+        self.enable_graph_capture = v;
+        self
+    }
+    pub fn enable_l2_pin(mut self, v: bool) -> Self {
+        self.enable_l2_pin = v;
+        self
+    }
+    pub fn kv_cache_dtype(mut self, dt: Option<sys::KiriDType>) -> Self {
+        self.kv_cache_dtype = dt;
+        self
+    }
+
+    fn to_raw(&self) -> sys::KiriSessionOptions {
+        let mut raw = sys::KiriSessionOptions::default();
+        unsafe { sys::kiri_session_options_default(&mut raw) };
+        raw.backend = self.device.into();
+        raw.device_id = self.device_id;
+        raw.num_threads = self.num_threads.min(i32::MAX as usize) as c_int;
+        raw.enable_fusion = if self.enable_fusion { 1 } else { 0 };
+        raw.enable_repack = if self.enable_repack { 1 } else { 0 };
+        raw.enable_graph_capture = if self.enable_graph_capture { 1 } else { 0 };
+        raw.kv_cache_dtype = match self.kv_cache_dtype {
+            Some(dt) => dt as i32,
+            None => -1,
+        };
+        raw.enable_l2_pin = if self.enable_l2_pin { 1 } else { 0 };
+        raw
+    }
+}
+
+/// Graph input/output tensor metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dtype: sys::KiriDType,
+    pub max_shape: Vec<i64>,
+}
+
+impl TensorInfo {
+    pub fn max_numel(&self) -> usize {
+        self.max_shape
+            .iter()
+            .try_fold(1usize, |n, &d| {
+                usize::try_from(d).ok().and_then(|u| n.checked_mul(u))
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Unified session runtime and fusion statistics.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct SessionStats {
+    pub backend: Device,
+    pub arena_bytes: usize,
+    pub naive_bytes: usize,
+    pub weight_mmap_bytes: usize,
+    pub scratch_bytes: usize,
+    pub repacked_bytes: usize,
+    pub num_tensors: u32,
+    pub num_slots: u32,
+    pub ops_before: u32,
+    pub ops_after: u32,
+    pub zero_copy_reshapes: u32,
+    pub fused_residual_rms: u32,
+    pub fused_swiglu: u32,
+    pub fused_horiz_linears: u32,
+    pub gpu_ops_dispatched: u32,
+    pub cpu_fallback_ops: u32,
+    pub run_alloc_count: u64,
+}
+
+impl SessionStats {
+    pub fn savings_ratio(&self) -> f64 {
+        if self.naive_bytes == 0 {
+            0.0
+        } else {
+            1.0 - (self.arena_bytes as f64 / self.naive_bytes as f64)
+        }
+    }
+}
+
+impl From<sys::KiriSessionStats> for SessionStats {
+    fn from(s: sys::KiriSessionStats) -> Self {
+        Self {
+            backend: Device::from(s.backend),
+            arena_bytes: s.arena_bytes,
+            naive_bytes: s.naive_bytes,
+            weight_mmap_bytes: s.weight_mmap_bytes,
+            scratch_bytes: s.scratch_bytes,
+            repacked_bytes: s.repacked_bytes,
+            num_tensors: s.num_tensors,
+            num_slots: s.num_slots,
+            ops_before: s.ops_before,
+            ops_after: s.ops_after,
+            zero_copy_reshapes: s.zero_copy_reshapes,
+            fused_residual_rms: s.fused_residual_rms,
+            fused_swiglu: s.fused_swiglu,
+            fused_horiz_linears: s.fused_horiz_linears,
+            gpu_ops_dispatched: s.gpu_ops_dispatched,
+            cpu_fallback_ops: s.cpu_fallback_ops,
+            run_alloc_count: s.run_alloc_count,
+        }
+    }
+}
+
+/// Configuration for [`KiriSession::generate`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateConfig {
+    pub token_input: String,
+    pub pos_input: Option<String>,
+    pub logits_output: String,
+    pub stop_ids: Vec<i64>,
+    pub max_new_tokens: usize,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub seed: u64,
+}
+
+impl Default for GenerateConfig {
+    fn default() -> Self {
+        Self {
+            token_input: "input_ids".to_string(),
+            pos_input: Some("pos_offset".to_string()),
+            logits_output: "logits".to_string(),
+            stop_ids: Vec::new(),
+            max_new_tokens: 64,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 0,
+        }
+    }
+}
+
+impl GenerateConfig {
+    pub fn token_input(mut self, s: impl Into<String>) -> Self {
+        self.token_input = s.into();
+        self
+    }
+    pub fn pos_input(mut self, s: Option<String>) -> Self {
+        self.pos_input = s;
+        self
+    }
+    pub fn logits_output(mut self, s: impl Into<String>) -> Self {
+        self.logits_output = s.into();
+        self
+    }
+    pub fn stop_ids(mut self, ids: impl Into<Vec<i64>>) -> Self {
+        self.stop_ids = ids.into();
+        self
+    }
+    pub fn max_new_tokens(mut self, n: usize) -> Self {
+        self.max_new_tokens = n;
+        self
+    }
+    pub fn temperature(mut self, t: f32) -> Self {
+        self.temperature = t;
+        self
+    }
+    pub fn top_p(mut self, p: f32) -> Self {
+        self.top_p = p;
+        self
+    }
+    pub fn top_k(mut self, k: usize) -> Self {
+        self.top_k = k;
+        self
+    }
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+}
 
 /// Error returned by KIRI Runtime operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,13 +387,13 @@ impl ArenaStats {
     }
 }
 
-impl From<sys::KiriArenaStats> for ArenaStats {
-    fn from(s: sys::KiriArenaStats) -> Self {
+impl From<sys::KiriSessionStats> for ArenaStats {
+    fn from(s: sys::KiriSessionStats) -> Self {
         Self {
             arena_bytes: s.arena_bytes,
             naive_bytes: s.naive_bytes,
             weight_mmap_bytes: s.weight_mmap_bytes,
-            num_ops: s.num_ops,
+            num_ops: s.ops_after,
             num_tensors: s.num_tensors,
             num_slots: s.num_slots,
             run_alloc_count: s.run_alloc_count,
@@ -113,6 +408,33 @@ impl From<sys::KiriArenaStats> for ArenaStats {
 /// Return the C ABI version implemented by the linked `libkiri_runtime`.
 pub fn abi_version() -> i32 {
     unsafe { sys::kiri_runtime_abi_version() }
+}
+
+/// Return the list of backends available on the current host.
+pub fn available_backends() -> Vec<Device> {
+    let mask = unsafe { sys::kiri_available_backends() };
+    let all = [
+        Device::Cpu,
+        Device::Cuda,
+        Device::Metal,
+        Device::WebGpu,
+    ];
+    all.into_iter()
+        .filter(|&d| {
+            let bit = sys::KiriBackendKind::from(d) as u32;
+            (mask & (1u32 << bit)) != 0
+        })
+        .collect()
+}
+
+/// Return the human-readable device name reported for a backend kind.
+pub fn backend_device_name(device: Device) -> String {
+    let p = unsafe { sys::kiri_backend_device_name(device.into()) };
+    if p.is_null() {
+        "unknown".to_string()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
 }
 
 /// Return the active CPU implementation flags (`sys::KIRI_CPU_*`).
@@ -182,13 +504,21 @@ fn path_to_cstring(p: &Path, label: &str) -> Result<CString, KiriError> {
 // Use the same validation on every typed ABI boundary. Half and bfloat16
 // values use their native u16 bit patterns, with separate dtype checks in C.
 macro_rules! session_io {
-    ($ty:ty, $set:ident, $get:ident, $setter:ident, $getter:ident) => {
+    ($ty:ty, $dtype:expr, $set:ident, $get:ident) => {
         /// Copy an input to the arena. Pass `&[]` to use the graph's maximum
         /// shape or an explicit, bounded runtime shape for dynamic dimensions.
         pub fn $set(&mut self, name: &str, slice: &[$ty], shape: &[i64]) -> Result<(), KiriError> {
             let (cname, shape_ptr, ndim) = self.checked_input(name, slice.len(), shape)?;
-            let rc =
-                unsafe { sys::$setter(self.raw, cname.as_ptr(), slice.as_ptr(), shape_ptr, ndim) };
+            let rc = unsafe {
+                sys::kiri_session_set_input(
+                    self.raw,
+                    cname.as_ptr(),
+                    slice.as_ptr() as *const c_void,
+                    $dtype,
+                    shape_ptr,
+                    ndim,
+                )
+            };
             if rc != 0 {
                 return Err(KiriError::from_status(
                     rc,
@@ -202,13 +532,14 @@ macro_rules! session_io {
         /// Borrow the last successful run's output and return its active shape.
         pub fn $get(&self, name: &str) -> Result<(&[$ty], Vec<i64>), KiriError> {
             let cname = to_cstring(name, "output name")?;
-            let mut data = ptr::null();
+            let mut data: *const c_void = ptr::null();
             let mut dims = [0i64; sys::KIRI_MAX_RANK];
             let mut rank = 0;
             let rc = unsafe {
-                sys::$getter(
+                sys::kiri_session_get_output(
                     self.raw,
                     cname.as_ptr(),
+                    $dtype,
                     &mut data,
                     dims.as_mut_ptr(),
                     &mut rank,
@@ -238,10 +569,8 @@ macro_rules! session_io {
             if data.is_null() || count > isize::MAX as usize / std::mem::size_of::<$ty>() {
                 return Err(invalid());
             }
-            // The native getter checks dtype and bounds. The pinned output
-            // stays initialized until the next mutable borrow of the session.
             Ok((
-                unsafe { std::slice::from_raw_parts(data, count) },
+                unsafe { std::slice::from_raw_parts(data as *const $ty, count) },
                 shape.to_vec(),
             ))
         }
@@ -249,14 +578,24 @@ macro_rules! session_io {
 }
 
 impl KiriSession {
-    /// Load a KIRI Graph IR model from disk (`kiri_graph.json` + zero-copy mmap `model.safetensors`).
+    /// Load a KIRI Graph IR model from disk with default options (`Device::Auto`).
     pub fn load(
         graph_path: impl AsRef<Path>,
         weights_path: impl AsRef<Path>,
     ) -> Result<Self, KiriError> {
+        Self::load_with_options(graph_path, weights_path, &SessionOptions::default())
+    }
+
+    /// Load a KIRI Graph IR model from disk with explicit [`SessionOptions`].
+    pub fn load_with_options(
+        graph_path: impl AsRef<Path>,
+        weights_path: impl AsRef<Path>,
+        options: &SessionOptions,
+    ) -> Result<Self, KiriError> {
         let g = path_to_cstring(graph_path.as_ref(), "graph_path")?;
         let w = path_to_cstring(weights_path.as_ref(), "weights_path")?;
-        let raw = unsafe { sys::kiri_session_load(g.as_ptr(), w.as_ptr()) };
+        let raw_opts = options.to_raw();
+        let raw = unsafe { sys::kiri_session_load(g.as_ptr(), w.as_ptr(), &raw_opts) };
         if raw.is_null() {
             return Err(KiriError::from_status(
                 sys::KiriStatus::ErrIo as i32,
@@ -271,11 +610,18 @@ impl KiriSession {
         Ok(Self { raw })
     }
 
-    /// Load a KIRI Graph IR model from in-memory JSON and safetensors buffers.
-    ///
-    /// Copies the weights internally (`copy_weights = 1`) so the returned `KiriSession`
-    /// has no lifetime dependency on caller buffers.
+    /// Load a KIRI Graph IR model from in-memory buffers with default options (`Device::Auto`).
     pub fn from_bytes(graph_json: &[u8], weights_bytes: &[u8]) -> Result<Self, KiriError> {
+        Self::from_bytes_with_options(graph_json, weights_bytes, &SessionOptions::default())
+    }
+
+    /// Load a KIRI Graph IR model from in-memory buffers with explicit [`SessionOptions`].
+    pub fn from_bytes_with_options(
+        graph_json: &[u8],
+        weights_bytes: &[u8],
+        options: &SessionOptions,
+    ) -> Result<Self, KiriError> {
+        let raw_opts = options.to_raw();
         let raw = unsafe {
             sys::kiri_session_load_memory(
                 graph_json.as_ptr(),
@@ -283,6 +629,7 @@ impl KiriSession {
                 weights_bytes.as_ptr(),
                 weights_bytes.len(),
                 1,
+                &raw_opts,
             )
         };
         if raw.is_null() {
@@ -295,6 +642,16 @@ impl KiriSession {
         Ok(Self { raw })
     }
 
+    /// Active execution backend for this session.
+    pub fn backend(&self) -> Device {
+        Device::from(unsafe { sys::kiri_session_backend(self.raw) })
+    }
+
+    /// Human-readable device name for this session's active backend.
+    pub fn device_name(&self) -> String {
+        backend_device_name(self.backend())
+    }
+
     /// Number of declared graph input tensors.
     pub fn num_inputs(&self) -> usize {
         unsafe { sys::kiri_session_num_inputs(self.raw).max(0) as usize }
@@ -305,31 +662,61 @@ impl KiriSession {
         unsafe { sys::kiri_session_num_outputs(self.raw).max(0) as usize }
     }
 
+    /// Retrieve metadata for input `idx`.
+    pub fn input_info(&self, idx: usize) -> Result<TensorInfo, KiriError> {
+        let mut raw_info = sys::KiriTensorInfo::default();
+        let rc = unsafe { sys::kiri_session_input_info(self.raw, idx as c_int, &mut raw_info) };
+        if rc != 0 {
+            return Err(KiriError::from_status(rc, "input_info", Some(self.raw)));
+        }
+        let name = if raw_info.name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(raw_info.name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let ndim = raw_info.ndim.clamp(0, sys::KIRI_MAX_RANK as i32) as usize;
+        Ok(TensorInfo {
+            name,
+            dtype: raw_info.dtype,
+            max_shape: raw_info.max_shape[..ndim].to_vec(),
+        })
+    }
+
+    /// Retrieve metadata for output `idx`.
+    pub fn output_info(&self, idx: usize) -> Result<TensorInfo, KiriError> {
+        let mut raw_info = sys::KiriTensorInfo::default();
+        let rc = unsafe { sys::kiri_session_output_info(self.raw, idx as c_int, &mut raw_info) };
+        if rc != 0 {
+            return Err(KiriError::from_status(rc, "output_info", Some(self.raw)));
+        }
+        let name = if raw_info.name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(raw_info.name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let ndim = raw_info.ndim.clamp(0, sys::KIRI_MAX_RANK as i32) as usize;
+        Ok(TensorInfo {
+            name,
+            dtype: raw_info.dtype,
+            max_shape: raw_info.max_shape[..ndim].to_vec(),
+        })
+    }
+
     /// List all graph input tensor names.
     pub fn input_names(&self) -> Vec<String> {
         (0..self.num_inputs())
-            .filter_map(|i| {
-                let p = unsafe { sys::kiri_session_input_name(self.raw, i as c_int) };
-                if p.is_null() {
-                    None
-                } else {
-                    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-                }
-            })
+            .filter_map(|i| self.input_info(i).ok().map(|ti| ti.name))
             .collect()
     }
 
     /// List all graph output tensor names.
     pub fn output_names(&self) -> Vec<String> {
         (0..self.num_outputs())
-            .filter_map(|i| {
-                let p = unsafe { sys::kiri_session_output_name(self.raw, i as c_int) };
-                if p.is_null() {
-                    None
-                } else {
-                    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-                }
-            })
+            .filter_map(|i| self.output_info(i).ok().map(|ti| ti.name))
             .collect()
     }
 
@@ -341,7 +728,15 @@ impl KiriSession {
     ) -> Result<(CString, *const i64, c_int), KiriError> {
         let cname = to_cstring(name, "input name")?;
         let (expected, shape_ptr) = if shape.is_empty() {
-            let count = unsafe { sys::kiri_session_input_numel(self.raw, cname.as_ptr()) };
+            let mut count = 0usize;
+            for i in 0..self.num_inputs() {
+                if let Ok(info) = self.input_info(i) {
+                    if info.name == name {
+                        count = info.max_numel();
+                        break;
+                    }
+                }
+            }
             (count, ptr::null())
         } else {
             let count = shape
@@ -363,55 +758,13 @@ impl KiriSession {
         Ok((cname, shape_ptr, shape.len() as c_int))
     }
 
-    session_io!(
-        f32,
-        set_input_f32,
-        output_f32,
-        kiri_session_set_input_f32,
-        kiri_session_get_output_f32
-    );
-    session_io!(
-        u16,
-        set_input_f16,
-        output_f16,
-        kiri_session_set_input_f16,
-        kiri_session_get_output_f16
-    );
-    session_io!(
-        u16,
-        set_input_bf16,
-        output_bf16,
-        kiri_session_set_input_bf16,
-        kiri_session_get_output_bf16
-    );
-    session_io!(
-        i8,
-        set_input_i8,
-        output_i8,
-        kiri_session_set_input_i8,
-        kiri_session_get_output_i8
-    );
-    session_io!(
-        u8,
-        set_input_u8,
-        output_u8,
-        kiri_session_set_input_u8,
-        kiri_session_get_output_u8
-    );
-    session_io!(
-        i32,
-        set_input_i32,
-        output_i32,
-        kiri_session_set_input_i32,
-        kiri_session_get_output_i32
-    );
-    session_io!(
-        i64,
-        set_input_i64,
-        output_i64,
-        kiri_session_set_input_i64,
-        kiri_session_get_output_i64
-    );
+    session_io!(f32, sys::KiriDType::F32, set_input_f32, output_f32);
+    session_io!(u16, sys::KiriDType::F16, set_input_f16, output_f16);
+    session_io!(u16, sys::KiriDType::BF16, set_input_bf16, output_bf16);
+    session_io!(i8, sys::KiriDType::I8, set_input_i8, output_i8);
+    session_io!(u8, sys::KiriDType::U8, set_input_u8, output_u8);
+    session_io!(i32, sys::KiriDType::I32, set_input_i32, output_i32);
+    session_io!(i64, sys::KiriDType::I64, set_input_i64, output_i64);
 
     /// Execute the compiled KIRI Graph IR inside the pre-allocated static arena (ZERO heap mallocs).
     pub fn run(&mut self) -> Result<(), KiriError> {
@@ -439,11 +792,66 @@ impl KiriSession {
         Ok(())
     }
 
+    /// Run autoregressive token generation on-device (GPU-only loop on CUDA when eligible).
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[i64],
+        cfg: &GenerateConfig,
+    ) -> Result<Vec<i64>, KiriError> {
+        if prompt_ids.is_empty() {
+            return Err(KiriError::new(
+                sys::KiriStatus::ErrInvalidArg as i32,
+                "generate requires non-empty prompt_ids",
+            ));
+        }
+        let tok_c = to_cstring(&cfg.token_input, "token_input")?;
+        let log_c = to_cstring(&cfg.logits_output, "logits_output")?;
+        let pos_c = match &cfg.pos_input {
+            Some(p) if !p.is_empty() => Some(to_cstring(p, "pos_input")?),
+            _ => None,
+        };
+        let mut raw_cfg = sys::KiriGenerateConfig::default();
+        unsafe { sys::kiri_generate_config_default(&mut raw_cfg) };
+        raw_cfg.token_input = tok_c.as_ptr();
+        raw_cfg.pos_input = pos_c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        raw_cfg.logits_output = log_c.as_ptr();
+        raw_cfg.stop_ids = if cfg.stop_ids.is_empty() {
+            ptr::null()
+        } else {
+            cfg.stop_ids.as_ptr()
+        };
+        raw_cfg.num_stop_ids = cfg.stop_ids.len() as i32;
+        raw_cfg.max_new_tokens = cfg.max_new_tokens.min(i32::MAX as usize) as i32;
+        raw_cfg.temperature = cfg.temperature;
+        raw_cfg.top_p = cfg.top_p;
+        raw_cfg.top_k = cfg.top_k.min(i32::MAX as usize) as i32;
+        raw_cfg.seed = cfg.seed;
+
+        let mut out_tokens = vec![0i64; cfg.max_new_tokens.max(1)];
+        let mut out_n: c_int = 0;
+        let rc = unsafe {
+            sys::kiri_session_generate(
+                self.raw,
+                prompt_ids.as_ptr(),
+                prompt_ids.len() as c_int,
+                &raw_cfg,
+                out_tokens.as_mut_ptr(),
+                &mut out_n,
+            )
+        };
+        if rc != 0 {
+            return Err(KiriError::from_status(
+                rc,
+                "kiri_session_generate",
+                Some(self.raw),
+            ));
+        }
+        out_tokens.truncate(out_n.max(0) as usize);
+        Ok(out_tokens)
+    }
+
     /// Bind one or more dynamic-shape FP32 inputs and execute the graph inside the static arena
     /// with zero heap reallocations.
-    ///
-    /// Each `(name, data, shape)` tuple updates the input's active runtime shape (bounded by
-    /// `max_dims` in `kiri_graph.json`) before running the graph.
     pub fn run_with_dynamic_shapes<'a, I>(&mut self, inputs: I) -> Result<(), KiriError>
     where
         I: IntoIterator<Item = (&'a str, &'a [f32], &'a [i64])>,
@@ -454,15 +862,25 @@ impl KiriSession {
         self.run()
     }
 
+    /// Retrieve unified v2 session runtime and fusion statistics.
+    pub fn stats(&self) -> Result<SessionStats, KiriError> {
+        let mut raw_stats = sys::KiriSessionStats::default();
+        let rc = unsafe { sys::kiri_session_stats(self.raw, &mut raw_stats) };
+        if rc != 0 {
+            return Err(KiriError::from_status(rc, "stats", Some(self.raw)));
+        }
+        Ok(SessionStats::from(raw_stats))
+    }
+
     /// Temporary kernel and graph buffers reserved outside the activation arena.
     pub fn scratch_bytes(&self) -> usize {
-        unsafe { sys::kiri_session_scratch_bytes(self.raw) }
+        self.stats().map(|s| s.scratch_bytes).unwrap_or(0)
     }
 
     /// Retrieve static arena memory planning and execution statistics.
     pub fn arena_stats(&self) -> Result<ArenaStats, KiriError> {
-        let mut raw_stats = sys::KiriArenaStats::default();
-        let rc = unsafe { sys::kiri_session_arena_stats(self.raw, &mut raw_stats) };
+        let mut raw_stats = sys::KiriSessionStats::default();
+        let rc = unsafe { sys::kiri_session_stats(self.raw, &mut raw_stats) };
         if rc != 0 {
             return Err(KiriError::from_status(rc, "arena_stats", Some(self.raw)));
         }
@@ -1457,5 +1875,87 @@ mod tests {
         let replay_idx = sess.output_i64("top_idx").unwrap().0[0];
         assert_eq!(replay_attn, step1_attn.as_slice());
         assert_eq!(replay_idx, step1_idx);
+    }
+
+    #[test]
+    fn test_v2_device_hal_stats_and_generate() {
+        assert_eq!(abi_version(), 2);
+        assert_eq!("auto".parse::<Device>().unwrap(), Device::Auto);
+        assert_eq!("cpu".parse::<Device>().unwrap(), Device::Cpu);
+        assert_eq!("cuda".parse::<Device>().unwrap(), Device::Cuda);
+        assert_eq!("metal".parse::<Device>().unwrap(), Device::Metal);
+        assert_eq!("webgpu".parse::<Device>().unwrap(), Device::WebGpu);
+        assert!("bogus".parse::<Device>().is_err());
+
+        let backends = available_backends();
+        assert!(backends.contains(&Device::Cpu));
+        assert!(!backend_device_name(Device::Cpu).is_empty());
+
+        let v = 8usize;
+        let d = 16usize;
+        let gs = 16usize;
+        let emb_q: Vec<u8> = (0..(v * d / 2)).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        let emb_s = vec![0.1f32; v];
+        let lm_q: Vec<u8> = (0..(v * d / 2)).map(|i| ((i * 37 + 7) & 0xff) as u8).collect();
+        let lm_s = vec![0.1f32; v];
+
+        let weights_bytes = build_safetensors(&[
+            ("e.q", "U8", &[v, d / 2], &emb_q),
+            ("e.s", "F32", &[v, 1], &f32_as_bytes(&emb_s)),
+            ("l.q", "U8", &[v, d / 2], &lm_q),
+            ("l.s", "F32", &[v, 1], &f32_as_bytes(&lm_s)),
+        ]);
+
+        let graph_json = format!(
+            r#"{{
+              "format": "kiri_graph_ir",
+              "version": 1,
+              "name": "rust_v2_gen",
+              "inputs": [0, 1],
+              "outputs": [4],
+              "tensors": [
+                {{"id": 0, "name": "input_ids", "dtype": "i64", "shape": [1, 1]}},
+                {{"id": 1, "name": "pos_offset", "dtype": "i64", "shape": [1]}},
+                {{"id": 2, "name": "h", "dtype": "f32", "shape": [1, 1, {d}]}},
+                {{"id": 3, "name": "hc", "dtype": "f32", "shape": [1, 16, {d}], "sym_shape": [1, "T_kv", {d}]}},
+                {{"id": 4, "name": "logits", "dtype": "f32", "shape": [1, 1, {v}]}}
+              ],
+              "ops": [
+                {{"op": "embedding", "inputs": [0], "outputs": [2], "weights": {{"qweight": "e.q", "scales": "e.s"}}, "attrs": {{"vocab_size": {v}, "dim": {d}, "group_size": {gs}}}}},
+                {{"op": "kv_cache_update", "inputs": [2], "outputs": [3], "weights": {{}}, "attrs": {{"axis": 1, "max_len": 16, "slot": "k0"}}}},
+                {{"op": "w4_linear", "inputs": [2], "outputs": [4], "weights": {{"qweight": "l.q", "scales": "l.s"}}, "attrs": {{"group_size": {gs}, "symmetric": true}}}}
+              ]
+            }}"#
+        );
+
+        let cpu_opts = SessionOptions::default().device(Device::Cpu);
+        let mut s_cpu = KiriSession::from_bytes_with_options(
+            graph_json.as_bytes(),
+            &weights_bytes,
+            &cpu_opts,
+        )
+        .expect("load cpu session");
+        assert_eq!(s_cpu.backend(), Device::Cpu);
+        let st_cpu = s_cpu.stats().expect("stats cpu");
+        assert_eq!(st_cpu.backend, Device::Cpu);
+        assert_eq!(st_cpu.run_alloc_count, 0);
+
+        let gcfg = GenerateConfig::default()
+            .pos_input(Some("pos_offset".to_string()))
+            .max_new_tokens(5)
+            .temperature(0.0);
+        let toks_cpu = s_cpu.generate(&[1, 3], &gcfg).expect("cpu generate");
+        assert_eq!(toks_cpu.len(), 5);
+
+        let auto_opts = SessionOptions::default().device(Device::Auto);
+        let mut s_auto = KiriSession::from_bytes_with_options(
+            graph_json.as_bytes(),
+            &weights_bytes,
+            &auto_opts,
+        )
+        .expect("load auto session");
+        assert!(backends.contains(&s_auto.backend()));
+        let toks_auto = s_auto.generate(&[1, 3], &gcfg).expect("auto generate");
+        assert_eq!(toks_auto, toks_cpu);
     }
 }

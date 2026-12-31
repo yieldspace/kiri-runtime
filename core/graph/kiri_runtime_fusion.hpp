@@ -457,12 +457,16 @@ inline bool apply_runtime_fusion(SessionT& sess, size_t& max_scratch_bytes, Str&
 
             TensorView tv0;
             tv0.dtype = base.w0->dtype;
-            tv0.shape = {n_tot64, base.w0->shape[1]};
+            tv0.shape.clear();
+            tv0.shape.push_back(n_tot64);
+            tv0.shape.push_back(base.w0->shape[1]);
             tv0.ptr = w0_buf;
             tv0.nbytes = total_w0_bytes;
             TensorView tv1;
             tv1.dtype = base.w1->dtype;
-            tv1.shape = {n_tot64, base.w1->shape[1]};
+            tv1.shape.clear();
+            tv1.shape.push_back(n_tot64);
+            tv1.shape.push_back(base.w1->shape[1]);
             tv1.ptr = w1_buf;
             tv1.nbytes = total_w1_bytes;
 

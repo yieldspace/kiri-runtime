@@ -337,7 +337,7 @@ KIRI_EXPORT int kiri_wasm_has_simd128(void) {
 }
 
 KIRI_EXPORT int kiri_wasm_abi_version(void) {
-    return 1;
+    return KIRI_RUNTIME_ABI_VERSION;
 }
 } // extern "C"
 

@@ -191,8 +191,12 @@ def _build_session_options(
     lib: ctypes.CDLL,
     *,
     device: str = "auto",
+    device_id: int = 0,
     enable_fusion: bool = True,
     enable_repack: bool = True,
+    enable_graph_capture: bool = True,
+    enable_l2_pin: bool = True,
+    kv_cache_dtype: Optional[Union[str, int]] = None,
     num_threads: int = 0,
 ) -> _KiriSessionOptions:
     opts = _KiriSessionOptions()
@@ -201,9 +205,21 @@ def _build_session_options(
     if dev_key not in _BACKEND_NAME_TO_ID:
         raise ValueError(f"Unsupported device={device!r}; expected one of {tuple(_BACKEND_NAME_TO_ID)}")
     opts.backend = _BACKEND_NAME_TO_ID[dev_key]
+    opts.device_id = int(device_id)
     opts.num_threads = int(num_threads)
     opts.enable_fusion = 1 if enable_fusion else 0
     opts.enable_repack = 1 if enable_repack else 0
+    opts.enable_graph_capture = 1 if enable_graph_capture else 0
+    opts.enable_l2_pin = 1 if enable_l2_pin else 0
+    if kv_cache_dtype is None:
+        opts.kv_cache_dtype = -1
+    elif isinstance(kv_cache_dtype, str):
+        dt_key = kv_cache_dtype.lower()
+        if dt_key not in _DTYPE_IDS:
+            raise ValueError(f"Unsupported kv_cache_dtype={kv_cache_dtype!r}; expected one of {tuple(_DTYPE_IDS)}")
+        opts.kv_cache_dtype = _DTYPE_IDS[dt_key]
+    else:
+        opts.kv_cache_dtype = int(kv_cache_dtype)
     return opts
 
 
@@ -287,14 +303,27 @@ class NativeSession:
         return [name for bid, name in sorted(_BACKEND_ID_TO_NAME.items()) if bid != 0 and (mask & (1 << bid))]
 
     @classmethod
+    def device_name_for(cls, device: str, lib_path: Optional[Union[str, Path]] = None) -> str:
+        dev_key = str(device or "auto").lower()
+        if dev_key not in _BACKEND_NAME_TO_ID:
+            raise ValueError(f"Unsupported device={device!r}; expected one of {tuple(_BACKEND_NAME_TO_ID)}")
+        lib = _load_native_lib(lib_path)
+        raw = lib.kiri_backend_device_name(_BACKEND_NAME_TO_ID[dev_key])
+        return raw.decode("utf-8", errors="replace") if raw else "unknown"
+
+    @classmethod
     def load(
         cls,
         graph_json: str | Path,
         weights_st: Optional[str | Path] = None,
         *,
         device: str = "auto",
+        device_id: int = 0,
         enable_fusion: bool = True,
         enable_repack: bool = True,
+        enable_graph_capture: bool = True,
+        enable_l2_pin: bool = True,
+        kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
@@ -312,7 +341,15 @@ class NativeSession:
 
         lib = _load_native_lib(lib_path)
         opts = _build_session_options(
-            lib, device=device, enable_fusion=enable_fusion, enable_repack=enable_repack, num_threads=num_threads
+            lib,
+            device=device,
+            device_id=device_id,
+            enable_fusion=enable_fusion,
+            enable_repack=enable_repack,
+            enable_graph_capture=enable_graph_capture,
+            enable_l2_pin=enable_l2_pin,
+            kv_cache_dtype=kv_cache_dtype,
+            num_threads=num_threads,
         )
         handle = lib.kiri_session_load(str(gp).encode("utf-8"), str(wp).encode("utf-8"), ctypes.byref(opts))
         if not handle:
@@ -327,8 +364,12 @@ class NativeSession:
         *,
         copy_weights: bool = False,
         device: str = "auto",
+        device_id: int = 0,
         enable_fusion: bool = True,
         enable_repack: bool = True,
+        enable_graph_capture: bool = True,
+        enable_l2_pin: bool = True,
+        kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
@@ -341,7 +382,15 @@ class NativeSession:
         else:
             w_arr = np.frombuffer(weights_buf, dtype=np.uint8)
         opts = _build_session_options(
-            lib, device=device, enable_fusion=enable_fusion, enable_repack=enable_repack, num_threads=num_threads
+            lib,
+            device=device,
+            device_id=device_id,
+            enable_fusion=enable_fusion,
+            enable_repack=enable_repack,
+            enable_graph_capture=enable_graph_capture,
+            enable_l2_pin=enable_l2_pin,
+            kv_cache_dtype=kv_cache_dtype,
+            num_threads=num_threads,
         )
         handle = lib.kiri_session_load_memory(
             ctypes.c_void_p(int(g_arr.ctypes.data)) if g_arr.nbytes > 0 else None,
@@ -366,8 +415,12 @@ class NativeSession:
         *,
         copy_weights: bool = True,
         device: str = "auto",
+        device_id: int = 0,
         enable_fusion: bool = True,
         enable_repack: bool = True,
+        enable_graph_capture: bool = True,
+        enable_l2_pin: bool = True,
+        kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
@@ -376,8 +429,12 @@ class NativeSession:
             weights_bytes,
             copy_weights=copy_weights,
             device=device,
+            device_id=device_id,
             enable_fusion=enable_fusion,
             enable_repack=enable_repack,
+            enable_graph_capture=enable_graph_capture,
+            enable_l2_pin=enable_l2_pin,
+            kv_cache_dtype=kv_cache_dtype,
             num_threads=num_threads,
             lib_path=lib_path,
         )

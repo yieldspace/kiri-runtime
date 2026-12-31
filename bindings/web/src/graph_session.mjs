@@ -3088,9 +3088,11 @@ export class KiriWebSession {
    * onto WebGPU (single `GPUCommandEncoder`) or C++20 WASM32+SIMD128 (static-arena Graph IR engine).
    */
   static async load(graphJson, safetensorsBuffer, options = {}) {
-    const requested = options.backend || "auto";
+    const rawReq = String(options.device ?? options.backend ?? "auto").toLowerCase();
+    let requested = rawReq;
+    if (requested === "cpu") requested = "wasm";
     if (requested !== "auto" && requested !== "webgpu" && requested !== "wasm") {
-      throw new Error(`Invalid backend '${requested}': expected 'auto', 'webgpu', or 'wasm'`);
+      throw new Error(`Invalid device/backend '${rawReq}': expected 'auto', 'webgpu', 'wasm', or 'cpu'`);
     }
 
     const graphJsonStr = typeof graphJson === "string" ? graphJson : JSON.stringify(graphJson);
@@ -3222,6 +3224,7 @@ export class KiriWebSession {
       sessPtr = ex.kiri_session_load_memory(
         jsonPtr, jsonBytes.byteLength, this._shared.weightsPtr, stBytes.byteLength,
         0, // keep the shared backing store alive until the final session is freed
+        0, // opts == NULL (default options)
       ) >>> 0;
     } finally {
       ex.kiri_wasm_free(jsonPtr);
@@ -3235,16 +3238,19 @@ export class KiriWebSession {
 
     this._wasmSessPtr = sessPtr;
 
-    // Control scratch block (256 bytes, allocated ONCE for zero-alloc runtime calls):
-    //   [0..31]   KiriArenaStats (32 bytes)
-    //   [32..35]  const void** out_ptr
-    //   [40..103] int64_t out_shape[8]
-    //   [104..107] int out_ndim
-    //   [112..175] int64_t in_shape[8]
-    const ctrlPtr = ex.kiri_wasm_alloc(256) >>> 0;
+    // Control scratch block (512 bytes, allocated ONCE for zero-alloc v2 ABI calls):
+    //   [0..79]    KiriSessionStats (80 bytes)
+    //   [80..159]  KiriTensorInfo (80 bytes)
+    //   [160..163] const void** out_ptr
+    //   [164..167] int out_ndim
+    //   [168..231] int64_t out_shape[8]
+    //   [232..295] int64_t in_shape[8]
+    //   [296..343] KiriGenerateConfig (48 bytes)
+    //   [344..347] int out_num_tokens
+    const ctrlPtr = ex.kiri_wasm_alloc(512) >>> 0;
     if (ctrlPtr === 0) {
       this.destroy();
-      throw new Error("kiri_wasm_alloc(256) failed for session control block");
+      throw new Error("kiri_wasm_alloc(512) failed for session control block");
     }
     this._wasmCtrlPtr = ctrlPtr;
 
@@ -3254,12 +3260,20 @@ export class KiriWebSession {
 
     const inputNames = [];
     for (let i = 0; i < numInputs; i++) {
-      const p = ex.kiri_session_input_name(sessPtr, i) >>> 0;
+      if ((ex.kiri_session_input_info(sessPtr, i, ctrlPtr + 80) | 0) !== 0) {
+        this.destroy();
+        throw new Error(`kiri_session_input_info(${i}) failed`);
+      }
+      const p = new DataView(wasm.memory.buffer).getUint32(ctrlPtr + 80, true);
       inputNames.push(readCString(wasm.memory.buffer, p));
     }
     const outputNames = [];
     for (let i = 0; i < numOutputs; i++) {
-      const p = ex.kiri_session_output_name(sessPtr, i) >>> 0;
+      if ((ex.kiri_session_output_info(sessPtr, i, ctrlPtr + 80) | 0) !== 0) {
+        this.destroy();
+        throw new Error(`kiri_session_output_info(${i}) failed`);
+      }
+      const p = new DataView(wasm.memory.buffer).getUint32(ctrlPtr + 80, true);
       outputNames.push(readCString(wasm.memory.buffer, p));
     }
 
@@ -6196,56 +6210,125 @@ export class KiriWebSession {
   // --------------------------------------------------------------------------
 
   /**
-   * Return static arena statistics matching `KiriArenaStats`.
+   * Human-readable device name for this session's active backend.
    */
-  arenaStats() {
+  get deviceName() {
+    if (this.backend === "wasm" && this._wasm?.exports) {
+      const ex = this._wasm.exports;
+      if (typeof ex.kiri_backend_device_name === "function") {
+        const bid = typeof ex.kiri_session_backend === "function" && this._wasmSessPtr
+          ? (ex.kiri_session_backend(this._wasmSessPtr) | 0)
+          : 1;
+        const p = ex.kiri_backend_device_name(bid) >>> 0;
+        if (p) return readCString(this._wasm.memory.buffer, p) || "WASM32";
+      }
+      return this._wasm.hasSimd128?.() ? "WASM32+SIMD128" : "WASM32";
+    }
+    const info = this._webgpu?.adapterInfo?.();
+    return info?.description || info?.device || "WebGPU";
+  }
+
+  /**
+   * Return unified v2 session statistics (memory, fusion, and backend dispatch).
+   */
+  stats() {
     this._ensureAlive();
     if (this.backend === "wasm") {
       const ex = this._wasm.exports;
-      const rc = ex.kiri_session_arena_stats(this._wasmSessPtr, this._wasmCtrlPtr);
+      const rc = ex.kiri_session_stats(this._wasmSessPtr, this._wasmCtrlPtr);
       if (rc !== 0) {
-        throw new Error(`kiri_session_arena_stats failed with code ${rc}`);
+        throw new Error(`kiri_session_stats failed with code ${rc}`);
       }
-      const dv = new DataView(this._wasm.memory.buffer, this._wasmCtrlPtr, 32);
-      const arenaBytes = dv.getUint32(0, true);
-      const naiveBytes = dv.getUint32(4, true);
-      const weightBytes = dv.getUint32(8, true);
-      const numOps = dv.getUint32(12, true);
-      const numTensors = dv.getUint32(16, true);
-      const numSlots = dv.getUint32(20, true);
-      const runAllocCount = Number(dv.getBigUint64(24, true));
+      const dv = new DataView(this._wasm.memory.buffer, this._wasmCtrlPtr, 80);
+      const arenaBytes = dv.getUint32(8, true);
+      const naiveBytes = dv.getUint32(12, true);
+      const weightBytes = dv.getUint32(16, true);
+      const scratchBytes = dv.getUint32(20, true);
+      const repackedBytes = dv.getUint32(24, true);
+      const numTensors = dv.getUint32(28, true);
+      const numSlots = dv.getUint32(32, true);
+      const opsBefore = dv.getUint32(36, true);
+      const opsAfter = dv.getUint32(40, true);
+      const zeroCopyReshapes = dv.getUint32(44, true);
+      const fusedResidualRms = dv.getUint32(48, true);
+      const fusedSwiglu = dv.getUint32(52, true);
+      const fusedHorizLinears = dv.getUint32(56, true);
+      const gpuOpsDispatched = dv.getUint32(60, true);
+      const cpuFallbackOps = dv.getUint32(64, true);
+      const runAllocCount = Number(dv.getBigUint64(72, true));
       return {
         backend: "wasm",
+        device_name: this.deviceName,
         arena_bytes: arenaBytes,
-        scratch_bytes: ex.kiri_session_scratch_bytes?.(this._wasmSessPtr),
+        scratch_bytes: scratchBytes,
         naive_bytes: naiveBytes,
         weight_bytes: weightBytes,
-        num_ops: numOps,
+        repacked_bytes: repackedBytes,
+        num_ops: opsAfter,
+        ops_before: opsBefore,
+        ops_after: opsAfter,
         num_tensors: numTensors,
         num_slots: numSlots,
+        zero_copy_reshapes: zeroCopyReshapes,
+        fused_residual_rms: fusedResidualRms,
+        fused_swiglu: fusedSwiglu,
+        fused_horiz_linears: fusedHorizLinears,
+        gpu_ops_dispatched: gpuOpsDispatched,
+        cpu_fallback_ops: cpuFallbackOps,
         run_alloc_count: runAllocCount,
         readback_bytes: 0,
         savings_ratio: naiveBytes > 0 ? 1.0 - arenaBytes / naiveBytes : 0.0,
       };
     }
 
+    const scratchBytes = [this._gpuScratchInBuf, this._gpuScratchOutBuf, this._gpuBasisTmpBuf,
+      this._gpuFwhtTmpBuf, this._gpuLrqTmpBuf, this._gpuFfnTmp0Buf, this._gpuFfnTmp1Buf]
+      .reduce((bytes, buf) => bytes + (buf?.size ?? 0), 0);
     return {
       backend: this.backend,
+      device_name: this.deviceName,
       arena_bytes: this._plan.arenaBytes,
-      scratch_bytes: [this._gpuScratchInBuf, this._gpuScratchOutBuf, this._gpuBasisTmpBuf,
-        this._gpuFwhtTmpBuf, this._gpuLrqTmpBuf, this._gpuFfnTmp0Buf, this._gpuFfnTmp1Buf]
-        .reduce((bytes, buf) => bytes + (buf?.size ?? 0), 0),
+      scratch_bytes: scratchBytes,
       naive_bytes: this._plan.naiveBytes,
       weight_bytes: this._safetensors.totalBytes,
+      repacked_bytes: 0,
       num_ops: this._plan.numOps,
+      ops_before: this._plan.numOps,
+      ops_after: this._plan.numOps,
       num_tensors: this._plan.numTensors,
       num_slots: this._plan.numSlots,
+      zero_copy_reshapes: 0,
+      fused_residual_rms: 0,
+      fused_swiglu: 0,
+      fused_horiz_linears: 0,
+      gpu_ops_dispatched: this._plan.numOps,
+      cpu_fallback_ops: 0,
       run_alloc_count: this._runAllocCount,
       readback_bytes: this._readbackBytes,
       savings_ratio:
         this._plan.naiveBytes > 0
           ? 1.0 - this._plan.arenaBytes / this._plan.naiveBytes
           : 0.0,
+    };
+  }
+
+  /**
+   * Return static arena statistics matching `KiriArenaStats`.
+   */
+  arenaStats() {
+    const st = this.stats();
+    return {
+      backend: st.backend,
+      arena_bytes: st.arena_bytes,
+      scratch_bytes: st.scratch_bytes,
+      naive_bytes: st.naive_bytes,
+      weight_bytes: st.weight_bytes,
+      num_ops: st.num_ops,
+      num_tensors: st.num_tensors,
+      num_slots: st.num_slots,
+      run_alloc_count: st.run_alloc_count,
+      readback_bytes: st.readback_bytes,
+      savings_ratio: st.savings_ratio,
     };
   }
 
@@ -6260,20 +6343,21 @@ export class KiriWebSession {
       if (this._wasmOutputs.has(name)) {
         const meta = this._wasmOutputs.get(name);
         const ex = this._wasm.exports;
-        const fn = ex["kiri_session_get_output_" + meta.dtype.toLowerCase()];
-        const rc = fn(
+        const dtCode = SAFETENSORS_DTYPE_TO_KIRI[meta.dtype];
+        const rc = ex.kiri_session_get_output(
           this._wasmSessPtr,
           meta.namePtr,
-          this._wasmCtrlPtr + 32,
-          this._wasmCtrlPtr + 40,
-          this._wasmCtrlPtr + 104,
+          dtCode,
+          this._wasmCtrlPtr + 160,
+          this._wasmCtrlPtr + 168,
+          this._wasmCtrlPtr + 164,
         );
         if (rc === 0) {
           const dv = new DataView(this._wasm.memory.buffer);
-          const ndim = dv.getInt32(this._wasmCtrlPtr + 104, true);
+          const ndim = dv.getInt32(this._wasmCtrlPtr + 164, true);
           const shape = [];
           for (let i = 0; i < ndim; i++) {
-            shape.push(Number(dv.getBigInt64(this._wasmCtrlPtr + 40 + i * 8, true)));
+            shape.push(Number(dv.getBigInt64(this._wasmCtrlPtr + 168 + i * 8, true)));
           }
           this._wasmShapes.set(name, shape);
           return shape;
@@ -6318,11 +6402,17 @@ export class KiriWebSession {
       const buffer = this._wasm.memory.buffer;
       new Uint8Array(buffer, this._wasmStagePtr, src.byteLength)
         .set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
-      const shapePtr = this._wasmCtrlPtr + 112;
+      const shapePtr = this._wasmCtrlPtr + 232;
       const dv = new DataView(buffer);
       for (let i = 0; i < shape.length; ++i) dv.setBigInt64(shapePtr + i * 8, BigInt(shape[i]), true);
-      const setter = ex["kiri_session_set_input_" + meta.dtype.toLowerCase()];
-      const rc = setter(this._wasmSessPtr, meta.namePtr, this._wasmStagePtr, shapePtr, shape.length);
+      const rc = ex.kiri_session_set_input(
+        this._wasmSessPtr,
+        meta.namePtr,
+        this._wasmStagePtr,
+        SAFETENSORS_DTYPE_TO_KIRI[meta.dtype],
+        shapePtr,
+        shape.length,
+      );
       if (rc !== 0) {
         const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
         const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
@@ -6550,26 +6640,198 @@ export class KiriWebSession {
     return cached;
   }
 
+  /**
+   * Unified autoregressive token generation (native WASM `kiri_session_generate` or WebGPU loop).
+   */
+  async generate(promptIds, options = {}) {
+    this._ensureAlive();
+    this._ensureIdle();
+    const prompt = Array.from(promptIds || [], (v) => Number(v));
+    if (prompt.length === 0) throw new Error("generate() requires non-empty promptIds");
+    const tokenInput = options.tokenInput ?? "input_ids";
+    const rawPosInput = options.posInput === undefined ? "pos_offset" : options.posInput;
+    const logitsOutput = options.logitsOutput ?? "logits";
+    const stopIds = Array.from(options.stopIds || [], (v) => Number(v));
+    const maxNewTokens = Math.max(0, Number(options.maxNewTokens ?? 64) | 0);
+    const temperature = Number(options.temperature ?? 0.0);
+    const topP = Number(options.topP ?? 1.0);
+    const topK = Math.max(0, Number(options.topK ?? 0) | 0);
+    const seed = BigInt(options.seed ?? 0);
+    const doReset = options.reset !== false;
+
+    if (doReset) this.resetState();
+    if (maxNewTokens === 0) return [];
+
+    const hasPos = Boolean(
+      rawPosInput &&
+        (this.backend === "wasm"
+          ? this._wasmInputs.has(rawPosInput)
+          : this._graph.inputs.some((inp) => inp.name === rawPosInput)),
+    );
+    const posInput = hasPos ? rawPosInput : null;
+
+    if (this.backend === "wasm") {
+      const ex = this._wasm.exports;
+      const enc = new TextEncoder();
+      const allocs = [];
+      const allocBytes = (n) => {
+        const p = ex.kiri_wasm_alloc(Math.max(8, n)) >>> 0;
+        if (!p) throw new Error(`kiri_wasm_alloc(${n}) failed in generate()`);
+        allocs.push(p);
+        return p;
+      };
+      const writeCStr = (s) => {
+        const b = enc.encode(s);
+        const p = allocBytes(b.byteLength + 1);
+        const heap = new Uint8Array(this._wasm.memory.buffer);
+        heap.set(b, p);
+        heap[p + b.byteLength] = 0;
+        return p;
+      };
+      try {
+        const pPtr = allocBytes(prompt.length * 8);
+        new BigInt64Array(this._wasm.memory.buffer, pPtr, prompt.length).set(prompt.map(BigInt));
+        let sPtr = 0;
+        if (stopIds.length > 0) {
+          sPtr = allocBytes(stopIds.length * 8);
+          new BigInt64Array(this._wasm.memory.buffer, sPtr, stopIds.length).set(stopIds.map(BigInt));
+        }
+        const outPtr = allocBytes(maxNewTokens * 8);
+        const tokNamePtr = writeCStr(tokenInput);
+        const posNamePtr = posInput ? writeCStr(posInput) : 0;
+        const logNamePtr = writeCStr(logitsOutput);
+
+        const cfgPtr = this._wasmCtrlPtr + 296;
+        const outNumPtr = this._wasmCtrlPtr + 344;
+        ex.kiri_generate_config_default(cfgPtr);
+        const dv = new DataView(this._wasm.memory.buffer);
+        dv.setUint32(cfgPtr + 4, tokNamePtr, true);
+        dv.setUint32(cfgPtr + 8, posNamePtr, true);
+        dv.setUint32(cfgPtr + 12, logNamePtr, true);
+        dv.setUint32(cfgPtr + 16, sPtr, true);
+        dv.setInt32(cfgPtr + 20, stopIds.length, true);
+        dv.setInt32(cfgPtr + 24, maxNewTokens, true);
+        dv.setFloat32(cfgPtr + 28, temperature, true);
+        dv.setFloat32(cfgPtr + 32, topP, true);
+        dv.setInt32(cfgPtr + 36, topK, true);
+        dv.setBigUint64(cfgPtr + 40, seed, true);
+        dv.setInt32(outNumPtr, 0, true);
+
+        const rc = ex.kiri_session_generate(this._wasmSessPtr, pPtr, prompt.length, cfgPtr, outPtr, outNumPtr);
+        if (rc !== 0) {
+          const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
+          const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
+          throw new Error(`kiri_session_generate failed: ${msg}`);
+        }
+        const dv2 = new DataView(this._wasm.memory.buffer);
+        const produced = dv2.getInt32(outNumPtr, true);
+        const outArr = new BigInt64Array(this._wasm.memory.buffer, outPtr, produced);
+        return Array.from(outArr, Number);
+      } finally {
+        for (let i = allocs.length - 1; i >= 0; i--) {
+          ex.kiri_wasm_free(allocs[i]);
+        }
+      }
+    }
+
+    // WebGPU path: single-step autoregressive loop using lastStepOutputs readback
+    const stopSet = new Set(stopIds);
+    const pickToken = (logits) => {
+      let bestIdx = 0;
+      let bestVal = -Infinity;
+      for (let i = 0; i < logits.length; i++) {
+        if (logits[i] > bestVal) { bestVal = logits[i]; bestIdx = i; }
+      }
+      if (temperature <= 0.0) return bestIdx;
+      const scores = new Float32Array(logits.length);
+      let maxS = -Infinity;
+      for (let i = 0; i < logits.length; i++) {
+        const v = logits[i] / temperature;
+        scores[i] = v;
+        if (v > maxS) maxS = v;
+      }
+      const order = Array.from({ length: scores.length }, (_, i) => i).sort((a, b) => scores[b] - scores[a]);
+      const kLim = topK > 0 ? Math.min(topK, order.length) : order.length;
+      const probs = new Float64Array(kLim);
+      let sum = 0.0;
+      for (let i = 0; i < kLim; i++) {
+        const p = Math.exp(scores[order[i]] - maxS);
+        probs[i] = p;
+        sum += p;
+      }
+      let cut = kLim;
+      if (topP > 0.0 && topP < 1.0 && sum > 0.0) {
+        let acc = 0.0;
+        let newSum = 0.0;
+        for (let i = 0; i < kLim; i++) {
+          acc += probs[i];
+          newSum += probs[i];
+          if (acc >= topP * sum) { cut = i + 1; break; }
+        }
+        sum = newSum;
+      }
+      let r = Math.random() * sum;
+      let acc = 0.0;
+      for (let i = 0; i < cut; i++) {
+        acc += probs[i];
+        if (r <= acc) return order[i];
+      }
+      return order[cut - 1];
+    };
+
+    const runStep = async (tok, pos) => {
+      const tokAlloc = this._plan.allocations.get(tokenInput);
+      const tokShape = Array(tokAlloc.shape.length).fill(1);
+      this.setInput(tokenInput, [tok], tokShape);
+      if (posInput) {
+        const pAlloc = this._plan.allocations.get(posInput);
+        this.setInput(posInput, [pos], Array(pAlloc.shape.length).fill(1));
+      }
+      await this.run({ outputs: [logitsOutput], lastStepOutputs: [logitsOutput] });
+      return this.getOutput(logitsOutput);
+    };
+
+    let lastLogits = null;
+    for (let i = 0; i < prompt.length; i++) {
+      lastLogits = await runStep(prompt[i], i);
+    }
+    const generated = [];
+    for (let step = 0; step < maxNewTokens; step++) {
+      const next = pickToken(lastLogits);
+      if (stopSet.has(next)) break;
+      generated.push(next);
+      if (step + 1 < maxNewTokens) {
+        lastLogits = await runStep(next, prompt.length + step);
+      }
+    }
+    return generated;
+  }
+
   _readWasmOutput(name) {
     const meta = this._wasmOutputs.get(name);
     if (!meta) {
       throw new Error(`Unknown output tensor '${name}'`);
     }
     const ex = this._wasm.exports;
-    const getter = ex["kiri_session_get_output_" + meta.dtype.toLowerCase()];
-    const rc = getter(this._wasmSessPtr, meta.namePtr, this._wasmCtrlPtr + 32,
-      this._wasmCtrlPtr + 40, this._wasmCtrlPtr + 104);
+    const rc = ex.kiri_session_get_output(
+      this._wasmSessPtr,
+      meta.namePtr,
+      SAFETENSORS_DTYPE_TO_KIRI[meta.dtype],
+      this._wasmCtrlPtr + 160,
+      this._wasmCtrlPtr + 168,
+      this._wasmCtrlPtr + 164,
+    );
     if (rc !== 0) {
       const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
       const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
       throw new Error(`getOutput('${name}') failed: ${msg}`);
     }
     const dv = new DataView(this._wasm.memory.buffer);
-    const outPtr = dv.getUint32(this._wasmCtrlPtr + 32, true);
-    const ndim = dv.getInt32(this._wasmCtrlPtr + 104, true);
+    const outPtr = dv.getUint32(this._wasmCtrlPtr + 160, true);
+    const ndim = dv.getInt32(this._wasmCtrlPtr + 164, true);
     const shape = [];
     for (let i = 0; i < ndim; i++) {
-      shape.push(Number(dv.getBigInt64(this._wasmCtrlPtr + 40 + i * 8, true)));
+      shape.push(Number(dv.getBigInt64(this._wasmCtrlPtr + 168 + i * 8, true)));
     }
     this._wasmShapes.set(name, shape);
     const numel = numelOf(shape);

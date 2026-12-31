@@ -464,7 +464,7 @@ export class KiriWasmRuntime {
   }
 
   /**
-   * Low-level wrapper for `kiri_session_get_output_i64` (zero-copy i64 output pointer & shape).
+   * Low-level wrapper for `kiri_session_get_output` (I64) (zero-copy i64 output pointer & shape).
    * @param {number} sessPtr
    * @param {number} namePtr
    * @param {number} outPtrAddr
@@ -473,13 +473,14 @@ export class KiriWasmRuntime {
    * @returns {number} KIRI status code (0 on success).
    */
   sessionGetOutputI64(sessPtr, namePtr, outPtrAddr, shapePtr, ndimPtr) {
-    if (typeof this.exports.kiri_session_get_output_i64 !== "function") {
-      throw new Error("Loaded WASM module does not export kiri_session_get_output_i64");
+    if (typeof this.exports.kiri_session_get_output !== "function") {
+      throw new Error("Loaded WASM module does not export kiri_session_get_output");
     }
     return (
-      this.exports.kiri_session_get_output_i64(
+      this.exports.kiri_session_get_output(
         sessPtr >>> 0,
         namePtr >>> 0,
+        KIRI_DT.I64,
         outPtrAddr >>> 0,
         shapePtr >>> 0,
         ndimPtr >>> 0,
@@ -617,26 +618,16 @@ export class KiriWasmRuntime {
       const zPtr = useSym ? 0 : this._copyIn(zeros, allocs);
       const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
       const outPtr = this._allocOut(outBytes, false, allocs);
-      const rc = useSym
-        ? this.exports.kiri_cpu_w8_linear(
-            M | 0, N | 0, K | 0,
-            xPtr, xDtype | 0,
-            qwPtr,
-            sPtr, sDtype | 0,
-            bPtr, effBDtype | 0,
-            outPtr,
-            groupSize | 0,
-          )
-        : this.exports.kiri_cpu_w8_linear_ex(
-            M | 0, N | 0, K | 0,
-            xPtr, xDtype | 0,
-            qwPtr,
-            sPtr, sDtype | 0,
-            zPtr, effZDtype | 0,
-            bPtr, effBDtype | 0,
-            outPtr,
-            groupSize | 0, 0,
-          );
+      const rc = this.exports.kiri_cpu_w8_linear(
+        M | 0, N | 0, K | 0,
+        xPtr, xDtype | 0,
+        qwPtr,
+        sPtr, sDtype | 0,
+        zPtr, effZDtype | 0,
+        bPtr, effBDtype | 0,
+        outPtr,
+        groupSize | 0, useSym ? 1 : 0,
+      );
       if (rc !== 0) {
         throw new Error(`kiri_cpu_w8_linear failed with error code ${rc}`);
       }

@@ -1326,6 +1326,61 @@ def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
                 assert sess.arena_stats()["run_alloc_count"] == 0
 
 
+def test_v2_device_hal_stats_and_generate() -> None:
+    import json
+    from safetensors.numpy import save_file
+
+    if not NativeSession.is_available():
+        return
+    backends = NativeSession.available_backends()
+    assert "cpu" in backends, f"Expected cpu in available_backends, got {backends}"
+    cpu_name = NativeSession.device_name_for("cpu")
+    assert isinstance(cpu_name, str) and len(cpu_name) > 0
+
+    V, D, gs = 8, 16, 16
+    rng = np.random.default_rng(123)
+    emb_q = rng.integers(0, 255, size=(V, D // 2), dtype=np.uint8)
+    emb_s = np.full((V, 1), 0.1, dtype=np.float32)
+    lm_q = rng.integers(0, 255, size=(V, D // 2), dtype=np.uint8)
+    lm_s = np.full((V, 1), 0.1, dtype=np.float32)
+    ir = {
+        "format": "kiri_graph_ir",
+        "version": 1,
+        "name": "py_v2_gen",
+        "inputs": [0, 1],
+        "outputs": [4],
+        "tensors": [
+            {"id": 0, "name": "input_ids", "dtype": "i64", "shape": [1, 1]},
+            {"id": 1, "name": "pos_offset", "dtype": "i64", "shape": [1]},
+            {"id": 2, "name": "h", "dtype": "f32", "shape": [1, 1, D]},
+            {"id": 3, "name": "hc", "dtype": "f32", "shape": [1, 16, D], "sym_shape": [1, "T_kv", D]},
+            {"id": 4, "name": "logits", "dtype": "f32", "shape": [1, 1, V]},
+        ],
+        "ops": [
+            {"op": "embedding", "inputs": [0], "outputs": [2], "weights": {"qweight": "e.q", "scales": "e.s"}, "attrs": {"vocab_size": V, "dim": D, "group_size": gs}},
+            {"op": "kv_cache_update", "inputs": [2], "outputs": [3], "weights": {}, "attrs": {"axis": 1, "max_len": 16, "slot": "k0"}},
+            {"op": "w4_linear", "inputs": [2], "outputs": [4], "weights": {"qweight": "l.q", "scales": "l.s"}, "attrs": {"group_size": gs, "symmetric": True}},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        (tdp / "kiri_graph.json").write_text(json.dumps(ir))
+        save_file({"e.q": emb_q, "e.s": emb_s, "l.q": lm_q, "l.s": lm_s}, str(tdp / "model.safetensors"))
+
+        with NativeSession.load(tdp, device="cpu", enable_fusion=True, enable_repack=True, enable_graph_capture=True, enable_l2_pin=True) as s_cpu:
+            assert s_cpu.backend == "cpu"
+            assert s_cpu.abi_version == 2
+            st_cpu = s_cpu.stats()
+            assert st_cpu["backend"] == "cpu" and st_cpu["run_alloc_count"] == 0
+            toks_cpu = s_cpu.generate([1, 3], pos_input="pos_offset", max_new_tokens=5, temperature=0.0)
+            assert len(toks_cpu) == 5
+
+        with NativeSession.load(tdp, device="auto") as s_auto:
+            assert s_auto.backend in backends
+            toks_auto = s_auto.generate([1, 3], pos_input="pos_offset", max_new_tokens=5, temperature=0.0)
+            assert toks_auto == toks_cpu, f"auto ({s_auto.backend}) generate mismatch: {toks_auto} vs {toks_cpu}"
+
+
 if __name__ == "__main__":
     tests = [
         test_zero_kiri_imports_ast_and_subprocess,
@@ -1345,6 +1400,7 @@ if __name__ == "__main__":
         test_export_universal_ops_schema_and_arena,
         test_export_pad_dynamic_nd_dtypes_and_modes,
         test_export_dynamic_reshape_large_concat_and_slice1_broadcast,
+        test_v2_device_hal_stats_and_generate,
     ]
     for fn in tests:
         fn()

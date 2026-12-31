@@ -10,7 +10,13 @@ const WATCHED_CORE_FILES: &[&str] = &[
     "core/kiri_cpu_kernels.cpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
+    "core/kiri_session_internal.hpp",
+    "core/hal/kiri_device.hpp",
+    "core/graph/kiri_runtime_fusion.hpp",
     "core/kiri_graph_executor.cpp",
+    "core/backends/metal/kiri_metal_backend.hpp",
+    "core/backends/metal/kiri_metal_kernels_src.hpp",
+    "core/backends/metal/kiri_metal_executor.mm",
 ];
 
 #[derive(Debug, Default)]
@@ -177,6 +183,8 @@ fn main() {
     match target_os.as_str() {
         "macos" | "ios" => {
             println!("cargo:rustc-link-lib=framework=Accelerate");
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=dylib=c++");
         }
         "linux" | "android" => {
@@ -412,10 +420,15 @@ fn compile_static_lib_unix(
     cpu_flags: &[&str],
     linux_openblas: &LinuxOpenBlas,
 ) {
-    let sources = [
+    let mut sources = vec![
         core_dir.join("kiri_cpu_kernels.cpp"),
         core_dir.join("kiri_graph_executor.cpp"),
     ];
+    let use_metal = (target_os == "macos" || target_os == "ios")
+        && core_dir.join("backends/metal/kiri_metal_executor.mm").is_file();
+    if use_metal {
+        sources.push(core_dir.join("backends/metal/kiri_metal_executor.mm"));
+    }
     for src in &sources {
         assert!(
             src.is_file(),
@@ -432,6 +445,11 @@ fn compile_static_lib_unix(
         let obj = out_dir.join(format!("{stem}.o"));
 
         let mut cmd = Command::new(&cxx);
+        if src.extension().and_then(|e| e.to_str()) == Some("mm") {
+            cmd.arg("-x")
+                .arg("objective-c++")
+                .arg("-fobjc-arc");
+        }
         cmd.arg("-std=c++20")
             .arg("-O3")
             .arg("-fno-math-errno")
@@ -443,6 +461,9 @@ fn compile_static_lib_unix(
         if target_os == "macos" || target_os == "ios" {
             cmd.arg("-DKIRI_USE_ACCELERATE=1")
                 .arg("-DACCELERATE_NEW_LAPACK=1");
+            if use_metal {
+                cmd.arg("-DKIRI_WITH_METAL_EXECUTOR=1");
+            }
         }
         if target_os == "linux" {
             cmd.arg("-pthread");

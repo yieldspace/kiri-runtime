@@ -53,8 +53,17 @@ _SDIST_CORE_FILES: Tuple[str, ...] = (
     "core/kiri_wasm_compat.hpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
+    "core/kiri_session_internal.hpp",
+    "core/hal/kiri_device.hpp",
+    "core/graph/kiri_runtime_fusion.hpp",
     "core/kiri_cpu_kernels.cpp",
     "core/kiri_graph_executor.cpp",
+    "core/backends/metal/kiri_metal_backend.hpp",
+    "core/backends/metal/kiri_metal_kernels_src.hpp",
+    "core/backends/metal/kiri_metal_executor.mm",
+    "core/backends/cuda/kiri_cuda_backend.hpp",
+    "core/backends/cuda/kiri_cuda_kernels_graph.cuh",
+    "core/backends/cuda/kiri_cuda_executor.cu",
     "core/metal/kiri_metal_kernels.metal",
     "core/cuda/kiri_cuda_kernels.cu",
 )
@@ -140,8 +149,17 @@ def _needs_rebuild(src_root: Path, out_lib: Path) -> bool:
         src_root / "core" / "kiri_wasm_compat.hpp",
         src_root / "core" / "kiri_safetensors.hpp",
         src_root / "core" / "kiri_graph_ir.hpp",
+        src_root / "core" / "kiri_session_internal.hpp",
+        src_root / "core" / "hal" / "kiri_device.hpp",
+        src_root / "core" / "graph" / "kiri_runtime_fusion.hpp",
         src_root / "core" / "kiri_cpu_kernels.cpp",
         src_root / "core" / "kiri_graph_executor.cpp",
+        src_root / "core" / "backends" / "metal" / "kiri_metal_backend.hpp",
+        src_root / "core" / "backends" / "metal" / "kiri_metal_kernels_src.hpp",
+        src_root / "core" / "backends" / "metal" / "kiri_metal_executor.mm",
+        src_root / "core" / "backends" / "cuda" / "kiri_cuda_backend.hpp",
+        src_root / "core" / "backends" / "cuda" / "kiri_cuda_kernels_graph.cuh",
+        src_root / "core" / "backends" / "cuda" / "kiri_cuda_executor.cu",
     ]
     for p in watched:
         if p.is_file() and p.stat().st_mtime > lib_mtime:
@@ -157,6 +175,8 @@ def _build_with_cmake(src_root: Path, out_lib: Path) -> bool:
     avx2_flag = _avx2_mode()
     with tempfile.TemporaryDirectory(prefix="kiri_cmake_build_") as td:
         build_dir = Path(td)
+        enable_metal = "ON" if platform.system() == "Darwin" else "OFF"
+        enable_cuda = "ON" if os.environ.get("KIRI_ENABLE_CUDA", "").strip().lower() in ("1", "on", "true", "yes") else "OFF"
         cfg_cmd: List[str] = [
             cmake,
             "-S",
@@ -167,7 +187,8 @@ def _build_with_cmake(src_root: Path, out_lib: Path) -> bool:
             "-DKIRI_BUILD_SHARED=ON",
             "-DKIRI_BUILD_STATIC=OFF",
             "-DKIRI_BUILD_TESTS=OFF",
-            "-DKIRI_ENABLE_METAL=OFF",
+            f"-DKIRI_ENABLE_METAL={enable_metal}",
+            f"-DKIRI_ENABLE_CUDA={enable_cuda}",
             f"-DKIRI_ENABLE_AVX2={avx2_flag}",
         ]
         # Respect macOS deployment target & arch when set (e.g., cibuildwheel)

@@ -291,8 +291,12 @@ class BundleSession:
         weights_path: Optional[Union[str, Path]] = None,
         *,
         device: str = "auto",
+        device_id: int = 0,
         enable_fusion: bool = True,
         enable_repack: bool = True,
+        enable_graph_capture: bool = True,
+        enable_l2_pin: bool = True,
+        kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "BundleSession":
@@ -324,8 +328,12 @@ class BundleSession:
                     mmap_obj,
                     copy_weights=False,
                     device=device,
+                    device_id=device_id,
                     enable_fusion=enable_fusion,
                     enable_repack=enable_repack,
+                    enable_graph_capture=enable_graph_capture,
+                    enable_l2_pin=enable_l2_pin,
+                    kv_cache_dtype=kv_cache_dtype,
                     num_threads=num_threads,
                     lib_path=lib_path,
                 )
@@ -350,6 +358,14 @@ class BundleSession:
         weights_buf: Union[bytes, bytearray, memoryview, np.ndarray, Any],
         *,
         copy_weights: bool = False,
+        device: str = "auto",
+        device_id: int = 0,
+        enable_fusion: bool = True,
+        enable_repack: bool = True,
+        enable_graph_capture: bool = True,
+        enable_l2_pin: bool = True,
+        kv_cache_dtype: Optional[Union[str, int]] = None,
+        num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "BundleSession":
         """Load a v1 or v2 KIRI Graph IR bundle directly from in-memory buffers."""
@@ -369,6 +385,14 @@ class BundleSession:
                     fn_json_bytes,
                     weights_buf,
                     copy_weights=copy_weights,
+                    device=device,
+                    device_id=device_id,
+                    enable_fusion=enable_fusion,
+                    enable_repack=enable_repack,
+                    enable_graph_capture=enable_graph_capture,
+                    enable_l2_pin=enable_l2_pin,
+                    kv_cache_dtype=kv_cache_dtype,
+                    num_threads=num_threads,
                     lib_path=lib_path,
                 )
         except Exception:
@@ -392,6 +416,18 @@ class BundleSession:
         return str(self._doc["default_function"])
 
     @property
+    def backend(self) -> str:
+        return self.get_session(self.default_function).backend
+
+    @property
+    def backends(self) -> Dict[str, str]:
+        return {fn_name: sess.backend for fn_name, sess in self._sessions.items()}
+
+    @property
+    def device_name(self) -> str:
+        return self.get_session(self.default_function).device_name
+
+    @property
     def pipeline(self) -> Dict[str, Any]:
         return dict(self._doc["pipeline"])
 
@@ -405,6 +441,45 @@ class BundleSession:
                 f"Unknown bundle function {fn_name!r}; available: {list(self._sessions.keys())}"
             )
         return self._sessions[fn_name]
+
+    @_exclusive
+    def stats(self) -> Dict[str, Any]:
+        per_fn: Dict[str, Dict[str, Any]] = {}
+        total_arena = 0
+        total_naive = 0
+        total_repacked = 0
+        total_ops_before = 0
+        total_ops_after = 0
+        total_gpu_ops = 0
+        total_cpu_fallback = 0
+        total_allocs = 0
+        weight_mmap_bytes = 0
+        for fn_name, sess in self._sessions.items():
+            st = sess.stats()
+            per_fn[fn_name] = st
+            total_arena += int(st["arena_bytes"])
+            total_naive += int(st["naive_bytes"])
+            total_repacked += int(st["repacked_bytes"])
+            total_ops_before += int(st["ops_before"])
+            total_ops_after += int(st["ops_after"])
+            total_gpu_ops += int(st["gpu_ops_dispatched"])
+            total_cpu_fallback += int(st["cpu_fallback_ops"])
+            total_allocs += int(st["run_alloc_count"])
+            weight_mmap_bytes = max(weight_mmap_bytes, int(st["weight_mmap_bytes"]))
+        return {
+            "backend": self.backend,
+            "device_name": self.device_name,
+            "total_arena_bytes": total_arena,
+            "total_naive_bytes": total_naive,
+            "weight_mmap_bytes": weight_mmap_bytes,
+            "total_repacked_bytes": total_repacked,
+            "total_ops_before": total_ops_before,
+            "total_ops_after": total_ops_after,
+            "total_gpu_ops_dispatched": total_gpu_ops,
+            "total_cpu_fallback_ops": total_cpu_fallback,
+            "total_run_alloc_count": total_allocs,
+            "functions": per_fn,
+        }
 
     @_exclusive
     def arena_stats(self) -> Dict[str, Any]:
@@ -903,6 +978,81 @@ class BundleSession:
             step += 1
 
         return {"tokens": generated, "logits": last_logits}
+
+    @_exclusive
+    def generate(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        token_input: Optional[str] = None,
+        pos_input: Optional[str] = None,
+        logits_output: Optional[str] = None,
+        stop_ids: Optional[Sequence[int]] = None,
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        repetition_penalty: float = 1.0,
+        seed: int = 0,
+        reset: bool = True,
+    ) -> List[int]:
+        """Unified autoregressive token generation using the native fast path when eligible."""
+        pipe = self._doc["pipeline"]
+        prefill_fn = pipe.get("prefill_function")
+        state_pairs = pipe.get("state_pairs") or ()
+        step_fn = str(
+            pipe.get("step_function")
+            or ("decode_step" if "decode_step" in self._sessions else self.default_function)
+        )
+        eff_tok_in = str(token_input if token_input is not None else pipe.get("token_input", "input_ids"))
+        eff_pos_raw = pos_input if pos_input is not None else pipe.get("pos_input", "pos_offset")
+        eff_log_out = str(logits_output if logits_output is not None else pipe.get("logits_output", "logits"))
+        eff_stop = list(stop_ids) if stop_ids is not None else list(pipe.get("stop_ids") or ())
+        if stop_ids is None and pipe.get("eos_id") is not None:
+            eos_val = int(pipe["eos_id"])
+            if eos_val not in eff_stop:
+                eff_stop.append(eos_val)
+
+        step_sess = self.get_session(step_fn)
+        eff_pos_in: Optional[str] = None
+        if eff_pos_raw and str(eff_pos_raw) in step_sess.input_names:
+            eff_pos_in = str(eff_pos_raw)
+
+        if not prefill_fn and not state_pairs and float(repetition_penalty) == 1.0:
+            if reset:
+                self.reset_state()
+            return step_sess.generate(
+                [int(t) for t in prompt_ids],
+                token_input=eff_tok_in,
+                pos_input=eff_pos_in,
+                logits_output=eff_log_out,
+                stop_ids=eff_stop or None,
+                max_new_tokens=int(max_new_tokens),
+                temperature=float(temperature),
+                top_p=float(top_p),
+                top_k=int(top_k),
+                seed=int(seed),
+            )
+
+        cfg = dict(pipe)
+        cfg.update(
+            {
+                "type": "autoregressive",
+                "token_input": eff_tok_in,
+                "pos_input": eff_pos_in,
+                "logits_output": eff_log_out,
+                "stop_ids": eff_stop,
+                "max_tokens": int(max_new_tokens),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "top_k": int(top_k),
+                "repetition_penalty": float(repetition_penalty),
+                "seed": int(seed),
+                "reset": bool(reset),
+            }
+        )
+        res = self._run_autoregressive({eff_tok_in: [int(t) for t in prompt_ids]}, cfg)
+        return [int(t) for t in res["tokens"]]
 
     @_exclusive
     def run_pipeline(

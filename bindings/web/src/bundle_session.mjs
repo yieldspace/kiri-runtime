@@ -412,7 +412,8 @@ function _sliceLeadingFrames(encFrames, count) {
 
 function _resolvePreferredBackend(fnSpec, options) {
   const pref = String(fnSpec.preferred_backend || "auto").toLowerCase();
-  const optBackend = options.backend || "auto";
+  const rawOpt = String(options.device ?? options.backend ?? "auto").toLowerCase();
+  const optBackend = rawOpt === "cpu" ? "wasm" : rawOpt;
   if ((options.strictBackend || options.overridePreferredBackend) && optBackend !== "auto") {
     return optBackend;
   }
@@ -462,7 +463,7 @@ export class KiriBundleSession {
     try {
       for (const [fnName, fnSpec] of Object.entries(bundleDoc.functions)) {
         const backend = _resolvePreferredBackend(fnSpec, options);
-        const fnOpts = { ...options, backend, _bundleResources: resources };
+        const fnOpts = { ...options, backend, device: backend, _bundleResources: resources };
         const sess = await KiriWebSession.load(fnSpec, weightsBuf, fnOpts);
         sessions.set(fnName, sess);
         ioSpecs.set(fnName, _extractIOSpecs(fnSpec));
@@ -495,6 +496,14 @@ export class KiriBundleSession {
     return this._doc.default_function;
   }
 
+  get backend() {
+    return this.getSession(this.defaultFunction).backend;
+  }
+
+  get deviceName() {
+    return this.getSession(this.defaultFunction).deviceName;
+  }
+
   get pipeline() {
     return { ...this._doc.pipeline };
   }
@@ -510,6 +519,49 @@ export class KiriBundleSession {
       throw new Error(`Unknown bundle function '${fnName}'; available: [${this.functionNames.join(", ")}]`);
     }
     return sess;
+  }
+
+  stats() {
+    this._ensureAlive();
+    const functions = {};
+    let totalArenaBytes = 0;
+    let totalNaiveBytes = 0;
+    let totalRepackedBytes = 0;
+    let weightBytes = 0;
+    let totalOpsBefore = 0;
+    let totalOpsAfter = 0;
+    let totalGpuOps = 0;
+    let totalCpuFallback = 0;
+    let totalRunAllocCount = 0;
+
+    for (const [fnName, sess] of this._sessions.entries()) {
+      const st = sess.stats();
+      functions[fnName] = st;
+      totalArenaBytes += Number(st.arena_bytes || 0);
+      totalNaiveBytes += Number(st.naive_bytes || 0);
+      totalRepackedBytes += Number(st.repacked_bytes || 0);
+      weightBytes = Math.max(weightBytes, Number(st.weight_bytes || 0));
+      totalOpsBefore += Number(st.ops_before || st.num_ops || 0);
+      totalOpsAfter += Number(st.ops_after || st.num_ops || 0);
+      totalGpuOps += Number(st.gpu_ops_dispatched || 0);
+      totalCpuFallback += Number(st.cpu_fallback_ops || 0);
+      totalRunAllocCount += Number(st.run_alloc_count || 0);
+    }
+
+    return {
+      backend: this.backend,
+      device_name: this.deviceName,
+      total_arena_bytes: totalArenaBytes,
+      total_naive_bytes: totalNaiveBytes,
+      total_repacked_bytes: totalRepackedBytes,
+      weight_bytes: weightBytes,
+      total_ops_before: totalOpsBefore,
+      total_ops_after: totalOpsAfter,
+      total_gpu_ops_dispatched: totalGpuOps,
+      total_cpu_fallback_ops: totalCpuFallback,
+      total_run_alloc_count: totalRunAllocCount,
+      functions,
+    };
   }
 
   arenaStats() {
@@ -1148,6 +1200,68 @@ export class KiriBundleSession {
       logits: lastLogits,
       ...(signal?.aborted ? { aborted: true } : {}),
     };
+  }
+
+  async generate(promptIds, options = {}) {
+    return this._withPipeline(this._generate, promptIds, options);
+  }
+
+  async _generate(promptIds, options = {}) {
+    const pipe = this._doc.pipeline;
+    const prefillFn = pipe.prefill_function ? String(pipe.prefill_function) : null;
+    const statePairs = Array.isArray(pipe.state_pairs) ? pipe.state_pairs : [];
+    const stepFn = String(
+      pipe.step_function || (this._sessions.has("decode_step") ? "decode_step" : this.defaultFunction),
+    );
+    const tokenInput = String(options.tokenInput ?? pipe.token_input ?? "input_ids");
+    const posInputRaw = options.posInput !== undefined ? options.posInput : (pipe.pos_input ?? "pos_offset");
+    const logitsOutput = String(options.logitsOutput ?? pipe.logits_output ?? "logits");
+    const stopIds = options.stopIds !== undefined
+      ? Array.from(options.stopIds, Number)
+      : Array.from(pipe.stop_ids || [], Number);
+    if (options.stopIds === undefined && pipe.eos_id !== undefined && pipe.eos_id !== null) {
+      const eos = Number(pipe.eos_id);
+      if (!stopIds.includes(eos)) stopIds.push(eos);
+    }
+    const maxNewTokens = Number(options.maxNewTokens ?? 64);
+    const temperature = Number(options.temperature ?? 0.0);
+    const topP = Number(options.topP ?? 1.0);
+    const topK = Number(options.topK ?? 0);
+    const repetitionPenalty = Number(options.repetitionPenalty ?? 1.0);
+    const seed = options.seed ?? 0;
+    const doReset = options.reset !== false;
+
+    const stepSess = this.getSession(stepFn);
+    const stepInputs = this._ioSpecs.get(stepFn)?.inputs || {};
+    const posInput = posInputRaw && Object.prototype.hasOwnProperty.call(stepInputs, posInputRaw)
+      ? String(posInputRaw)
+      : null;
+
+    if (!prefillFn && statePairs.length === 0 && repetitionPenalty === 1.0 && !options.onToken && !options.signal) {
+      if (doReset) this._resetState();
+      return await stepSess.generate(promptIds, {
+        tokenInput, posInput, logitsOutput, stopIds, maxNewTokens, temperature, topP, topK, seed, reset: false,
+      });
+    }
+
+    const res = await this._runAutoregressive(
+      { [tokenInput]: promptIds },
+      {
+        ...pipe,
+        type: "autoregressive",
+        token_input: tokenInput,
+        pos_input: posInput,
+        logits_output: logitsOutput,
+        stop_ids: stopIds,
+        max_tokens: maxNewTokens,
+        temperature,
+        top_p: topP,
+        top_k: topK,
+        repetition_penalty: repetitionPenalty,
+        reset: doReset,
+      },
+    );
+    return res.tokens;
   }
 
   async runPipeline(inputs, options = {}) {

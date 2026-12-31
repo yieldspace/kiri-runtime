@@ -113,6 +113,8 @@ export type {
   KiriSafetensorsEntry,
   ParsedSafetensors,
   KiriWebArenaStats,
+  KiriWebStats,
+  KiriWebGenerateOptions,
   KiriWebSessionOptions,
   KiriWebRunOptions,
 } from "./graph_session.js";

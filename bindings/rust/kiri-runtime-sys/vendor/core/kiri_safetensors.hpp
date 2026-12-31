@@ -185,6 +185,15 @@ public:
     size_t num_tensors() const { return tensors_.size(); }
     size_t total_bytes() const { return total_size_; }
     const Map<Str, TensorView>& tensors() const { return tensors_; }
+    const uint8_t* raw_data() const noexcept { return base_ptr_; }
+    size_t raw_size() const noexcept { return total_size_; }
+    bool is_mmap() const noexcept {
+#if KIRI_HAS_POSIX_MMAP
+        return mmap_ptr_ != nullptr;
+#else
+        return false;
+#endif
+    }
 
 private:
     static uint64_t read_u64_le(const uint8_t* p) {

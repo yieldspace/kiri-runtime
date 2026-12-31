@@ -24,6 +24,8 @@
 #include "kiri_graph_ir.hpp"
 #include "kiri_runtime.h"
 #include "kiri_safetensors.hpp"
+#include "hal/kiri_device.hpp"
+#include "kiri_session_internal.hpp"
 
 #include "kiri_wasm_compat.hpp"
 
@@ -71,45 +73,7 @@ namespace kiri {
 
 namespace {
 
-// =========================================================================
-// 64-Byte Aligned Buffer Helpers
-// =========================================================================
-
-void* alloc_aligned64(size_t bytes) {
-    if (bytes > max_buffer_bytes()) return nullptr;
-    size_t sz = align_up(bytes == 0 ? 64 : bytes, 64);
-    void* ptr = nullptr;
-#if defined(_WIN32)
-    ptr = _aligned_malloc(sz, 64);
-#elif defined(__wasm__)
-    uint32_t raw = kiri_wasm_alloc(static_cast<uint32_t>(sz + 64));
-    if (raw != 0u) {
-        uintptr_t aligned = (static_cast<uintptr_t>(raw) + sizeof(uint32_t) + 63u) & ~uintptr_t(63u);
-        reinterpret_cast<uint32_t*>(aligned)[-1] = raw;
-        ptr = reinterpret_cast<void*>(aligned);
-    }
-#else
-    if (::posix_memalign(&ptr, 64, sz) != 0) {
-        ptr = nullptr;
-    }
-#endif
-    if (ptr) {
-        mem_set(ptr, 0, sz);
-    }
-    return ptr;
-}
-
-void free_aligned64(void* ptr) {
-    if (!ptr) return;
-#if defined(_WIN32)
-    _aligned_free(ptr);
-#elif defined(__wasm__)
-    uint32_t raw = reinterpret_cast<const uint32_t*>(ptr)[-1];
-    kiri_wasm_free(raw);
-#else
-    std::free(ptr);
-#endif
-}
+// 64-Byte Aligned Buffer Helpers live in kiri_session_internal.hpp (kiri::alloc_aligned64 / free_aligned64)
 
 // =========================================================================
 // Hardware-Accelerated F16 / BF16 <-> F32 Conversion Helpers
@@ -306,6 +270,19 @@ inline void write_act_f32(uint8_t* ptr, KiriDType dt, size_t idx, float v) {
     if (dt == KIRI_DTYPE_F32) reinterpret_cast<float*>(ptr)[idx] = v;
     else if (dt == KIRI_DTYPE_F16) reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_f16(v);
     else if (dt == KIRI_DTYPE_BF16) reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16(v);
+}
+
+inline void write_pad_const(uint8_t* ptr, KiriDType dt, size_t idx, float fval, int64_t ival) {
+    switch (dt) {
+        case KIRI_DTYPE_F32:  reinterpret_cast<float*>(ptr)[idx] = fval; break;
+        case KIRI_DTYPE_F16:  reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_f16(fval); break;
+        case KIRI_DTYPE_BF16: reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16(fval); break;
+        case KIRI_DTYPE_I64:  reinterpret_cast<int64_t*>(ptr)[idx] = ival; break;
+        case KIRI_DTYPE_I32:  reinterpret_cast<int32_t*>(ptr)[idx] = static_cast<int32_t>(ival); break;
+        case KIRI_DTYPE_I8:   reinterpret_cast<int8_t*>(ptr)[idx] = static_cast<int8_t>(ival); break;
+        case KIRI_DTYPE_U8:   ptr[idx] = static_cast<uint8_t>(ival); break;
+        default: break;
+    }
 }
 
 inline bool is_float_dtype(KiriDType dt) {
@@ -567,231 +544,7 @@ void sgemm_rowmajor(
 #endif
 }
 
-enum class ActKind : uint8_t { None = 0, Silu = 1, Gelu = 2, GeluTanh = 3, Relu = 4 };
-
-inline float apply_act(float v, ActKind act) {
-    switch (act) {
-        case ActKind::Silu:
-            return v / (1.0f + kiri::math::exp(-v));
-        case ActKind::Gelu:
-            return 0.5f * v * (1.0f + kiri::math::erf(v * 0.7071067811865475244f));
-        case ActKind::GeluTanh: {
-            float c = 0.7978845608028654f * (v + 0.044715f * v * v * v);
-            return 0.5f * v * (1.0f + kiri::math::tanh(c));
-        }
-        case ActKind::Relu:
-            return v > 0.0f ? v : 0.0f;
-        default:
-            return v;
-    }
-}
-
-// =========================================================================
-// Symbolic & Runtime Shape Metadata (Zero-Alloc Propagation)
-// =========================================================================
-
-struct RuntimeShape {
-    int ndim = 0;
-    kiri::Arr<int64_t, KIRI_MAX_RANK> dims{};
-
-    int64_t numel() const {
-        int64_t n = 1;
-        for (int i = 0; i < ndim; ++i) n *= dims[i];
-        return n;
-    }
-};
-
-struct SymDim {
-    kiri::Str name;
-    int64_t max_val = 0;
-    int64_t cur_val = 0;
-    bool bound = false;
-};
-
-struct TensorSymMap {
-    int ndim = 0;
-    kiri::Arr<int, KIRI_MAX_RANK> sym_idx{}; // -1 if concrete static dim
-    TensorSymMap() { sym_idx.fill(-1); }
-};
-
-// =========================================================================
-// Pre-Compiled Op Representation (Zero-Alloc Execution)
-// =========================================================================
-
-enum class OpKind : uint8_t {
-    Linear,
-    E8Linear,
-    W4Linear,
-    W8Linear,
-    SharedFwht,
-    SharedBasisLinear,
-    AffineBypassFfn,
-    LicmLinear,
-    Matmul,
-    Sdpa,
-    Conv1d,
-    Conv2d,
-    ConvTranspose1d,
-    Rope,
-    Cast,
-    LayerNorm,
-    RmsNorm,
-    BatchNorm,
-    GroupNorm,
-    Silu,
-    Gelu,
-    Relu,
-    Glu,
-    Softmax,
-    LogSoftmax,
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Neg,
-    Exp,
-    Log,
-    Sqrt,
-    Tanh,
-    Sigmoid,
-    Pow,
-    Scale,
-    ResidualAdd,
-    Where,
-    Gather,
-    AvgPool1d,
-    MaxPool1d,
-    AvgPool2d,
-    MaxPool2d,
-    ReduceSum,
-    ReduceMean,
-    Argmax,
-    Embedding,
-    Transpose,
-    Reshape,
-    Concat,
-    Slice,
-    RelShift,
-    Stft,
-    Istft,
-    LengthRegulate,
-    KvCacheUpdate,
-};
-
-struct LicmSlot {
-    uint8_t* x_copy = nullptr;
-    uint8_t* y_cache = nullptr;
-    size_t max_x_bytes = 0;
-    size_t max_y_bytes = 0;
-    size_t valid_x_bytes = 0;
-    bool valid = false;
-
-    ~LicmSlot() {
-        free_aligned64(x_copy);
-        free_aligned64(y_cache);
-    }
-    LicmSlot() = default;
-    LicmSlot(const LicmSlot&) = delete;
-    LicmSlot& operator=(const LicmSlot&) = delete;
-    LicmSlot(LicmSlot&& o) noexcept
-        : x_copy(o.x_copy), y_cache(o.y_cache),
-          max_x_bytes(o.max_x_bytes), max_y_bytes(o.max_y_bytes),
-          valid_x_bytes(o.valid_x_bytes), valid(o.valid) {
-        o.x_copy = nullptr; o.y_cache = nullptr;
-        o.max_x_bytes = 0; o.max_y_bytes = 0; o.valid_x_bytes = 0; o.valid = false;
-    }
-    LicmSlot& operator=(LicmSlot&& o) noexcept {
-        if (this != &o) {
-            free_aligned64(x_copy);
-            free_aligned64(y_cache);
-            x_copy = o.x_copy; y_cache = o.y_cache;
-            max_x_bytes = o.max_x_bytes; max_y_bytes = o.max_y_bytes;
-            valid_x_bytes = o.valid_x_bytes; valid = o.valid;
-            o.x_copy = nullptr; o.y_cache = nullptr;
-            o.max_x_bytes = 0; o.max_y_bytes = 0; o.valid_x_bytes = 0; o.valid = false;
-        }
-        return *this;
-    }
-};
-
-struct RopeTable {
-    int max_t = 0;
-    int half = 0;
-    bool valid = false;
-    int64_t cached_offset = 0;
-    int cached_t = 0;
-    kiri::Vec<double> inv_freq; // [half]
-    kiri::Vec<float> cos_tab;   // [max_t, half]
-    kiri::Vec<float> sin_tab;   // [max_t, half]
-};
-
-struct FftPlan {
-    int n_fft = 0;
-    int work_n = 0;  // radix-2 transform size, padded for non-power-of-two FFTs
-    kiri::Vec<float> chirp_re, chirp_im, kernel_re, kernel_im;
-    kiri::Vec<double> short_cos, short_sin;
-    int log2_n = 0;
-    kiri::Vec<int> bitrev;    // [n_fft]
-    kiri::Vec<float> cos_tab; // [n_fft / 2]
-    kiri::Vec<float> sin_tab; // [n_fft / 2]
-    kiri::Vec<float> window;  // [n_fft] centered periodic Hann or custom window
-};
-
-struct KvLayout {
-    RuntimeShape shape{};
-    size_t outer = 0;
-    size_t inner = 0;
-    int64_t start = 0;
-    bool materialize = false;  // A consumer other than SDPA needs a contiguous tensor.
-    mutable bool pending_readback = false;
-};
-
-struct KvCacheSlot {
-    kiri::Str name;
-    uint8_t* data = nullptr;
-    size_t capacity_bytes = 0;
-    KiriDType dtype = KIRI_DTYPE_F32;
-    int axis = 2;
-    int64_t max_len = 0;
-    int64_t cur_len = 0;
-    bool ring = false;
-
-    KvLayout layout;
-
-    void copy_to(uint8_t* dst) const {
-        if (cur_len == 0) return;
-        const size_t step = layout.inner * dtype_nbytes(dtype);
-        const size_t first = static_cast<size_t>(min_val(cur_len, max_len - layout.start)) * step;
-        const size_t live = static_cast<size_t>(cur_len) * step;
-        for (size_t o = 0; o < layout.outer; ++o) {
-            const uint8_t* base = data + o * max_len * step;
-            mem_copy(dst, base + layout.start * step, first);
-            if (first < live) mem_copy(dst + first, base, live - first);
-            dst += live;
-        }
-    }
-
-    KvCacheSlot() = default;
-    ~KvCacheSlot() { free_aligned64(data); }
-    KvCacheSlot(const KvCacheSlot&) = delete;
-    KvCacheSlot& operator=(const KvCacheSlot&) = delete;
-    KvCacheSlot(KvCacheSlot&& o) noexcept
-        : name(kiri::move_val(o.name)), data(o.data), capacity_bytes(o.capacity_bytes),
-          dtype(o.dtype), axis(o.axis), max_len(o.max_len), cur_len(o.cur_len), ring(o.ring), layout(o.layout) {
-        o.data = nullptr; o.capacity_bytes = 0; o.cur_len = 0;
-    }
-    KvCacheSlot& operator=(KvCacheSlot&& o) noexcept {
-        if (this != &o) {
-            free_aligned64(data);
-            name = kiri::move_val(o.name);
-            data = o.data; capacity_bytes = o.capacity_bytes;
-            dtype = o.dtype; axis = o.axis;
-            max_len = o.max_len; cur_len = o.cur_len; ring = o.ring; layout = o.layout;
-            o.data = nullptr; o.capacity_bytes = 0; o.cur_len = 0;
-        }
-        return *this;
-    }
-};
+// ActKind, RuntimeShape, SymDim, TensorSymMap, OpKind, LicmSlot live in kiri_session_internal.hpp
 
 void fft_radix2_inplace(const FftPlan& plan, float* re, float* im, bool inverse);
 
@@ -982,7 +735,7 @@ void fft_inplace(const FftPlan& plan, float* re, float* im, bool inverse) {
     }
 }
 
-enum class PadMode { Zero, Reflect, Replicate, Circular };
+// PadMode lives in kiri_session_internal.hpp
 
 bool parse_padding(const Str& name, PadMode& mode) {
     if (name == "constant" || name == "zero" || name == "zeros") mode = PadMode::Zero;
@@ -1009,142 +762,7 @@ inline int padded_index(int idx, int length, PadMode mode) {
     return -1;
 }
 
-struct CompiledOp {
-    PadMode pad_mode = PadMode::Zero;
-    OpKind kind = OpKind::Linear;
-
-    // Pre-resolved activation pointers & tensor indices in static arena
-    static constexpr int MAX_IO = 8;
-    uint8_t* in_ptrs[MAX_IO] = {};
-    size_t   in_numels[MAX_IO] = {};
-    KiriDType in_dtypes[MAX_IO] = {};
-    size_t   in_tensor_idx[MAX_IO] = {};
-    int      num_inputs = 0;
-
-    uint8_t* out_ptr = nullptr;
-    size_t   out_numel = 0;
-    KiriDType out_dtype = KIRI_DTYPE_F32;
-    size_t   out_tensor_idx = 0;
-
-    // Pre-resolved zero-copy safetensors views
-    const TensorView* w0 = nullptr;
-    const TensorView* w1 = nullptr;
-    const TensorView* w2 = nullptr;
-    const TensorView* w3 = nullptr;
-    const TensorView* w4 = nullptr;
-    const TensorView* w5 = nullptr;
-    const TensorView* w6 = nullptr;
-    const TensorView* w7 = nullptr;
-
-    // Dimensions & integer attributes
-    int M = 0;
-    int N = 0;
-    int K = 0;
-    int R = 0;
-    int R2 = 0;
-    int k_level = 4;
-    int group_blocks = 0;
-    int group_size = 0;
-    int group_size_2 = 0;
-    int block_size = 128;
-    int n_head = 0;
-    bool flag0 = false; // pre_rotated / symmetric / inverse / gelu_tanh / col_mode / residual / transpose_b / causal / bthd / torch_gather / count_include_pad / center / keepdim / pow_binary / ring
-    bool flag1 = false; // u_is_int8 / has_inner_ffn / transpose_a / interleaved / pad_reflect / has_out_len / unbatched
-    bool flag2 = false; // normalized / istft_mag_phase / reduce_scalar_1d / rope_has_dyn_pos
-    ActKind act = ActKind::Silu;
-
-    // Float attributes
-    float f0 = 0.0f; // eps / alpha / scale / rope_theta / exponent
-    float scale_bias = 0.0f;
-    bool ceil_mode = false;
-    int divisor_override = 0;
-
-    // Conv1d / Conv2d / ConvTranspose1d / Pooling / SDPA / RoPE params
-    int B = 0;
-    int C_in = 0;
-    int C_out = 0;
-    int L_in = 0;
-    int L_out = 0;
-    int H_in = 0;
-    int W_in = 0;
-    int H_out = 0;
-    int W_out = 0;
-    int K_h = 0;
-    int K_w = 0;
-    int stride_h = 1;
-    int stride_w = 1;
-    int pad_h = 0;
-    int pad_w = 0;
-    int output_pad_w = 0;
-    int dil_h = 1;
-    int dil_w = 1;
-    int groups = 1;
-
-    // STFT / ISTFT / LengthRegulate / KV-cache metadata
-    int stft_n_fft = 0;
-    int stft_hop = 0;
-    int stft_win = 0;
-    int stft_mode = 0;      // 0 = power, 1 = mag, 2 = complex
-    int stft_length = -1;   // explicit istft output length (-1 = default)
-    int fft_plan_idx = -1;
-    int kv_slot_idx = -1;
-    int64_t max_out_t = 0;
-
-    // SDPA / RoPE specific
-    int H = 0;
-    int H_kv = 0;
-    int T_q = 0;
-    int T_kv = 0;
-    int D = 0;
-    int rotary_dim = 0;
-    int64_t rope_offset = 0;
-    int rope_table_idx = -1;
-    int D_v = 0;
-    int sdpa_block_q = 1;
-    bool sdpa_default_scale = true;
-    bool sdpa_upper_left = false;  // IR v1 default is cache-aligned causal masking
-    size_t sdpa_head_stride = 0; // floats per head in sess.scratch
-    bool sdpa_has_mask = false;
-    kiri::Arr<int64_t, 4> mask_strides{}; // strides for [B, H, T_q, T_kv]
-
-    // Batched Matmul metadata
-    int batch_ndim = 0;
-    int64_t batch_count = 1;
-    kiri::Arr<int64_t, KIRI_MAX_RANK> batch_shape{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> batch_strides_a{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> batch_strides_b{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> batch_out_strides{};
-
-    // Shape / broadcast / transpose / concat / slice metadata
-    int ndim = 0;
-    int axis = 0;
-    int64_t slice_start = 0;
-    int64_t slice_end = 0;
-    int64_t int_divisor = 0;
-    int64_t chunks = 0, split_size = 0;
-    int64_t part_index = 0, part_count = 0;
-    int64_t orig_slice_start = 0;
-    int64_t orig_slice_end = 0;
-    bool slice_end_omitted = false;
-    bool has_reshape_attr = false;
-    int reshape_attr_ndim = 0;
-    kiri::Arr<int64_t, KIRI_MAX_RANK> reshape_attr_dims{};
-
-    int64_t outer_size = 1;
-    int64_t inner_size = 1;
-    int64_t in_axis_dim = 1;
-    int64_t out_axis_dim = 1;
-    kiri::Arr<int64_t, KIRI_MAX_RANK> shape{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> strides_a{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> strides_b{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> strides_c{};
-    kiri::Arr<int64_t, KIRI_MAX_RANK> out_strides{};
-    kiri::Arr<int, KIRI_MAX_RANK> perm{};
-    kiri::Arr<int64_t, MAX_IO> concat_dims{};
-
-    // LICM slot index (-1 if none)
-    int licm_idx = -1;
-};
+// CompiledOp lives in kiri_session_internal.hpp
 
 // =========================================================================
 // Helper: Weight Lookup with Fallback Keys
@@ -1485,60 +1103,34 @@ void run_elementwise_binary(const CompiledOp& op, Fn&& fn) {
 } // namespace
 } // namespace kiri
 
-// =========================================================================
-// Concrete KiriSession Definition
-// =========================================================================
-
-struct KiriSession {
-    kiri::GraphIR graph;
-    kiri::SafetensorsFile weights;
-
-    uint8_t* arena = nullptr;
-    size_t   arena_bytes = 0;
-
-    float*   scratch = nullptr;
-    size_t   scratch_bytes = 0;
-    kiri_cpu::ScratchBuf* kernel_scratch = nullptr;
-
-    // Pre-allocated chunk buffer for F16/BF16 dense weight conversion (256 * max_K)
-    float*   w_chunk = nullptr;
-    size_t   w_chunk_bytes = 0;
-
-    kiri::Vec<kiri::CompiledOp> ops;
-    kiri::Vec<kiri::LicmSlot>   licm_slots;
-    kiri::Vec<kiri::RopeTable>  rope_tables;
-    kiri::Vec<kiri::FftPlan>    fft_plans;
-    kiri::Vec<kiri::KvCacheSlot> kv_cache_slots;
-    kiri::Vec<int> kv_by_tensor;
-
-    // Symbolic dynamic dimension state (pre-allocated at load time -> 0 allocs at run!)
-    kiri::Vec<kiri::SymDim>       sym_dims;
-    kiri::Vec<kiri::TensorSymMap> tensor_sym_maps;
-    kiri::Vec<kiri::RuntimeShape> runtime_shapes;
-    bool has_dynamic_dims = false;
-    bool has_runtime_shape_ops = false;
-    bool shapes_dirty = false;
-    bool state_invalid = false;
-    bool outputs_valid = false;
-
-    // The graph owns these names for the lifetime of the session.
-    kiri::Map<kiri::StrView, size_t> input_name_to_idx;
-    kiri::Map<kiri::StrView, size_t> output_name_to_idx;
-
-    uint64_t run_alloc_count = 0;
-    kiri::Str last_error;
-    const char* exception_error = nullptr;
-
-    ~KiriSession() {
-        kiri::free_aligned64(arena);
-        kiri::free_aligned64(scratch);
-        kiri_cpu::free_scratch(kernel_scratch);
-        kiri::free_aligned64(w_chunk);
-    }
-};
+// Concrete KiriSession definition lives in kiri_session_internal.hpp
 
 namespace kiri {
 namespace {
+
+inline void init_default_options(KiriSessionOptions& opts) noexcept {
+    opts.struct_size = static_cast<uint32_t>(sizeof(KiriSessionOptions));
+    opts.backend = KIRI_BACKEND_AUTO;
+    opts.device_id = 0;
+    opts.num_threads = 0;
+    opts.enable_fusion = 1;
+    opts.enable_repack = 1;
+    opts.enable_graph_capture = 1;
+    opts.kv_cache_dtype = -1;
+    opts.enable_l2_pin = 1;
+}
+
+inline KiriSessionOptions resolve_options(const KiriSessionOptions* opts) noexcept {
+    KiriSessionOptions out{};
+    init_default_options(out);
+    if (!opts) return out;
+    const size_t copy_n = opts->struct_size > 0
+        ? kiri::min_val<size_t>(opts->struct_size, sizeof(KiriSessionOptions))
+        : sizeof(KiriSessionOptions);
+    kiri::mem_copy(&out, opts, copy_n);
+    out.struct_size = static_cast<uint32_t>(sizeof(KiriSessionOptions));
+    return out;
+}
 
 // =========================================================================
 // Zero-Alloc Runtime Shape Propagation (Dynamic Symbolic Dimensions)
@@ -1582,6 +1174,7 @@ bool sdpa_mask_layout(KiriSession& sess, CompiledOp& op) {
 
 bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
     CompiledOp& cop = sess.ops[oi];
+    if (cop.kind == OpKind::Nop) return true;
     const RuntimeShape& s0 = sess.runtime_shapes[cop.in_tensor_idx[0]];
     const size_t out_idx = cop.out_tensor_idx;
     const TensorDesc& out_td = sess.graph.tensors[out_idx];
@@ -1592,6 +1185,20 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
     }
 
     switch (cop.kind) {
+        case OpKind::Nop:
+            return true;
+        case OpKind::FusedSwiglu: {
+            if (s0.ndim != sess.runtime_shapes[cop.in_tensor_idx[1]].ndim) return false;
+            sout = s0;
+            break;
+        }
+        case OpKind::FusedResidualRmsNorm: {
+            if (s0.ndim < 1 || s0.dims[s0.ndim - 1] != cop.K) return false;
+            sess.runtime_shapes[cop.aux_out_tensor_idx] = s0;
+            sout = s0;
+            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
+            break;
+        }
         case OpKind::Linear:
         case OpKind::E8Linear:
         case OpKind::W4Linear:
@@ -1600,9 +1207,24 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
         case OpKind::AffineBypassFfn:
         case OpKind::LicmLinear: {
             if (s0.ndim < 1 || s0.dims[s0.ndim - 1] != cop.K) return false;
+            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
+            if (cop.horiz_count > 0) {
+                for (int k = 0; k < cop.horiz_count; ++k) {
+                    const size_t htid = cop.horiz_out_tidx[k];
+                    RuntimeShape& hs = sess.runtime_shapes[htid];
+                    hs = s0;
+                    hs.dims[hs.ndim - 1] = cop.horiz_N[k];
+                    const TensorDesc& htd = sess.graph.tensors[htid];
+                    if (hs.numel() <= 0 || hs.numel() > htd.numel()) {
+                        error = "Horizontal fused linear output exceeds max shape";
+                        return false;
+                    }
+                }
+                cop.out_numel = static_cast<size_t>(cop.M) * static_cast<size_t>(cop.N);
+                return true;
+            }
             sout = s0;
             sout.dims[sout.ndim - 1] = cop.N;
-            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
             break;
         }
         case OpKind::SharedFwht:
@@ -1629,6 +1251,9 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
         case OpKind::Log:
         case OpKind::Sqrt:
         case OpKind::Tanh:
+        case OpKind::Sin:
+        case OpKind::Cos:
+        case OpKind::Snake1d:
         case OpKind::Sigmoid:
         case OpKind::Scale:
         case OpKind::Cast: {
@@ -1938,12 +1563,19 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
             }
             break;
         }
-        case OpKind::Embedding: {
+        case OpKind::Embedding:
+        case OpKind::E8Embedding: {
             if (s0.ndim + 1 > KIRI_MAX_RANK) return false;
             sout.ndim = s0.ndim + 1;
             for (int i = 0; i < s0.ndim; ++i) sout.dims[i] = s0.dims[i];
             sout.dims[s0.ndim] = cop.K;
             cop.M = static_cast<int>(cop.in_numels[0]);
+            break;
+        }
+        case OpKind::Constant: {
+            if (!cop.w0) return false;
+            sout.ndim = static_cast<int>(cop.w0->shape.size());
+            for (int i = 0; i < sout.ndim; ++i) sout.dims[i] = cop.w0->shape[static_cast<size_t>(i)];
             break;
         }
         case OpKind::Transpose: {
@@ -2094,6 +1726,35 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
             cop.inner_size = 1;
             for (int i = cop.axis + 1; i < s0.ndim; ++i) cop.inner_size *= s0.dims[i];
             sout.dims[cop.axis] = cop.out_axis_dim;
+            break;
+        }
+        case OpKind::Pad: {
+            const int nd = s0.ndim;
+            if (nd <= 0 || nd > KIRI_MAX_RANK) return false;
+            sout.ndim = nd;
+            cop.ndim = nd;
+            for (int d = 0; d < nd; ++d) {
+                const int64_t in_d = s0.dims[d];
+                const int64_t pb = cop.pad_before[d];
+                const int64_t pa = cop.pad_after[d];
+                const int64_t out_d = in_d + pb + pa;
+                if (out_d < 0) return false;
+                if (cop.pad_mode != PadMode::Zero) {
+                    if (pb < 0 || pa < 0 || in_d <= 0) return false;
+                    if (cop.pad_mode == PadMode::Reflect && (pb >= in_d || pa >= in_d)) return false;
+                    if (cop.pad_mode == PadMode::Circular && (pb > in_d || pa > in_d)) return false;
+                }
+                sout.dims[d] = out_d;
+                cop.shape[d] = in_d;
+            }
+            int64_t st_in = 1;
+            int64_t st_out = 1;
+            for (int d = nd - 1; d >= 0; --d) {
+                cop.strides_a[d] = st_in;
+                cop.out_strides[d] = st_out;
+                st_in *= s0.dims[d];
+                st_out *= sout.dims[d];
+            }
             break;
         }
         case OpKind::RelShift: {
@@ -2371,30 +2032,85 @@ bool validate_op_layout(const CompiledOp& op) {
         case OpKind::Embedding:
             return (op.in_dtypes[0] == KIRI_DTYPE_I64 || op.in_dtypes[0] == KIRI_DTYPE_I32) &&
                    is_float_dtype(op.out_dtype) && valid_lrank(op.w0, op.w1, op.N, op.K, op.group_size);
+        case OpKind::E8Embedding:
+            return (op.in_dtypes[0] == KIRI_DTYPE_I64 || op.in_dtypes[0] == KIRI_DTYPE_I32) &&
+                   is_float_dtype(op.out_dtype) && op.w0 && op.w0->dtype == KIRI_DTYPE_U8 && op.w1;
+        case OpKind::Snake1d:
+            return is_float_dtype(op.in_dtypes[0]) && is_float_dtype(op.out_dtype) && op.w0 && op.w0->numel() > 0;
+        case OpKind::Constant:
+            return op.w0 != nullptr;
         case OpKind::Gather:
             return op.in_dtypes[0] == op.out_dtype &&
                    (op.in_dtypes[1] == KIRI_DTYPE_I32 || op.in_dtypes[1] == KIRI_DTYPE_I64);
         case OpKind::Transpose:
         case OpKind::Reshape:
         case OpKind::Slice:
+        case OpKind::Pad:
         case OpKind::LengthRegulate:
             return op.in_dtypes[0] == op.out_dtype;
         case OpKind::Argmax:
             return op.out_dtype == KIRI_DTYPE_I64;
+        case OpKind::Linear:
+        case OpKind::E8Linear:
+        case OpKind::W4Linear:
+        case OpKind::W8Linear:
+            return fp && (!op.fused_residual || (op.num_inputs >= 2 && is_float_dtype(op.in_dtypes[1])));
         default: return fp;
     }
 }
 
 bool valid_arity(const Str& name, int n) {
+    if (name == "constant") return n == 0;
     if (name == "concat") return n > 0;
     if (name == "sdpa") return n == 3 || n == 4;
     if (name == "where") return n == 3;
+    if (name == "linear" || name == "e8_linear" || name == "w4_linear" || name == "w8_linear") return n == 1 || n == 2;
     if (name == "rope" || name == "istft" || name == "pow" || name == "div") return n == 1 || n == 2;
     if (name == "add" || name == "mul" || name == "residual_add" || name == "matmul" ||
         name == "gather" || name == "sub" || name == "length_regulate" ||
         name == "repeat_interleave") return n == 2;
     return n == 1;
 }
+
+bool parse_fused_epilogue(
+    const OpDesc& od,
+    const TensorDesc* out_td,
+    const TensorDesc* in1_td,
+    CompiledOp& cop,
+    kiri::Str& err
+) {
+    kiri::Str act_str = od.attrs.get_string("fused_act", "");
+    if (act_str.empty() || act_str == "none") {
+        cop.fused_act = ActKind::None;
+    } else if (act_str == "silu") {
+        cop.fused_act = ActKind::Silu;
+    } else if (act_str == "gelu") {
+        cop.fused_act = ActKind::Gelu;
+    } else if (act_str == "gelu_tanh") {
+        cop.fused_act = ActKind::GeluTanh;
+    } else if (act_str == "relu") {
+        cop.fused_act = ActKind::Relu;
+    } else {
+        err = "Unsupported fused_act '" + act_str + "' on op '" + od.op + "'";
+        return false;
+    }
+
+    cop.fused_residual = od.attrs.get_bool("fused_residual", false);
+    cop.fused_residual_alpha = static_cast<float>(od.attrs.get_double("fused_residual_alpha", 1.0));
+    if (cop.fused_residual) {
+        if (cop.num_inputs < 2 || in1_td == nullptr || out_td == nullptr) {
+            err = "fused_residual on '" + od.op + "' requires residual tensor at inputs[1]";
+            return false;
+        }
+        if (in1_td->numel() != out_td->numel()) {
+            err = "fused_residual shape mismatch on '" + od.op + "'";
+            return false;
+        }
+    }
+    return true;
+}
+
+#include "graph/kiri_runtime_fusion.hpp"
 
 bool compile_session(KiriSession& sess, kiri::Str& err) {
     const GraphIR& g = sess.graph;
@@ -2603,6 +2319,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 uint64_t need = (uint64_t(cop.M) * cop.K + uint64_t(cop.M) * cop.N) * sizeof(float);
                 max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
             }
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "e8_linear") {
             cop.kind = OpKind::E8Linear;
@@ -2681,6 +2398,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 if (cop.w5) reserve_quant(cop.M, cop.N, cop.R, group_count(cop.R, cop.group_size),
                                           cop.w3->dtype == KIRI_DTYPE_U8 ? cop.M : 0, false, false, false);
             }
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "w4_linear" || name == "w8_linear") {
             const bool w4 = name == "w4_linear";
@@ -2710,6 +2428,10 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             }
             reserve_quant(cop.M, cop.N, cop.K, ng, w4 && gemv_split(cop.M), !cop.flag0,
                           cop.in_dtypes[0] != KIRI_DTYPE_F32, cop.w3 != nullptr);
+            if (cop.M >= 16) {
+                plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, cop.N)) * cop.K);
+            }
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "shared_fwht") {
             cop.kind = OpKind::SharedFwht;
@@ -3168,6 +2890,43 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.M = static_cast<int>(cop.in_numels[0]);
             cop.group_size = static_cast<int>(od.attrs.get_int("group_size", 0));
         }
+        else if (name == "e8_embedding") {
+            cop.kind = OpKind::E8Embedding;
+            if (!in0_td || !out_td || out_td->shape.empty()) { err = "e8_embedding missing indices input"; return false; }
+            cop.w0 = require_weight({"codes", "weight_codes", "weight"}, "codes");
+            if (!cop.w0 || cop.w0->shape.size() != 2 || cop.w0->dtype != KIRI_DTYPE_U8) {
+                err = "e8_embedding codes must be 2D U8 [V, row_bytes]"; return false;
+            }
+            cop.w1 = require_weight({"scales", "weight_scales"}, "scales");
+            if (!cop.w1) return false;
+            if (!optional_weight({"fwht_signs", "signs"}, cop.w2)) return false;
+            if (!optional_weight({"scale_row"}, cop.w3)) return false;
+            cop.N = static_cast<int>(cop.w0->shape[0]);
+            cop.K = static_cast<int>(od.attrs.get_int("embedding_dim", out_td->shape.back()));
+            cop.M = static_cast<int>(cop.in_numels[0]);
+            cop.k_level = static_cast<int>(od.attrs.get_int("k_level", 4));
+            cop.group_blocks = static_cast<int>(od.attrs.get_int("group_blocks", 0));
+            cop.block_size = static_cast<int>(od.attrs.get_int("fwht_block_size", 128));
+            if (cop.k_level < 2 || cop.k_level > 6 || cop.K <= 0) {
+                err = "Invalid e8_embedding k_level or embedding_dim"; return false;
+            }
+            int B_blk = (cop.K + 7) / 8;
+            int g_blk = (cop.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, cop.group_blocks);
+            int n_g = (B_blk + g_blk - 1) / g_blk;
+            int row_bytes = (B_blk * 4 * cop.k_level + 7) / 8;
+            if (cop.w0->shape[1] != row_bytes || cop.w1->shape.size() != 2 ||
+                cop.w1->shape[0] != cop.N || cop.w1->shape[1] != n_g) {
+                err = "e8_embedding codes or scales shape mismatch"; return false;
+            }
+            if (cop.w1->dtype == KIRI_DTYPE_U8 && (!cop.w3 || cop.w3->numel() != static_cast<size_t>(cop.N))) {
+                err = "e8_embedding U8 scales require scale_row [V]"; return false;
+            }
+            if (cop.w2 && !fwht_layout(cop.w2, cop.K, cop.block_size)) {
+                err = "e8_embedding invalid fwht_signs"; return false;
+            }
+            plan.uses_e8 = true;
+            max_scratch_bytes = kiri::max_val(max_scratch_bytes, static_cast<uint64_t>(cop.K + n_g) * sizeof(float));
+        }
         else if (name == "transpose") {
             cop.kind = OpKind::Transpose;
             if (!in0_td) { err = "transpose missing input"; return false; }
@@ -3281,6 +3040,69 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.inner_size = 1;
             for (int i = ax + 1; i < nd; ++i) cop.inner_size *= in0_td->shape[i];
         }
+        else if (name == "pad") {
+            cop.kind = OpKind::Pad;
+            if (!in0_td || !out_td) { err = "pad missing input/output"; return false; }
+            const int nd = static_cast<int>(in0_td->shape.size());
+            if (nd <= 0 || nd > KIRI_MAX_RANK || static_cast<int>(out_td->shape.size()) != nd) {
+                err = "pad rank mismatch or exceeds KIRI_MAX_RANK"; return false;
+            }
+            const Str mode_str = od.attrs.get_string("mode", "constant");
+            if (!parse_padding(mode_str, cop.pad_mode)) {
+                err = "pad unsupported mode: " + mode_str; return false;
+            }
+            cop.f0 = static_cast<float>(od.attrs.get_double("value", 0.0));
+            cop.pad_int_value = od.attrs.get_int("value", static_cast<int64_t>(cop.f0));
+            for (int d = 0; d < nd; ++d) {
+                cop.pad_before[d] = 0;
+                cop.pad_after[d] = 0;
+            }
+            const json::Value* pads_val = od.attrs.find("pads");
+            if (!pads_val || !pads_val->is_array()) {
+                err = "pad requires array attribute 'pads'"; return false;
+            }
+            const size_t n_pads = pads_val->arr_val.size();
+            if ((n_pads & 1u) != 0 || n_pads > static_cast<size_t>(2 * nd)) {
+                err = "pad 'pads' must have even length <= 2 * rank"; return false;
+            }
+            for (size_t k = 0; k < n_pads / 2; ++k) {
+                const int ax = nd - 1 - static_cast<int>(k);
+                cop.pad_before[ax] = pads_val->arr_val[2 * k].as_int(0);
+                cop.pad_after[ax] = pads_val->arr_val[2 * k + 1].as_int(0);
+            }
+            cop.ndim = nd;
+            int64_t out_dims_tmp[KIRI_MAX_RANK] = {};
+            for (int d = 0; d < nd; ++d) {
+                const int64_t in_d = in0_td->shape[d];
+                const int64_t pb = cop.pad_before[d];
+                const int64_t pa = cop.pad_after[d];
+                const int64_t out_d = in_d + pb + pa;
+                if (out_d < 0 || out_d > out_td->shape[d]) {
+                    err = "pad output shape mismatch on axis"; return false;
+                }
+                if (cop.pad_mode != PadMode::Zero) {
+                    if (pb < 0 || pa < 0 || in_d <= 0) {
+                        err = "non-constant pad requires non-negative pads and positive dim"; return false;
+                    }
+                    if (cop.pad_mode == PadMode::Reflect && (pb >= in_d || pa >= in_d)) {
+                        err = "reflect pad must be strictly smaller than input dimension"; return false;
+                    }
+                    if (cop.pad_mode == PadMode::Circular && (pb > in_d || pa > in_d)) {
+                        err = "circular pad must be <= input dimension"; return false;
+                    }
+                }
+                cop.shape[d] = in_d;
+                out_dims_tmp[d] = out_d;
+            }
+            int64_t st_in = 1;
+            int64_t st_out = 1;
+            for (int d = nd - 1; d >= 0; --d) {
+                cop.strides_a[d] = st_in;
+                cop.out_strides[d] = st_out;
+                st_in *= in0_td->shape[d];
+                st_out *= out_dims_tmp[d];
+            }
+        }
         else if (name == "batch_norm") {
             cop.kind = OpKind::BatchNorm;
             if (!in0_td || in0_td->shape.size() < 2) {
@@ -3376,6 +3198,21 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         else if (name == "log")     { cop.kind = OpKind::Log; }
         else if (name == "sqrt")    { cop.kind = OpKind::Sqrt; }
         else if (name == "tanh")    { cop.kind = OpKind::Tanh; }
+        else if (name == "sin")     { cop.kind = OpKind::Sin; }
+        else if (name == "cos")     { cop.kind = OpKind::Cos; }
+        else if (name == "snake1d") {
+            cop.kind = OpKind::Snake1d;
+            if (!in0_td || in0_td->shape.size() != 3) { err = "snake1d requires 3D [B, C, L] input"; return false; }
+            cop.w0 = require_weight({"alpha", "weight"}, "alpha");
+            if (!cop.w0 || static_cast<int64_t>(cop.w0->numel()) != in0_td->shape[1]) {
+                err = "snake1d alpha must have C elements"; return false;
+            }
+        }
+        else if (name == "constant") {
+            cop.kind = OpKind::Constant;
+            cop.w0 = require_weight({"value", "weight"}, "value");
+            if (!cop.w0) return false;
+        }
         else if (name == "sigmoid") { cop.kind = OpKind::Sigmoid; }
         else if (name == "pow") {
             cop.kind = OpKind::Pow;
@@ -3789,7 +3626,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
 
         if (int64_t(cop.M) * cop.R > max_index || int64_t(cop.M) * cop.R2 > max_index ||
-            (cop.kind != OpKind::Embedding && int64_t(cop.M) * cop.N > max_index)) {
+            (cop.kind != OpKind::Embedding && cop.kind != OpKind::E8Embedding && int64_t(cop.M) * cop.N > max_index)) {
             err = "Op #" + to_str(oi) + " (" + name + ") matrix size overflow";
             return false;
         }
@@ -3806,17 +3643,39 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
     }
 
+    if (sess.options.enable_fusion != 0) {
+        size_t fused_scratch = static_cast<size_t>(max_scratch_bytes);
+        if (!apply_runtime_fusion(sess, fused_scratch, err)) {
+            return false;
+        }
+        max_scratch_bytes = static_cast<uint64_t>(fused_scratch);
+        for (const auto& op : sess.ops) {
+            if ((op.kind == OpKind::W4Linear || op.kind == OpKind::W8Linear) && op.horiz_count > 0) {
+                if (op.M >= 16) {
+                    plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, op.N)) * op.K);
+                }
+                const int ng_h = group_count(op.K, op.group_size);
+                reserve_quant(op.M, op.N, op.K, ng_h, (op.kind == OpKind::W4Linear) && gemv_split(op.M),
+                              !op.flag0, op.in_dtypes[0] != KIRI_DTYPE_F32, op.w3 != nullptr);
+            }
+        }
+    } else {
+        sess.fusion_stats = {};
+        sess.fusion_stats.ops_before = static_cast<uint32_t>(sess.ops.size());
+        sess.fusion_stats.ops_after = static_cast<uint32_t>(sess.ops.size());
+    }
+
     if (sess.has_dynamic_dims) sess.shapes_dirty = true;
     if (max_scratch_bytes > max_buffer_bytes() - KIRI_ARENA_ALIGN ||
         max_dense_chunk_k > (max_buffer_bytes() - KIRI_ARENA_ALIGN) / sizeof(float) / KIRI_DENSE_CHUNK_N) {
         err = "Scratch exceeds target address space"; return false;
     }
-    sess.arena = static_cast<uint8_t*>(alloc_aligned64(sess.arena_bytes));
-    if (!sess.arena) { err = "Failed to allocate static arena"; return false; }
-    for (auto& op : sess.ops) {
+
+    // Determine KV-cache materialize flags before backend compile (uses logical indices only).
+    for (const auto& op : sess.ops) {
+        if (op.kind == OpKind::Nop) continue;
         for (int i = 0; i < op.num_inputs; ++i) {
             const size_t idx = op.in_tensor_idx[i];
-            op.in_ptrs[i] = sess.arena + static_cast<size_t>(g.tensors[idx].arena_offset);
             const int slot_id = sess.kv_by_tensor[idx];
             if (slot_id >= 0) {
                 auto& slot = sess.kv_cache_slots[static_cast<size_t>(slot_id)];
@@ -3826,17 +3685,93 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 }
             }
         }
+    }
+
+#if defined(KIRI_WITH_CUDA_EXECUTOR)
+    if (sess.active_backend == KIRI_BACKEND_CUDA) {
+        sess.backend = kiri::cuda::create_backend();
+        if (!sess.backend || !sess.backend->compile(sess, sess.options, err)) {
+            delete sess.backend;
+            sess.backend = nullptr;
+            sess.arena = nullptr;
+            sess.arena_owned_by_backend = false;
+            for (auto& slot : sess.kv_cache_slots) {
+                slot.data = nullptr;
+                slot.owned_by_backend = false;
+            }
+            if (sess.options.backend == KIRI_BACKEND_AUTO) {
+                err.clear();
+#if defined(KIRI_WITH_METAL_EXECUTOR)
+                sess.active_backend = kiri::metal::is_available() ? KIRI_BACKEND_METAL : KIRI_BACKEND_CPU;
+#else
+                sess.active_backend = KIRI_BACKEND_CPU;
+#endif
+            } else {
+                if (err.empty()) err = "Failed to initialize CUDA backend";
+                return false;
+            }
+        } else {
+            sess.fusion_stats.repacked_bytes += sess.backend->repacked_bytes();
+        }
+    }
+#endif
+
+#if defined(KIRI_WITH_METAL_EXECUTOR)
+    if (!sess.backend && sess.active_backend == KIRI_BACKEND_METAL) {
+        sess.backend = kiri::metal::create_backend();
+        if (!sess.backend || !sess.backend->compile(sess, sess.options, err)) {
+            delete sess.backend;
+            sess.backend = nullptr;
+            sess.arena = nullptr;
+            sess.arena_owned_by_backend = false;
+            for (auto& slot : sess.kv_cache_slots) {
+                slot.data = nullptr;
+                slot.owned_by_backend = false;
+            }
+            if (sess.options.backend == KIRI_BACKEND_AUTO) {
+                err.clear();
+                sess.active_backend = KIRI_BACKEND_CPU;
+            } else {
+                if (err.empty()) err = "Failed to initialize Metal backend";
+                return false;
+            }
+        } else {
+            sess.fusion_stats.repacked_bytes += sess.backend->repacked_bytes();
+        }
+    }
+#endif
+
+    if (!sess.arena) {
+        sess.arena = static_cast<uint8_t*>(alloc_aligned64(sess.arena_bytes));
+        if (!sess.arena) { err = "Failed to allocate static arena"; return false; }
+    }
+    for (auto& slot : sess.kv_cache_slots) {
+        if (!slot.data) {
+            slot.data = static_cast<uint8_t*>(alloc_aligned64(slot.capacity_bytes));
+            if (!slot.data) { err = "Failed to allocate KV cache"; return false; }
+        }
+    }
+
+    for (auto& op : sess.ops) {
+        if (op.kind == OpKind::Nop) continue;
+        for (int i = 0; i < op.num_inputs; ++i) {
+            const size_t idx = op.in_tensor_idx[i];
+            op.in_ptrs[i] = sess.arena + static_cast<size_t>(g.tensors[idx].arena_offset);
+        }
         op.out_ptr = sess.arena + static_cast<size_t>(g.tensors[op.out_tensor_idx].arena_offset);
+        if (op.kind == OpKind::FusedResidualRmsNorm) {
+            op.aux_out_ptr = sess.arena + static_cast<size_t>(g.tensors[op.aux_out_tensor_idx].arena_offset);
+        }
+        for (int k = 0; k < op.horiz_count; ++k) {
+            op.horiz_out_ptrs[k] = sess.arena + static_cast<size_t>(g.tensors[op.horiz_out_tidx[k]].arena_offset);
+        }
     }
     for (auto& slot : sess.licm_slots) {
         slot.x_copy = static_cast<uint8_t*>(alloc_aligned64(slot.max_x_bytes));
         slot.y_cache = static_cast<uint8_t*>(alloc_aligned64(slot.max_y_bytes));
         if (!slot.x_copy || !slot.y_cache) { err = "Failed to allocate LICM cache"; return false; }
     }
-    for (auto& slot : sess.kv_cache_slots) {
-        slot.data = static_cast<uint8_t*>(alloc_aligned64(slot.capacity_bytes));
-        if (!slot.data) { err = "Failed to allocate KV cache"; return false; }
-    }
+
     sess.scratch_bytes = align_up(static_cast<size_t>(max_scratch_bytes));
     if (sess.scratch_bytes > 0) {
         sess.scratch = static_cast<float*>(alloc_aligned64(sess.scratch_bytes));
@@ -3913,6 +3848,36 @@ void run_dense_linear_typed(
 // Op Execution (Strictly Zero Heap Allocations)
 // =========================================================================
 
+inline void apply_fused_epilogue(const CompiledOp& op) {
+    if (op.fused_act == ActKind::None && !op.fused_residual) return;
+    const size_t n = op.out_numel;
+    const KiriDType ydt = op.out_dtype;
+    const ActKind act = op.fused_act;
+    const bool do_res = op.fused_residual;
+    const float alpha = op.fused_residual_alpha;
+    const uint8_t* res_ptr = do_res ? op.in_ptrs[1] : nullptr;
+    const KiriDType rdt = do_res ? op.in_dtypes[1] : KIRI_DTYPE_F32;
+
+    if (ydt == KIRI_DTYPE_F32 && (!do_res || rdt == KIRI_DTYPE_F32)) {
+        float* y = reinterpret_cast<float*>(op.out_ptr);
+        const float* r = do_res ? reinterpret_cast<const float*>(res_ptr) : nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            float v = y[i];
+            if (act != ActKind::None) v = apply_act(v, act);
+            if (do_res) v = r[i] + alpha * v;
+            y[i] = v;
+        }
+        return;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        float v = read_act_f32(op.out_ptr, ydt, i);
+        if (act != ActKind::None) v = apply_act(v, act);
+        if (do_res) v = read_act_f32(res_ptr, rdt, i) + alpha * v;
+        write_act_f32(op.out_ptr, ydt, i, v);
+    }
+}
+
 int execute_op(KiriSession& sess, CompiledOp& op) {
     // Empty slices and zero-duration expansions have no elements to write.
     // Only these two operations determine their output length during execution.
@@ -3926,6 +3891,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 op.M, op.N, op.K,
                 sess.scratch, sess.w_chunk
             );
+            apply_fused_epilogue(op);
             return KIRI_OK;
         }
 
@@ -4005,7 +3971,8 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                         reinterpret_cast<const int8_t*>(op.w4->ptr),
                         op.w6->ptr, static_cast<int>(op.w6->dtype),
                         nullptr, KIRI_DT_NONE,
-                        h, op.group_size_2
+                        nullptr, KIRI_DT_NONE,
+                        h, op.group_size_2, 1
                     );
                 } else if (op.w4->dtype == KIRI_DTYPE_U8 && op.w6) {
                     rc = kiri_cpu_w4_linear(
@@ -4036,6 +4003,112 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 );
                 if (rc != 0) return rc;
             }
+            apply_fused_epilogue(op);
+            return KIRI_OK;
+        }
+
+        case OpKind::Nop:
+            return KIRI_OK;
+
+        case OpKind::FusedSwiglu: {
+            const size_t n = op.out_numel;
+            const KiriDType dt = op.out_dtype;
+            auto run = [&](int s, int e) {
+                if (dt == KIRI_DTYPE_F32) {
+                    const float* g = reinterpret_cast<const float*>(op.in_ptrs[0]);
+                    const float* u = reinterpret_cast<const float*>(op.in_ptrs[1]);
+                    float* y = reinterpret_cast<float*>(op.out_ptr);
+                    for (int i = s; i < e; ++i) {
+                        const float gv = g[i];
+                        y[i] = (gv / (1.0f + kiri::math::exp(-gv))) * u[i];
+                    }
+                } else {
+                    for (int i = s; i < e; ++i) {
+                        const float gv = read_act_f32(op.in_ptrs[0], dt, static_cast<size_t>(i));
+                        const float uv = read_act_f32(op.in_ptrs[1], dt, static_cast<size_t>(i));
+                        write_act_f32(op.out_ptr, dt, static_cast<size_t>(i),
+                                      (gv / (1.0f + kiri::math::exp(-gv))) * uv);
+                    }
+                }
+            };
+            if (n >= 16384 && n <= static_cast<size_t>(kiri::max_int())) {
+                kiri_parallel_for(static_cast<int>(n), 4096, run);
+            } else {
+                run(0, static_cast<int>(n));
+            }
+            return KIRI_OK;
+        }
+
+        case OpKind::FusedResidualRmsNorm: {
+            const int D = op.K;
+            const double inv_d = 1.0 / static_cast<double>(D);
+            const float eps = op.f0;
+            const KiriDType dt = op.out_dtype;
+            auto run_rows = [&](int m0, int m1) {
+                if (dt == KIRI_DTYPE_F32) {
+                    const float* a = reinterpret_cast<const float*>(op.in_ptrs[0]);
+                    const float* b = reinterpret_cast<const float*>(op.in_ptrs[1]);
+                    float* sum_out = reinterpret_cast<float*>(op.aux_out_ptr);
+                    float* y = reinterpret_cast<float*>(op.out_ptr);
+                    for (int m = m0; m < m1; ++m) {
+                        const size_t off = static_cast<size_t>(m) * static_cast<size_t>(D);
+                        const float* am = a + off;
+                        const float* bm = b + off;
+                        float* sm = sum_out + off;
+                        float* ym = y + off;
+                        double sq = 0.0;
+                        for (int i = 0; i < D; ++i) {
+                            const float s = am[i] + bm[i];
+                            sm[i] = s;
+                            sq += static_cast<double>(s) * static_cast<double>(s);
+                        }
+                        const float inv_rms = 1.0f / kiri::math::sqrt(static_cast<float>(sq * inv_d) + eps);
+                        if (op.w0 && op.w0->dtype == KIRI_DTYPE_F32) {
+                            const float* w = reinterpret_cast<const float*>(op.w0->ptr);
+                            int i = 0;
+#if KIRI_EXEC_NEON
+                            const float32x4_t vir = vdupq_n_f32(inv_rms);
+                            for (; i + 4 <= D; i += 4) {
+                                vst1q_f32(ym + i, vmulq_f32(vmulq_f32(vld1q_f32(sm + i), vir), vld1q_f32(w + i)));
+                            }
+#elif KIRI_EXEC_AVX2
+                            const __m256 vir = _mm256_set1_ps(inv_rms);
+                            for (; i + 8 <= D; i += 8) {
+                                _mm256_storeu_ps(ym + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(sm + i), vir), _mm256_loadu_ps(w + i)));
+                            }
+#endif
+                            for (; i < D; ++i) ym[i] = sm[i] * inv_rms * w[i];
+                        } else {
+                            for (int i = 0; i < D; ++i) {
+                                float v = sm[i] * inv_rms;
+                                if (op.w0) v *= read_weight_f32(op.w0->ptr, op.w0->dtype, static_cast<size_t>(i));
+                                ym[i] = v;
+                            }
+                        }
+                    }
+                } else {
+                    for (int m = m0; m < m1; ++m) {
+                        const size_t base = static_cast<size_t>(m) * static_cast<size_t>(D);
+                        double sq = 0.0;
+                        for (int i = 0; i < D; ++i) {
+                            const float s = read_act_f32(op.in_ptrs[0], dt, base + i) + read_act_f32(op.in_ptrs[1], dt, base + i);
+                            write_act_f32(op.aux_out_ptr, dt, base + i, s);
+                            sq += static_cast<double>(s) * static_cast<double>(s);
+                        }
+                        const float inv_rms = 1.0f / kiri::math::sqrt(static_cast<float>(sq * inv_d) + eps);
+                        for (int i = 0; i < D; ++i) {
+                            float v = read_act_f32(op.aux_out_ptr, dt, base + i) * inv_rms;
+                            if (op.w0) v *= read_weight_f32(op.w0->ptr, op.w0->dtype, static_cast<size_t>(i));
+                            write_act_f32(op.out_ptr, dt, base + i, v);
+                        }
+                    }
+                }
+            };
+            if (op.M >= 8 && static_cast<size_t>(op.M) * D >= 4096) {
+                kiri_parallel_for(op.M, 4, run_rows);
+            } else {
+                run_rows(0, op.M);
+            }
             return KIRI_OK;
         }
 
@@ -4044,28 +4117,78 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
             int z_dtype = op.w2 ? static_cast<int>(op.w2->dtype) : KIRI_DT_NONE;
             const void* b_ptr = op.w3 ? op.w3->ptr : nullptr;
             int b_dtype = op.w3 ? static_cast<int>(op.w3->dtype) : KIRI_DT_NONE;
-            return kiri_cpu_w4_linear(
+            uint8_t* dst_ptr = (op.horiz_count > 0) ? reinterpret_cast<uint8_t*>(sess.scratch) : op.out_ptr;
+            int rc = kiri_cpu_w4_linear(
                 op.M, op.N, op.K,
                 op.in_ptrs[0], static_cast<int>(op.in_dtypes[0]),
                 op.w0->ptr,
                 op.w1->ptr, static_cast<int>(op.w1->dtype),
                 z_ptr, z_dtype,
                 b_ptr, b_dtype,
-                op.out_ptr,
+                dst_ptr,
                 op.group_size, op.flag0 ? 1 : 0
             );
+            if (rc != 0) return rc;
+            if (op.horiz_count > 0) {
+                const size_t elem_sz = dtype_nbytes(op.out_dtype);
+                const size_t row_bytes = static_cast<size_t>(op.N) * elem_sz;
+                size_t col_off = 0;
+                for (int k = 0; k < op.horiz_count; ++k) {
+                    const size_t chunk = static_cast<size_t>(op.horiz_N[k]) * elem_sz;
+                    if (op.M == 1) {
+                        kiri::mem_copy(op.horiz_out_ptrs[k], dst_ptr + col_off, chunk);
+                    } else {
+                        for (int m = 0; m < op.M; ++m) {
+                            kiri::mem_copy(
+                                op.horiz_out_ptrs[k] + static_cast<size_t>(m) * chunk,
+                                dst_ptr + static_cast<size_t>(m) * row_bytes + col_off,
+                                chunk
+                            );
+                        }
+                    }
+                    col_off += chunk;
+                }
+                return KIRI_OK;
+            }
+            apply_fused_epilogue(op);
+            return KIRI_OK;
         }
 
         case OpKind::W8Linear: {
-            return kiri_cpu_w8_linear_ex(
+            uint8_t* dst_ptr = (op.horiz_count > 0) ? reinterpret_cast<uint8_t*>(sess.scratch) : op.out_ptr;
+            int rc = kiri_cpu_w8_linear(
                 op.M, op.N, op.K,
                 op.in_ptrs[0], static_cast<int>(op.in_dtypes[0]),
                 reinterpret_cast<const int8_t*>(op.w0->ptr),
                 op.w1->ptr, static_cast<int>(op.w1->dtype),
                 op.w2 ? op.w2->ptr : nullptr, op.w2 ? static_cast<int>(op.w2->dtype) : KIRI_DT_NONE,
                 op.w3 ? op.w3->ptr : nullptr, op.w3 ? static_cast<int>(op.w3->dtype) : KIRI_DT_NONE,
-                op.out_ptr, op.group_size, op.flag0 ? 1 : 0
+                dst_ptr, op.group_size, op.flag0 ? 1 : 0
             );
+            if (rc != 0) return rc;
+            if (op.horiz_count > 0) {
+                const size_t elem_sz = dtype_nbytes(op.out_dtype);
+                const size_t row_bytes = static_cast<size_t>(op.N) * elem_sz;
+                size_t col_off = 0;
+                for (int k = 0; k < op.horiz_count; ++k) {
+                    const size_t chunk = static_cast<size_t>(op.horiz_N[k]) * elem_sz;
+                    if (op.M == 1) {
+                        kiri::mem_copy(op.horiz_out_ptrs[k], dst_ptr + col_off, chunk);
+                    } else {
+                        for (int m = 0; m < op.M; ++m) {
+                            kiri::mem_copy(
+                                op.horiz_out_ptrs[k] + static_cast<size_t>(m) * chunk,
+                                dst_ptr + static_cast<size_t>(m) * row_bytes + col_off,
+                                chunk
+                            );
+                        }
+                    }
+                    col_off += chunk;
+                }
+                return KIRI_OK;
+            }
+            apply_fused_epilogue(op);
+            return KIRI_OK;
         }
 
         case OpKind::SharedFwht: {
@@ -5157,6 +5280,67 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
             return KIRI_OK;
         }
 
+        case OpKind::E8Embedding: {
+            const int V = op.N;
+            const int D = op.K;
+            const int B_blk = (D + 7) / 8;
+            const int g_blk = (op.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, op.group_blocks);
+            const int n_g = (B_blk + g_blk - 1) / g_blk;
+            const size_t row_bytes = static_cast<size_t>((B_blk * 4 * op.k_level + 7) / 8);
+            const uint8_t* cptr = op.w0->ptr;
+            const KiriDType ydt = op.out_dtype;
+            float* row_buf = sess.scratch;
+            float* sc_buf = row_buf + D;
+
+            for (int m = 0; m < op.M; ++m) {
+                int64_t idx = 0;
+                if (op.in_dtypes[0] == KIRI_DTYPE_I64) {
+                    idx = reinterpret_cast<const int64_t*>(op.in_ptrs[0])[m];
+                } else if (op.in_dtypes[0] == KIRI_DTYPE_I32) {
+                    idx = static_cast<int64_t>(reinterpret_cast<const int32_t*>(op.in_ptrs[0])[m]);
+                } else {
+                    return KIRI_ERR_INVALID_ARG;
+                }
+                if (idx < 0 || idx >= V) return KIRI_ERR_INVALID_ARG;
+                int rc = KIRI_OK;
+                if (op.w1->dtype == KIRI_DTYPE_U8 && op.w3) {
+                    const float rmax = read_weight_f32(op.w3->ptr, op.w3->dtype, static_cast<size_t>(idx));
+                    const uint8_t* sq = op.w1->ptr + static_cast<size_t>(idx) * static_cast<size_t>(n_g);
+                    for (int g = 0; g < n_g; ++g) {
+                        sc_buf[g] = rmax * (static_cast<float>(sq[g]) * (1.0f / 255.0f));
+                    }
+                    rc = kiri_cpu_e8_dequant_rows(
+                        cptr + static_cast<size_t>(idx) * row_bytes,
+                        sc_buf, KIRI_DTYPE_F32, row_buf,
+                        0, 1, 1, D, op.k_level, g_blk
+                    );
+                } else {
+                    rc = kiri_cpu_e8_dequant_rows(
+                        cptr, op.w1->ptr, op.w1->dtype, row_buf,
+                        static_cast<int>(idx), 1, V, D, op.k_level, g_blk
+                    );
+                }
+                if (rc != KIRI_OK) return rc;
+                if (op.w2) {
+                    const int bs = (op.block_size > 0) ? op.block_size : D;
+                    rc = kiri_cpu_fwht_block(
+                        row_buf, reinterpret_cast<const int8_t*>(op.w2->ptr), row_buf,
+                        1, D, D, D, bs, 1, KIRI_DTYPE_F32
+                    );
+                    if (rc != KIRI_OK) return rc;
+                }
+                const size_t y_row = static_cast<size_t>(m) * static_cast<size_t>(D);
+                if (ydt == KIRI_DTYPE_F32) {
+                    kiri::mem_copy(reinterpret_cast<float*>(op.out_ptr) + y_row, row_buf, static_cast<size_t>(D) * sizeof(float));
+                } else {
+                    for (int d = 0; d < D; ++d) {
+                        write_act_f32(op.out_ptr, ydt, y_row + static_cast<size_t>(d), row_buf[d]);
+                    }
+                }
+            }
+            return KIRI_OK;
+        }
+
         case OpKind::Transpose: {
             const int nd = op.ndim;
             const size_t n = op.out_numel;
@@ -5203,7 +5387,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
         }
 
         case OpKind::Reshape: {
-            if (op.out_ptr != op.in_ptrs[0]) {
+            if (!op.is_zero_copy_reshape && op.out_ptr != op.in_ptrs[0]) {
                 kiri::mem_copy(op.out_ptr, op.in_ptrs[0], op.out_numel * dtype_nbytes(op.out_dtype));
             }
             return KIRI_OK;
@@ -5235,6 +5419,91 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 const uint8_t* src = op.in_ptrs[0] + static_cast<size_t>(o) * in_outer_stride + start_bytes;
                 uint8_t* dst = op.out_ptr + static_cast<size_t>(o) * out_outer_stride;
                 kiri::mem_copy(dst, src, out_outer_stride);
+            }
+            return KIRI_OK;
+        }
+
+        case OpKind::Pad: {
+            if (op.out_numel == 0) return KIRI_OK;
+            const int nd = op.ndim;
+            const size_t elem_sz = dtype_nbytes(op.out_dtype);
+
+            bool all_zero_pads = true;
+            bool last_axis_only = (op.pad_mode == PadMode::Zero);
+            for (int d = 0; d < nd; ++d) {
+                if (op.pad_before[d] != 0 || op.pad_after[d] != 0) all_zero_pads = false;
+                if (d < nd - 1 && (op.pad_before[d] != 0 || op.pad_after[d] != 0)) last_axis_only = false;
+            }
+            if (all_zero_pads) {
+                if (op.out_ptr != op.in_ptrs[0]) {
+                    kiri::mem_copy(op.out_ptr, op.in_ptrs[0], op.out_numel * elem_sz);
+                }
+                return KIRI_OK;
+            }
+
+            const int64_t pb_last = op.pad_before[nd - 1];
+            const int64_t pa_last = op.pad_after[nd - 1];
+            if (last_axis_only && pb_last >= 0 && pa_last >= 0) {
+                const int64_t in_last = op.shape[nd - 1];
+                const int64_t out_last = in_last + pb_last + pa_last;
+                const size_t outer = op.out_numel / static_cast<size_t>(out_last);
+                const bool zero_fill = (op.f0 == 0.0f && op.pad_int_value == 0);
+                const size_t in_row_bytes = static_cast<size_t>(in_last) * elem_sz;
+                for (size_t o = 0; o < outer; ++o) {
+                    const size_t dst_base = o * static_cast<size_t>(out_last);
+                    const uint8_t* src_ptr = op.in_ptrs[0] + o * in_row_bytes;
+                    if (pb_last > 0) {
+                        if (zero_fill) {
+                            kiri::mem_set(op.out_ptr + dst_base * elem_sz, 0, static_cast<size_t>(pb_last) * elem_sz);
+                        } else {
+                            for (int64_t j = 0; j < pb_last; ++j) {
+                                write_pad_const(op.out_ptr, op.out_dtype, dst_base + static_cast<size_t>(j), op.f0, op.pad_int_value);
+                            }
+                        }
+                    }
+                    if (in_last > 0) {
+                        kiri::mem_copy(op.out_ptr + (dst_base + static_cast<size_t>(pb_last)) * elem_sz, src_ptr, in_row_bytes);
+                    }
+                    if (pa_last > 0) {
+                        const size_t r_base = dst_base + static_cast<size_t>(pb_last + in_last);
+                        if (zero_fill) {
+                            kiri::mem_set(op.out_ptr + r_base * elem_sz, 0, static_cast<size_t>(pa_last) * elem_sz);
+                        } else {
+                            for (int64_t j = 0; j < pa_last; ++j) {
+                                write_pad_const(op.out_ptr, op.out_dtype, r_base + static_cast<size_t>(j), op.f0, op.pad_int_value);
+                            }
+                        }
+                    }
+                }
+                return KIRI_OK;
+            }
+
+            // General ND path: arbitrary axes, negative crop pads, and constant/reflect/replicate/circular modes
+            for (size_t idx = 0; idx < op.out_numel; ++idx) {
+                size_t rem = idx;
+                size_t src_off = 0;
+                bool fill_const = false;
+                for (int d = 0; d < nd; ++d) {
+                    const int64_t out_st = op.out_strides[d];
+                    const int64_t c = static_cast<int64_t>(rem / static_cast<size_t>(out_st));
+                    rem %= static_cast<size_t>(out_st);
+                    const int64_t src_c = c - op.pad_before[d];
+                    const int64_t in_d = op.shape[d];
+                    if (src_c >= 0 && src_c < in_d) {
+                        src_off += static_cast<size_t>(src_c * op.strides_a[d]);
+                    } else if (op.pad_mode == PadMode::Zero) {
+                        fill_const = true;
+                        break;
+                    } else {
+                        const int mapped = padded_index(static_cast<int>(src_c), static_cast<int>(in_d), op.pad_mode);
+                        src_off += static_cast<size_t>(mapped) * static_cast<size_t>(op.strides_a[d]);
+                    }
+                }
+                if (fill_const) {
+                    write_pad_const(op.out_ptr, op.out_dtype, idx, op.f0, op.pad_int_value);
+                } else {
+                    kiri::mem_copy(op.out_ptr + idx * elem_sz, op.in_ptrs[0] + src_off * elem_sz, elem_sz);
+                }
             }
             return KIRI_OK;
         }
@@ -5511,6 +5780,59 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
         }
         case OpKind::Tanh: {
             run_elementwise_unary(op, [](float v) { return kiri::math::tanh(v); });
+            return KIRI_OK;
+        }
+        case OpKind::Sin: {
+            run_elementwise_unary(op, [](float v) { return static_cast<float>(kiri::math::sin(static_cast<double>(v))); });
+            return KIRI_OK;
+        }
+        case OpKind::Cos: {
+            run_elementwise_unary(op, [](float v) { return static_cast<float>(kiri::math::cos(static_cast<double>(v))); });
+            return KIRI_OK;
+        }
+        case OpKind::Snake1d: {
+            const auto& sh = sess.runtime_shapes[op.in_tensor_idx[0]];
+            const int64_t B = sh.dims[0], C = sh.dims[1], L = sh.dims[2];
+            const KiriDType xdt = op.in_dtypes[0], ydt = op.out_dtype;
+            const uint8_t* xptr = op.in_ptrs[0];
+            uint8_t* yptr = op.out_ptr;
+            const int64_t total_bc = B * C;
+            auto run_bc = [&](int64_t i0, int64_t i1) {
+                for (int64_t bc = i0; bc < i1; ++bc) {
+                    const int64_t c = bc % C;
+                    const float a = read_weight_f32(op.w0->ptr, op.w0->dtype, static_cast<size_t>(c));
+                    const float inv_a = 1.0f / (a + 1e-9f);
+                    const size_t base = static_cast<size_t>(bc * L);
+                    if (xdt == KIRI_DTYPE_F32 && ydt == KIRI_DTYPE_F32) {
+                        const float* xf = reinterpret_cast<const float*>(xptr) + base;
+                        float* yf = reinterpret_cast<float*>(yptr) + base;
+                        for (int64_t l = 0; l < L; ++l) {
+                            const float v = xf[l];
+                            const float s = static_cast<float>(kiri::math::sin(static_cast<double>(a * v)));
+                            yf[l] = v + (s * s) * inv_a;
+                        }
+                    } else {
+                        for (int64_t l = 0; l < L; ++l) {
+                            const float v = read_act_f32(xptr, xdt, base + static_cast<size_t>(l));
+                            const float s = static_cast<float>(kiri::math::sin(static_cast<double>(a * v)));
+                            write_act_f32(yptr, ydt, base + static_cast<size_t>(l), v + (s * s) * inv_a);
+                        }
+                    }
+                }
+            };
+            if (total_bc >= 4 && total_bc * L >= 16384) kiri_parallel_for(static_cast<int>(total_bc), 1, [&](int a, int b) { run_bc(a, b); });
+            else run_bc(0, total_bc);
+            return KIRI_OK;
+        }
+        case OpKind::Constant: {
+            const size_t n = op.out_numel;
+            if (op.w0->dtype == op.out_dtype) {
+                kiri::mem_copy(op.out_ptr, op.w0->ptr, n * dtype_nbytes(op.out_dtype));
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    write_act_f32(op.out_ptr, op.out_dtype, i, read_weight_f32(op.w0->ptr, op.w0->dtype, i));
+                }
+            }
             return KIRI_OK;
         }
         case OpKind::Sigmoid: {
@@ -6381,6 +6703,17 @@ struct SessionGuard {
     KiriSession* release() { KiriSession* r = ptr; ptr = nullptr; return r; }
 };
 } // namespace
+
+int execute_op_cpu(KiriSession& sess, CompiledOp& op) {
+    return execute_op(sess, op);
+}
+bool propagate_single_op_shape_cpu(KiriSession& sess, size_t oi, Str& error) {
+    return propagate_single_op_shape(sess, oi, error);
+}
+bool propagate_runtime_shapes_cpu(KiriSession& sess) {
+    return propagate_runtime_shapes(sess);
+}
+
 } // namespace kiri
 
 extern "C" {
@@ -6389,13 +6722,47 @@ KIRI_RT_API int kiri_runtime_abi_version(void) {
     return KIRI_RUNTIME_ABI_VERSION;
 }
 
+KIRI_RT_API void kiri_session_options_default(KiriSessionOptions* opts) {
+    if (!opts) return;
+    kiri::init_default_options(*opts);
+}
+
+KIRI_RT_API void kiri_generate_config_default(KiriGenerateConfig* cfg) {
+    if (!cfg) return;
+    cfg->struct_size = static_cast<uint32_t>(sizeof(KiriGenerateConfig));
+    cfg->token_input = "input_ids";
+    cfg->pos_input = nullptr;
+    cfg->logits_output = "logits";
+    cfg->stop_ids = nullptr;
+    cfg->num_stop_ids = 0;
+    cfg->max_new_tokens = 32;
+    cfg->temperature = 0.0f;
+    cfg->top_p = 1.0f;
+    cfg->top_k = 0;
+    cfg->seed = 0;
+}
+
+KIRI_RT_API uint32_t kiri_available_backends(void) {
+    return kiri::hal::available_backends_mask();
+}
+
+KIRI_RT_API const char* kiri_backend_device_name(KiriBackendKind kind) {
+    return kiri::hal::device_name(kind);
+}
+
+KIRI_RT_API KiriBackendKind kiri_session_backend(const KiriSession* sess) {
+    return sess ? sess->active_backend : KIRI_BACKEND_CPU;
+}
+
 KIRI_RT_API KiriSession* kiri_session_load(
     const char* graph_json_path,
-    const char* weights_safetensors_path
+    const char* weights_safetensors_path,
+    const KiriSessionOptions* opts
 ) KIRI_ABI_TRY {
 #if defined(__wasm__)
     (void)graph_json_path;
     (void)weights_safetensors_path;
+    (void)opts;
     kiri::set_load_error("kiri_session_load: file I/O unavailable on WASM; use kiri_session_load_memory");
     return nullptr;
 #else
@@ -6425,6 +6792,11 @@ KIRI_RT_API KiriSession* kiri_session_load(
     }
 
     kiri::SessionGuard sess(new KiriSession());
+    sess.ptr->options = kiri::resolve_options(opts);
+    sess.ptr->active_backend = kiri::hal::select_backend(sess.ptr->options.backend);
+    if (sess.ptr->options.num_threads > 0) {
+        kiri_cpu_set_num_threads(sess.ptr->options.num_threads);
+    }
     kiri::Str err;
     if (!kiri::parse_graph_ir(json_str, sess.ptr->graph, err)) {
         kiri::set_load_error(err.c_str());
@@ -6448,7 +6820,8 @@ KIRI_RT_API KiriSession* kiri_session_load_memory(
     size_t graph_json_len,
     const uint8_t* weights_buf,
     size_t weights_len,
-    int copy_weights
+    int copy_weights,
+    const KiriSessionOptions* opts
 ) KIRI_ABI_TRY {
     if (!graph_json || graph_json_len == 0 || !weights_buf || weights_len < 8) {
         kiri::set_load_error("kiri_session_load_memory: invalid buffer arguments");
@@ -6456,6 +6829,11 @@ KIRI_RT_API KiriSession* kiri_session_load_memory(
     }
 
     kiri::SessionGuard sess(new KiriSession());
+    sess.ptr->options = kiri::resolve_options(opts);
+    sess.ptr->active_backend = kiri::hal::select_backend(sess.ptr->options.backend);
+    if (sess.ptr->options.num_threads > 0) {
+        kiri_cpu_set_num_threads(sess.ptr->options.num_threads);
+    }
     kiri::Str err;
     kiri::StrView json_sv(reinterpret_cast<const char*>(graph_json), graph_json_len);
     if (!kiri::parse_graph_ir(json_sv, sess.ptr->graph, err)) {
@@ -6478,24 +6856,32 @@ KIRI_RT_API void kiri_session_free(KiriSession* sess) {
     delete sess;
 }
 
-KIRI_RT_API int kiri_session_arena_stats(
+KIRI_RT_API int kiri_session_stats(
     const KiriSession* sess,
-    KiriArenaStats* out_stats
+    KiriSessionStats* out_stats
 ) {
     if (!sess || !out_stats) return KIRI_ERR_INVALID_ARG;
-    out_stats->arena_bytes       = sess->arena_bytes;
-    out_stats->naive_bytes       = sess->graph.naive_bytes;
-    out_stats->weight_mmap_bytes = sess->weights.total_bytes();
-    out_stats->num_ops           = static_cast<uint32_t>(sess->ops.size());
-    out_stats->num_tensors       = static_cast<uint32_t>(sess->graph.tensors.size());
-    out_stats->num_slots         = sess->graph.num_slots;
-    out_stats->run_alloc_count   = sess->run_alloc_count;
+    out_stats->struct_size         = static_cast<uint32_t>(sizeof(KiriSessionStats));
+    out_stats->backend             = sess->active_backend;
+    out_stats->arena_bytes         = sess->arena_bytes;
+    out_stats->naive_bytes         = sess->graph.naive_bytes;
+    out_stats->weight_mmap_bytes   = sess->weights.total_bytes();
+    out_stats->scratch_bytes       = sess->scratch_bytes + sess->w_chunk_bytes +
+                                     (sess->kernel_scratch ? kiri_cpu::scratch_bytes(*sess->kernel_scratch) : 0);
+    out_stats->repacked_bytes      = sess->fusion_stats.repacked_bytes;
+    out_stats->num_tensors         = static_cast<uint32_t>(sess->graph.tensors.size());
+    out_stats->num_slots           = sess->graph.num_slots;
+    out_stats->ops_before          = sess->fusion_stats.ops_before;
+    out_stats->ops_after           = sess->fusion_stats.ops_after;
+    out_stats->zero_copy_reshapes  = sess->fusion_stats.zero_copy_reshapes;
+    out_stats->fused_residual_rms  = sess->fusion_stats.fused_residual_rms;
+    out_stats->fused_swiglu        = sess->fusion_stats.fused_swiglu;
+    out_stats->fused_horiz_linears = sess->fusion_stats.fused_horiz_linears;
+    out_stats->gpu_ops_dispatched  = sess->backend ? sess->backend->gpu_ops_dispatched() : 0u;
+    out_stats->cpu_fallback_ops    = sess->backend ? sess->backend->cpu_fallback_ops()
+                                                   : sess->fusion_stats.ops_after;
+    out_stats->run_alloc_count     = sess->run_alloc_count;
     return KIRI_OK;
-}
-
-KIRI_RT_API size_t kiri_session_scratch_bytes(const KiriSession* sess) {
-    if (!sess) return 0;
-    return sess->scratch_bytes + sess->w_chunk_bytes + kiri_cpu::scratch_bytes(*sess->kernel_scratch);
 }
 
 KIRI_RT_API int kiri_session_num_inputs(const KiriSession* sess) {
@@ -6508,83 +6894,38 @@ KIRI_RT_API int kiri_session_num_outputs(const KiriSession* sess) {
     return static_cast<int>(sess->graph.output_ids.size());
 }
 
-KIRI_RT_API size_t kiri_session_input_numel(const KiriSession* sess, const char* name) {
-    if (!sess || !name) return 0;
-    auto it = sess->input_name_to_idx.find(name);
-    if (it == sess->input_name_to_idx.end()) return 0;
-    size_t n = 1;
-    for (int64_t d : sess->graph.tensors[it->second].max_shape) n *= static_cast<size_t>(d);
-    return n;
+static int fill_tensor_info(const KiriSession* sess, const kiri::Vec<int32_t>& ids, int idx, KiriTensorInfo* out_info) {
+    if (!sess || !out_info || idx < 0 || static_cast<size_t>(idx) >= ids.size()) return KIRI_ERR_INVALID_ARG;
+    const kiri::TensorDesc* td = sess->graph.find_tensor(ids[static_cast<size_t>(idx)]);
+    if (!td) return KIRI_ERR_NOT_FOUND;
+    out_info->name = td->name.c_str();
+    out_info->dtype = td->dtype;
+    out_info->ndim = static_cast<int32_t>(td->max_shape.size() < KIRI_MAX_RANK ? td->max_shape.size() : KIRI_MAX_RANK);
+    for (int i = 0; i < KIRI_MAX_RANK; ++i) {
+        out_info->max_shape[i] = (i < out_info->ndim) ? td->max_shape[static_cast<size_t>(i)] : 0;
+    }
+    return KIRI_OK;
 }
 
-KIRI_RT_API const char* kiri_session_input_name(const KiriSession* sess, int idx) {
-    if (!sess || idx < 0 || static_cast<size_t>(idx) >= sess->graph.input_ids.size()) return nullptr;
-    const kiri::TensorDesc* td = sess->graph.find_tensor(sess->graph.input_ids[static_cast<size_t>(idx)]);
-    return td ? td->name.c_str() : nullptr;
+KIRI_RT_API int kiri_session_input_info(const KiriSession* sess, int idx, KiriTensorInfo* out_info) {
+    if (!sess) return KIRI_ERR_INVALID_ARG;
+    return fill_tensor_info(sess, sess->graph.input_ids, idx, out_info);
 }
 
-KIRI_RT_API const char* kiri_session_output_name(const KiriSession* sess, int idx) {
-    if (!sess || idx < 0 || static_cast<size_t>(idx) >= sess->graph.output_ids.size()) return nullptr;
-    const kiri::TensorDesc* td = sess->graph.find_tensor(sess->graph.output_ids[static_cast<size_t>(idx)]);
-    return td ? td->name.c_str() : nullptr;
+KIRI_RT_API int kiri_session_output_info(const KiriSession* sess, int idx, KiriTensorInfo* out_info) {
+    if (!sess) return KIRI_ERR_INVALID_ARG;
+    return fill_tensor_info(sess, sess->graph.output_ids, idx, out_info);
 }
 
-KIRI_RT_API int kiri_session_set_input_f32(
+KIRI_RT_API int kiri_session_set_input(
     KiriSession* sess,
     const char* name,
-    const float* data,
+    const void* data,
+    KiriDType dtype,
     const int64_t* shape,
     int ndim
 ) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_F32, shape, ndim);
-}
-
-KIRI_RT_API int kiri_session_set_input_f16(
-    KiriSession* sess,
-    const char* name,
-    const uint16_t* data,
-    const int64_t* shape,
-    int ndim
-) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_F16, shape, ndim);
-}
-
-KIRI_RT_API int kiri_session_set_input_i8(
-    KiriSession* sess, const char* name, const int8_t* data,
-    const int64_t* shape, int ndim
-) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_I8, shape, ndim);
-}
-
-KIRI_RT_API int kiri_session_set_input_u8(
-    KiriSession* sess, const char* name, const uint8_t* data,
-    const int64_t* shape, int ndim
-) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_U8, shape, ndim);
-}
-
-KIRI_RT_API int kiri_session_set_input_bf16(
-    KiriSession* sess, const char* name, const uint16_t* data,
-    const int64_t* shape, int ndim
-) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_BF16, shape, ndim);
-}
-
-KIRI_RT_API int kiri_session_set_input_i32(
-    KiriSession* sess, const char* name, const int32_t* data,
-    const int64_t* shape, int ndim
-) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_I32, shape, ndim);
-}
-
-KIRI_RT_API int kiri_session_set_input_i64(
-    KiriSession* sess,
-    const char* name,
-    const int64_t* data,
-    const int64_t* shape,
-    int ndim
-) {
-    return kiri::set_input_impl(sess, name, data, KIRI_DTYPE_I64, shape, ndim);
+    return kiri::set_input_impl(sess, name, data, dtype, shape, ndim);
 }
 
 KIRI_RT_API int kiri_session_run(KiriSession* sess) KIRI_ABI_TRY {
@@ -6622,6 +6963,17 @@ KIRI_RT_API int kiri_session_run(KiriSession* sess) KIRI_ABI_TRY {
 #if defined(__wasm__)
     const uint64_t allocs_before = kiri_wasm_alloc_count();
 #endif
+
+    if (sess->backend != nullptr) {
+        int rc = sess->backend->run(*sess);
+        if (rc != KIRI_OK) return rc;
+#if defined(__wasm__)
+        sess->run_alloc_count = kiri_wasm_alloc_count() - allocs_before;
+#endif
+        sess->state_invalid = false;
+        sess->outputs_valid = true;
+        return KIRI_OK;
+    }
 
     const size_t n_ops = sess->ops.size();
     if (sess->has_runtime_shape_ops) {
@@ -6681,6 +7033,9 @@ KIRI_RT_API int kiri_session_reset_state(KiriSession* sess) {
     if (sess->has_dynamic_dims || sess->has_runtime_shape_ops) {
         sess->shapes_dirty = true;
     }
+    if (sess->backend) {
+        sess->backend->reset_state(*sess);
+    }
     return KIRI_OK;
 }
 
@@ -6727,82 +7082,135 @@ KIRI_RT_API int kiri_session_copy_output(
                            static_cast<uint8_t*>(dst), dst_bytes);
 }
 
-KIRI_RT_API int kiri_session_get_output_f32(
-    const KiriSession* sess, const char* name,
-    const float** out_ptr, int64_t* out_shape, int* out_ndim
+KIRI_RT_API int kiri_session_get_output(
+    const KiriSession* sess,
+    const char* name,
+    KiriDType dtype,
+    const void** out_ptr,
+    int64_t* out_shape,
+    int* out_ndim
 ) {
     if (!out_ptr) return KIRI_ERR_INVALID_ARG;
     const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_F32, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const float*>(data);
+    int rc = get_output_impl(sess, name, dtype, &data, out_shape, out_ndim);
+    if (rc == KIRI_OK) *out_ptr = data;
     return rc;
 }
 
-KIRI_RT_API int kiri_session_get_output_f16(
-    const KiriSession* sess, const char* name,
-    const uint16_t** out_ptr, int64_t* out_shape, int* out_ndim
-) {
-    if (!out_ptr) return KIRI_ERR_INVALID_ARG;
-    const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_F16, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const uint16_t*>(data);
-    return rc;
-}
+KIRI_RT_API int kiri_session_generate(
+    KiriSession* sess,
+    const int64_t* prompt_ids,
+    int prompt_len,
+    const KiriGenerateConfig* cfg,
+    int64_t* out_tokens,
+    int* out_num_tokens
+) KIRI_ABI_TRY {
+    if (!sess || !prompt_ids || prompt_len <= 0 || !out_tokens || !out_num_tokens) {
+        return KIRI_ERR_INVALID_ARG;
+    }
+    KiriGenerateConfig dc{};
+    kiri_generate_config_default(&dc);
+    const KiriGenerateConfig& c = cfg ? *cfg : dc;
+    const char* token_input = (c.token_input && c.token_input[0] != '\0') ? c.token_input : "input_ids";
+    const char* pos_input = (c.pos_input && c.pos_input[0] != '\0') ? c.pos_input : nullptr;
+    const char* logits_output = (c.logits_output && c.logits_output[0] != '\0') ? c.logits_output : "logits";
+    if (c.max_new_tokens < 0) return KIRI_ERR_INVALID_ARG;
 
-KIRI_RT_API int kiri_session_get_output_i64(
-    const KiriSession* sess, const char* name,
-    const int64_t** out_ptr, int64_t* out_shape, int* out_ndim
-) {
-    if (!out_ptr) return KIRI_ERR_INVALID_ARG;
-    const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_I64, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const int64_t*>(data);
-    return rc;
-}
+    if (sess->backend != nullptr) {
+        int grc = sess->backend->generate(*sess, prompt_ids, prompt_len, c, out_tokens, out_num_tokens);
+        if (grc != KIRI_ERR_UNSUPPORTED) return grc;
+    }
 
-KIRI_RT_API int kiri_session_get_output_bf16(
-    const KiriSession* sess, const char* name,
-    const uint16_t** out_ptr, int64_t* out_shape, int* out_ndim
-) {
-    if (!out_ptr) return KIRI_ERR_INVALID_ARG;
-    const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_BF16, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const uint16_t*>(data);
-    return rc;
-}
+    *out_num_tokens = 0;
+    auto tit = sess->input_name_to_idx.find(token_input);
+    auto oit = sess->output_name_to_idx.find(logits_output);
+    if (tit == sess->input_name_to_idx.end() || oit == sess->output_name_to_idx.end()) {
+        return KIRI_ERR_NOT_FOUND;
+    }
+    const size_t tok_ndim = sess->graph.tensors[tit->second].max_shape.size();
+    int64_t tok_shape[KIRI_MAX_RANK] = {};
+    for (size_t d = 0; d < tok_ndim && d < KIRI_MAX_RANK; ++d) tok_shape[d] = 1;
 
-KIRI_RT_API int kiri_session_get_output_i32(
-    const KiriSession* sess, const char* name,
-    const int32_t** out_ptr, int64_t* out_shape, int* out_ndim
-) {
-    if (!out_ptr) return KIRI_ERR_INVALID_ARG;
-    const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_I32, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const int32_t*>(data);
-    return rc;
-}
+    int64_t pos_shape[KIRI_MAX_RANK] = {};
+    int pos_ndim = 0;
+    if (pos_input) {
+        auto pit = sess->input_name_to_idx.find(pos_input);
+        if (pit == sess->input_name_to_idx.end()) return KIRI_ERR_NOT_FOUND;
+        pos_ndim = static_cast<int>(sess->graph.tensors[pit->second].max_shape.size());
+        for (int d = 0; d < pos_ndim && d < KIRI_MAX_RANK; ++d) pos_shape[d] = 1;
+    }
 
-KIRI_RT_API int kiri_session_get_output_i8(
-    const KiriSession* sess, const char* name,
-    const int8_t** out_ptr, int64_t* out_shape, int* out_ndim
-) {
-    if (!out_ptr) return KIRI_ERR_INVALID_ARG;
-    const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_I8, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const int8_t*>(data);
-    return rc;
-}
+    const kiri::TensorDesc& out_td = sess->graph.tensors[oit->second];
+    const size_t vocab = out_td.max_shape.empty() ? 1 : static_cast<size_t>(out_td.max_shape.back());
+    const uint8_t* logits_ptr = sess->arena + static_cast<size_t>(out_td.arena_offset);
 
-KIRI_RT_API int kiri_session_get_output_u8(
-    const KiriSession* sess, const char* name,
-    const uint8_t** out_ptr, int64_t* out_shape, int* out_ndim
-) {
-    if (!out_ptr) return KIRI_ERR_INVALID_ARG;
-    const uint8_t* data = nullptr;
-    int rc = get_output_impl(sess, name, KIRI_DTYPE_U8, &data, out_shape, out_ndim);
-    if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const uint8_t*>(data);
-    return rc;
-}
+    auto pick_next = [&]() -> int64_t {
+        const size_t out_nel = static_cast<size_t>(sess->runtime_shapes[oit->second].numel());
+        const size_t base = (out_nel >= vocab) ? (out_nel - vocab) : 0;
+        int64_t best_i = 0;
+        float best_v = kiri::read_act_f32(logits_ptr, out_td.dtype, base);
+        if (out_td.dtype == KIRI_DTYPE_F32) {
+            const float* lp = reinterpret_cast<const float*>(logits_ptr) + base;
+            for (size_t i = 1; i < vocab; ++i) {
+                if (lp[i] > best_v) {
+                    best_v = lp[i];
+                    best_i = static_cast<int64_t>(i);
+                }
+            }
+        } else {
+            for (size_t i = 1; i < vocab; ++i) {
+                const float v = kiri::read_act_f32(logits_ptr, out_td.dtype, base + i);
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = static_cast<int64_t>(i);
+                }
+            }
+        }
+        return best_i;
+    };
+
+    auto is_stop = [&](int64_t tok) -> bool {
+        for (int32_t s = 0; s < c.num_stop_ids; ++s) {
+            if (c.stop_ids[s] == tok) return true;
+        }
+        return false;
+    };
+
+    int rc = KIRI_OK;
+    for (int i = 0; i < prompt_len; ++i) {
+        int64_t tid = prompt_ids[i];
+        rc = kiri_session_set_input(sess, token_input, &tid, KIRI_DTYPE_I64, tok_shape, static_cast<int>(tok_ndim));
+        if (rc != KIRI_OK) return rc;
+        if (pos_input) {
+            int64_t pval = static_cast<int64_t>(i);
+            rc = kiri_session_set_input(sess, pos_input, &pval, KIRI_DTYPE_I64, pos_shape, pos_ndim);
+            if (rc != KIRI_OK) return rc;
+        }
+        rc = kiri_session_run(sess);
+        if (rc != KIRI_OK) return rc;
+    }
+
+    int produced = 0;
+    int64_t cur_pos = static_cast<int64_t>(prompt_len);
+    for (int32_t step = 0; step < c.max_new_tokens; ++step) {
+        int64_t next_tok = pick_next();
+        out_tokens[produced++] = next_tok;
+        if (is_stop(next_tok)) break;
+        if (step + 1 >= c.max_new_tokens) break;
+
+        rc = kiri_session_set_input(sess, token_input, &next_tok, KIRI_DTYPE_I64, tok_shape, static_cast<int>(tok_ndim));
+        if (rc != KIRI_OK) return rc;
+        if (pos_input) {
+            rc = kiri_session_set_input(sess, pos_input, &cur_pos, KIRI_DTYPE_I64, pos_shape, pos_ndim);
+            if (rc != KIRI_OK) return rc;
+        }
+        rc = kiri_session_run(sess);
+        if (rc != KIRI_OK) return rc;
+        cur_pos++;
+    }
+    *out_num_tokens = produced;
+    return KIRI_OK;
+} KIRI_CATCH_SESSION
 
 KIRI_RT_API const char* kiri_session_last_error(const KiriSession* sess) {
     if (!sess) return kiri::g_last_load_error;
