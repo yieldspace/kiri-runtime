@@ -1,0 +1,264 @@
+# kiri-runtime
+
+[English](README.md) | **日本語**
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
+[![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
+[![Runtime Heap Allocs: 0](https://img.shields.io/badge/run()%20Heap%20Allocs-0-brightgreen.svg)](#なぜ-kiri-runtime-なのか)
+
+**KIRI**（**K**eep **I**nvariant **R**otated **I**ntervention）— **KIRI ファミリー量子化モデル** 向けの軽量・ゼロアロケーション推論ランタイムです。**C/C++20**・**Rust**・**Python**・**Web ブラウザ（Core WebGPU / 526 KB 0-import WASM32+SIMD128）** で一貫して動作します。
+
+> **ライブブラウザプレイグラウンド（GitHub Pages）**: [`site/`](site/index.html)（[`.github/workflows/pages.yml`](.github/workflows/pages.yml) で自動デプロイ）から、**Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで体験できます。
+> ```bash
+> python3 -m http.server 8000
+> # http://127.0.0.1:8000/site/ をブラウザで開く
+> ```
+
+---
+
+## なぜ `kiri-runtime` なのか？
+
+従来の推論基盤は、数 GB のフレームワーク依存や推論ごとの動的メモリ確保、ブラウザ固有の WebGPU 拡張機能に依存しがちです。**`kiri-runtime`** はその逆のアプローチを取ります。
+
+- **推論中のヒープ確保ゼロ（`run_alloc_count == 0`）**: モデル読み込み時にテンソル生存期間を解析し、単一のアライン済み静的アクティベーションアリーナ（FP32 / FP16）を計画・確保します。動的シーケンス長やステートフルな KV キャッシュを扱う推論でも、`run()` 中の `malloc`・GC 停止・GPU バッファ再確保は一切発生しません。
+- **526 KB 自立型 WASM（ホストインポート 0）＋ Core WebGPU**: オプション拡張不要の Core WGSL（`requiredFeatures: []`、150k+ 語彙 LLM 向け 3D ワークグループ分割対応）でブラウザ GPU ネイティブに実行し、WebGPU 非対応環境では C++20 コアから直接コンパイルされた **526 KB** の単一 `WASM32+SIMD128` バイナリへ自動フォールバックします。外部 JS 依存ゼロ・ホストインポートゼロ・サーバー送信 0 バイトです。
+- **単一バンドルでマルチファンクション＆マルチモーダル対応**: 1 組の `kiri_graph.json`（Multi-Function Graph IR v2）＋ ゼロコピー `model.safetensors`（共有重みの自動重複排除対応）で、自己回帰 LLM・ストリーミング音声認識（ASR）・ニューラル TTS・Vision まで一貫実行できます。関数単位で最適バックエンド（例：重い Encoder は WebGPU、低遅延 Decoder は WASM）へ自動配置します。
+- **フレームワーク非依存の 4 言語バインディング**: 単一の C++20 コアを、安定した C11 ABI（`include/kiri_runtime.h`）・安全な Rust クレート（`bindings/rust`）・**NumPy のみで動く軽量 Python パッケージ**（`bindings/python`、PyTorch 不要）・ゼロ依存ブラウザ ES モジュール（`bindings/web`）から利用でき、全ターゲットで一貫した推論結果を得られます。
+- **再現可能なビルドと独立性**: リポジトリ内の WASM バイナリはソースからビット完全一致で再ビルド可能（`bindings/web/scripts/build_wasm.py`）で、非公開パッケージへの依存はありません。
+
+---
+
+## ブラウザ実機ベンチマーク
+
+Chrome 実機（Apple Silicon M4、Core WebGPU + 0-import WASM、サーバー通信ゼロ）での測定結果です。
+
+| ワークロード | モデルバンドル | バックエンド構成 | 実行速度 | Static Arena | `run()` ヒープ確保 |
+|---|---|---|---|---:|---:|
+| **自己回帰 LLM** | **Qwen3-0.6B**（151,936 語彙・Thinking モード・[HF バンドル](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)） | Core WebGPU（`878 ops`） | **~12 tok/s**（309 MB バンドル） | `28.0 MB` | **`0`** |
+| **ストリーミング音声認識** | **Haas-ja v1.5**（日本語＆日英コードスイッチング） | ハイブリッド WebGPU Encoder + WASM Decoder | **RTF 0.360×**（2.78× リアルタイム超え・415 ms/チャンク） | `47.1 MB` | **`0`** |
+
+---
+
+## 対応バックエンドと動作要件
+
+| ターゲット | バックエンド | 動作要件 |
+|---|---|---|
+| **C / C++20** | SIMD（Apple NEON, x86-64 AVX2/FMA/F16C）＋ Apple Accelerate / OpenBLAS, CUDA, Metal | CMake ≥ 3.18, C++20 コンパイラ（Clang / GCC / MSVC） |
+| **Rust** | C++20 静的アリーナコアの安全ラッパー（`kiri-runtime` + `kiri-runtime-sys`） | Rust ツールチェーン（`cargo`）, CMake または C++20 コンパイラ |
+| **Python** | `ctypes` 経由のネイティブ C ABI（任意で PyTorch CUDA / Metal カーネル＆Graph IR エクスポーター） | Python ≥ 3.10, NumPy ≥ 1.24（任意 `[torch]`: PyTorch ≥ 2.2, `safetensors` ≥ 0.4） |
+| **Web（ブラウザ）** | Core WGSL WebGPU ＋ 526 KB 自立型 `WASM32+SIMD128` 自動フォールバック | WebGPU および／または WASM SIMD128 対応モダンブラウザ（Chrome, Edge, Safari, Firefox） |
+
+---
+
+## インストール & クイックスタート
+
+### C / C++
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+```c
+#include "kiri_runtime.h"
+#include <stddef.h>
+#include <stdio.h>
+
+int main(void) {
+    KiriSession* sess = kiri_session_load("model/kiri_graph.json", "model/model.safetensors");
+    if (!sess) return 1;
+
+    static const float input_data[4] = {0.5f, -0.25f, 1.0f, -0.75f};
+    const int64_t shape[] = {1, 4};
+    if (kiri_session_set_input_f32(sess, "x", input_data, shape, 2) != KIRI_OK) {
+        kiri_session_free(sess);
+        return 1;
+    }
+    if (kiri_session_run(sess) != KIRI_OK) {  // 推論中のヒープ確保 0
+        kiri_session_free(sess);
+        return 1;
+    }
+
+    const float* out_ptr = NULL;
+    int64_t out_shape[KIRI_MAX_RANK];
+    int out_ndim = 0;
+    if (kiri_session_get_output_f32(sess, "y", &out_ptr, out_shape, &out_ndim) == KIRI_OK) {
+        printf("output[0] = %.6f\n", out_ptr[0]);
+    }
+
+    kiri_session_free(sess);
+    return 0;
+}
+```
+
+### Rust
+
+リポジトリルートからワークスペーステストを実行、または `kiri-runtime` を依存関係として追加できます。
+
+```bash
+cargo test --workspace
+```
+
+```rust
+use kiri_runtime::Session;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut sess = Session::load("model/kiri_graph.json", "model/model.safetensors")?;
+    let input_data = vec![0.5f32, -0.25, 1.0, -0.75];
+    sess.set_input_f32("x", &input_data, &[1, 4])?;
+    sess.run()?;
+
+    let (output, shape) = sess.output_f32("y")?;
+    println!("output shape={:?}, len={}", shape, output.len());
+    Ok(())
+}
+```
+
+低レベルカーネル関数やステート制御（`reset_state`, `output_i64`）も `kiri_runtime` クレートからエクスポートされています。
+
+### Python
+
+軽量ランタイムをインストールします（**NumPy のみ**・PyTorch 不要）：
+
+```bash
+pip install ./bindings/python
+```
+
+```python
+import kiri_runtime as kr
+
+# 単一関数 Graph IR v1 セッション
+with kr.NativeSession.load("model/kiri_graph.json", "model/model.safetensors") as sess:
+    outputs = sess.run({"x": input_np})
+    print(sess.arena_stats())
+
+# マルチファンクション Graph IR v2 バンドル（LLM・ストリーミング ASR・TTS）
+with kr.BundleSession.load("bundle/kiri_graph.json") as bundle:
+    result = bundle.run_pipeline({"input_ids": prompt_ids}, max_tokens=128)
+```
+
+PyTorch チェックポイント読み込み、GPU カーネル（CUDA / Metal）、Graph IR エクスポートを利用する場合は `[torch]` オプション付きでインストールします：
+
+```bash
+pip install "./bindings/python[torch]"
+```
+
+```python
+import kiri_runtime as kr
+
+model = kr.load("path/to/checkpoint", device="cpu", model_fn=build_model)
+kr.export_kiri_graph(model, (example_input,), out_dir="exported")
+```
+
+### Web（ブラウザ WebGPU & WASM32+SIMD128）
+
+`@yieldspace/kiri-runtime`（`bindings/web`）は標準 Web API（`fetch`, `WebAssembly`, `navigator.gpu`）のみで動作する純ブラウザ ES モジュールパッケージです。
+
+```js
+import { KiriBundleSession, KiriWebSession } from "@yieldspace/kiri-runtime";
+
+// マルチファンクション Graph IR v2 バンドル（Qwen3-0.6B やストリーミング ASR など）
+const bundle = await KiriBundleSession.load(
+  "model/kiri_graph.json",
+  "model/model.safetensors",
+  { backend: "auto" } // Core WebGPU（非対応時は 526 KB WASM へ自動フォールバック）
+);
+await bundle.runPipeline(
+  { input_ids: { data: BigInt64Array.from(promptIds, BigInt), shape: [1, promptIds.length] } },
+  { maxTokens: 160, onToken: (id, stats) => console.log(id, `${stats.tokPerSec.toFixed(1)} tok/s`) }
+);
+bundle.destroy();
+
+// 単一関数 Graph IR v1 セッション
+const graphJson = await (await fetch("model/kiri_graph.json")).json();
+const weightsBuf = await (await fetch("model/model.safetensors")).arrayBuffer();
+const session = await KiriWebSession.load(graphJson, weightsBuf, { backend: "auto" });
+session.setInput("x", inputFloat32Array, [1, 16, 1024]);
+await session.run();
+const output = await session.getOutput("y");
+session.destroy();
+```
+
+C++20 コアから WASM バイナリを再ビルドする場合（`wasm32` ターゲット対応 Clang が必要）や、ブラウザ検証スイートを開く場合：
+
+```bash
+python3 bindings/web/scripts/build_wasm.py
+python3 -m http.server 8080
+# http://127.0.0.1:8080/bindings/web/tests/browser_test.html をブラウザで開く
+```
+
+---
+
+## サンプル（Examples）
+
+### Qwen3-0.6B ローカルチャット（`yieldspace/qwen3-0.6b-kiri`）
+
+28 層・151,936 語彙の **Qwen3-0.6B** バンドル（309 MB・**PyTorch 不要**）をトークン逐次ストリーミング・推論中ヒープ確保 0 で実行できます（詳細: [`examples/qwen3/`](examples/qwen3/)）。
+
+```bash
+pip install ./bindings/python   # NumPy のみで動作（任意で `pip install tokenizers` を入れるとトークン化が高速化）
+
+# 初回実行時に yieldspace/qwen3-0.6b-kiri（約 309 MB）を自動ダウンロード＆キャッシュ
+python3 examples/qwen3/run_qwen3.py --no-think --prompt "Which is larger: 9.11 or 9.9? Explain concisely."
+
+# Thinking モード（<think>...</think>）や対話チャットモード
+python3 examples/qwen3/run_qwen3.py --prompt "Write a concise Rust dot product function."
+python3 examples/qwen3/run_qwen3.py --interactive
+```
+
+同じ Hugging Face バンドルを **Web ブラウザ（Core WebGPU / 526 KB WASM）** から直接動かすこともできます：
+
+```bash
+python3 -m http.server 8000
+# http://127.0.0.1:8000/site/#demo を開いて「Load Model」をクリック
+```
+
+### クロス言語最小一致サンプル（Python / C11 / Rust）
+
+モデルダウンロード不要のオフライン一致確認サンプル（CI でも自動検証）：
+
+```bash
+python3 examples/generate_tiny_model.py
+python3 examples/python/run_tiny.py
+cc -std=c11 -O2 -Iinclude examples/c/run_tiny.c -Lbuild -lkiri_runtime -Wl,-rpath,"$(pwd)/build" -o /tmp/run_tiny_c && /tmp/run_tiny_c examples/tiny_model
+cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_tiny -- examples/tiny_model
+```
+
+## モデルファイル構成
+
+セッションは以下の 2 ファイルを読み込みます：
+
+- **`model.safetensors`**: KIRI ファミリーモデルの標準 `safetensors` 重みファイル
+- **`kiri_graph.json`**: モデルの入出力・パイプライン設定・実行グラフを記述した JSON マニフェスト（v1 単一関数 / v2 マルチファンクション）
+
+`kiri_runtime.load()` による PyTorch チェックポイント読み込み時は、`kiri_structure.json` と `model.safetensors` を含むディレクトリを指定します。
+
+## テストの実行
+
+```bash
+# C / C++
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure
+
+# Rust
+cargo test --workspace
+
+# Python（PyTorch なしの軽量テスト + PyTorch ありテスト + v2 バンドルテスト）
+PYTHONPATH=bindings/python python3 bindings/python/tests/test_no_torch.py
+PYTHONPATH=bindings/python python3 bindings/python/tests/test_python_runtime.py
+PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle_v2.py
+
+# Web ブラウザ（http://127.0.0.1:8080/bindings/web/tests/browser_test.html を開く）
+python3 -m http.server 8080
+```
+
+## コントリビュート & セキュリティ
+
+- 開発手順やプルリクエストのガイドラインは [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
+- 脆弱性の報告手順や信頼できないモデルファイル取り扱い時の注意点は [SECURITY.md](SECURITY.md) を参照してください。
+- リリースノートは [CHANGELOG.md](CHANGELOG.md) を参照してください。
+
+## ライセンス
+
+Apache License, Version 2.0 の下でライセンスされています。詳細は [LICENSE](LICENSE) を参照してください。

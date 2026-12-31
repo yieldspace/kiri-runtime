@@ -1,5 +1,7 @@
 # kiri-runtime
 
+**English** | [日本語](README_JA.md)
+
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![WASM: 526 KB · 0 Imports](https://img.shields.io/badge/WASM32%2BSIMD128-526%20KB%20%C2%B7%200%20Imports-emerald.svg)](bindings/web/dist/kiri_runtime.wasm)
 [![WebGPU: Core WGSL](https://img.shields.io/badge/WebGPU-Core%20WGSL%20(No%20Extensions)-38bdf8.svg)](bindings/web/src/kernels.wgsl)
