@@ -191,24 +191,38 @@ python3 -m http.server 8080
 
 ## Examples
 
-Self-contained runnable examples are available in [`examples/`](examples/):
+### Qwen3-0.6B Local Chat (`yieldspace/qwen3-0.6b-kiri`)
+
+Run a real 28-layer, 151,936-vocab **Qwen3-0.6B** bundle (309 MB, **no PyTorch required**) with token-by-token streaming and zero runtime heap allocations — see [`examples/qwen3/`](examples/qwen3/):
 
 ```bash
-# 1. Generate a deterministic tiny 2-layer MLP (pure NumPy, no PyTorch required)
-python3 examples/generate_tiny_model.py
+pip install ./bindings/python   # NumPy only (optional: `pip install tokenizers` for faster tokenization)
 
-# 2. Run in Python (NumPy only)
-python3 examples/python/run_tiny.py
+# Auto-downloads yieldspace/qwen3-0.6b-kiri on first run (~309 MB)
+python3 examples/qwen3/run_qwen3.py --no-think --prompt "Which is larger: 9.11 or 9.9? Explain concisely."
 
-# 3. Run in C11 (after building libkiri_runtime with CMake)
-cc -std=c11 -O2 -Iinclude examples/c/run_tiny.c -Lbuild -lkiri_runtime -Wl,-rpath,"$(pwd)/build" -o /tmp/run_tiny_c
-/tmp/run_tiny_c examples/tiny_model
-
-# 4. Run in Rust
-cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_tiny
+# Enable Thinking Mode (<think>...</think>) or start interactive chat
+python3 examples/qwen3/run_qwen3.py --prompt "Write a concise Rust dot product function."
+python3 examples/qwen3/run_qwen3.py --interactive
 ```
 
-All three bindings execute the same static-arena Graph IR model and produce identical outputs.
+Or run the exact same Hugging Face bundle in your **Web browser (Core WebGPU / 526 KB WASM)** from [`site/`](site/index.html):
+
+```bash
+python3 -m http.server 8000
+# Open http://127.0.0.1:8000/site/#demo and click "Load Model"
+```
+
+### Cross-Language Tiny Parity Example (Python, C11, Rust)
+
+For a zero-download offline parity check across all native bindings (also verified in CI):
+
+```bash
+python3 examples/generate_tiny_model.py
+python3 examples/python/run_tiny.py
+cc -std=c11 -O2 -Iinclude examples/c/run_tiny.c -Lbuild -lkiri_runtime -Wl,-rpath,"$(pwd)/build" -o /tmp/run_tiny_c && /tmp/run_tiny_c examples/tiny_model
+cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_tiny -- examples/tiny_model
+```
 
 ## Model Files
 
