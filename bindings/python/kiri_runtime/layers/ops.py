@@ -15,7 +15,7 @@ import torch.nn as nn
 
 def _linear(x: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor]) -> torch.Tensor:
     # Multi-row F.linear can silently drop the bias on virtualized MPS
-    # (pytorch/pytorch#212046). Use addmm to keep a single rounding step.
+    # (pytorch/pytorch#212046). Use the explicit bias operand of addmm.
     if bias is not None and x.device.type == "mps" and x.ndim >= 2:
         out = torch.addmm(bias, x.flatten(0, -2), weight.t())
         return out.reshape(x.shape[:-1] + (weight.size(0),))
