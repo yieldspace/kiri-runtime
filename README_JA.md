@@ -10,7 +10,7 @@
 
 **KIRI**（**K**eep **I**nvariant **R**otated **I**ntervention）— **KIRI ファミリー量子化モデル** 向けの軽量・ゼロアロケーション推論ランタイムです。**C/C++20**・**Rust**・**Python**・**Web ブラウザ（Core WebGPU / 526 KB 0-import WASM32+SIMD128）** で一貫して動作します。
 
-> **ライブブラウザプレイグラウンド**: **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** から、**Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで今すぐ体験できます（[`site/`](site/index.html) を [`.github/workflows/pages.yml`](.github/workflows/pages.yml) で自動デプロイ）。ローカルでプレビューする場合：
+> **ライブブラウザプレイグラウンド**: **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** から、**Qwen3-0.6B**（Thinking モード `/think` ↔ `/no_think`、リアルタイムテレメトリ HUD、WebGPU ↔ WASM 切替、Cache API オフライン対応）を 100% ブラウザローカルで今すぐ体験できます。ローカルでプレビューする場合：
 > ```bash
 > python3 -m http.server 8000
 > # http://127.0.0.1:8000/site/ をブラウザで開く

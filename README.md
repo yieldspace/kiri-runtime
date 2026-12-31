@@ -10,7 +10,7 @@
 
 **KIRI** (**K**eep **I**nvariant **R**otated **I**ntervention) — the standalone, zero-allocation inference runtime for **KIRI-family quantized models**, running seamlessly across **C/C++20**, **Rust**, **Python**, and **Web browsers (Core WebGPU & 526 KB zero-import WASM32+SIMD128)**.
 
-> **Live Browser Playground**: Try **Qwen3-0.6B** (Thinking Mode `/think` ↔ `/no_think`, live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support) 100% locally in your browser at **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)** (auto-deployed from [`site/`](site/index.html) via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)). To preview locally:
+> **Live Browser Playground**: Try **Qwen3-0.6B** (Thinking Mode `/think` ↔ `/no_think`, live telemetry HUD, WebGPU ↔ WASM switching, and offline Cache API support) 100% locally in your browser at **[https://yieldspace.github.io/kiri-runtime/](https://yieldspace.github.io/kiri-runtime/)**. To preview locally:
 > ```bash
 > python3 -m http.server 8000
 > # Open http://127.0.0.1:8000/site/
