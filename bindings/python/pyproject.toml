@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "kiri-runtime"
 version = "0.1.0"
 description = "Lightweight inference runtime for quantized neural networks with fused CPU/CUDA/Metal/WASM/WebGPU kernels and static-arena graph execution."
-readme = "../../README.md"
+readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
