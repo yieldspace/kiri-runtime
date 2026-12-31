@@ -18,24 +18,55 @@ import { loadKiriWebGPU } from "./webgpu_runtime.mjs";
 const WEBGPU_SUPPORTED_OPS = new Set([
   "layer_norm",
   "rms_norm",
+  "batch_norm",
+  "group_norm",
   "silu",
   "gelu",
   "relu",
+  "neg",
+  "exp",
+  "log",
+  "sqrt",
+  "tanh",
+  "sigmoid",
   "scale",
+  "pow",
+  "glu",
+  "softmax",
+  "log_softmax",
   "add",
-  "residual_add",
+  "sub",
   "mul",
+  "div",
+  "residual_add",
+  "where",
   "cast",
   "reshape",
   "transpose",
   "permute",
+  "concat",
+  "slice",
+  "gather",
+  "rel_shift",
+  "embedding",
+  "reduce_sum",
+  "reduce_mean",
+  "argmax",
+  "kv_cache_update",
   "matmul",
   "sdpa",
   "conv1d",
+  "conv_transpose1d",
   "conv2d",
+  "avg_pool1d",
+  "max_pool1d",
+  "avg_pool2d",
+  "max_pool2d",
   "rope",
   "linear",
+  "licm_linear",
   "shared_basis_linear",
+  "affine_bypass_ffn",
   "shared_fwht",
   "fwht_block",
   "e8_linear",
@@ -341,6 +372,74 @@ function broadcastShapes(sa, sb) {
   return out;
 }
 
+function compute4dBroadcast(sa, sb) {
+  const out = broadcastShapes(sa, sb);
+  if (out.length > 4) {
+    throw new Error(`Broadcast rank ${out.length} exceeds 4D limit for WebGPU`);
+  }
+  const pad = 4 - out.length;
+  const outD = [1, 1, 1, 1];
+  for (let i = 0; i < out.length; i++) outD[pad + i] = out[i];
+
+  const makeStrides = (s) => {
+    const strides = [0, 0, 0, 0];
+    let st = 1;
+    for (let i = s.length - 1; i >= 0; i--) {
+      const dstIdx = 4 - s.length + i;
+      strides[dstIdx] = s[i] === 1 ? 0 : st;
+      st *= s[i];
+    }
+    return strides;
+  };
+  return { out, outD, aS: makeStrides(sa), bS: makeStrides(sb) };
+}
+
+function compute4dBroadcast3(sc, sa, sb) {
+  const out = broadcastShapes(broadcastShapes(sc, sa), sb);
+  if (out.length > 4) {
+    throw new Error(`Broadcast3 rank ${out.length} exceeds 4D limit for WebGPU`);
+  }
+  const pad = 4 - out.length;
+  const outD = [1, 1, 1, 1];
+  for (let i = 0; i < out.length; i++) outD[pad + i] = out[i];
+
+  const makeStrides = (s) => {
+    const strides = [0, 0, 0, 0];
+    let st = 1;
+    for (let i = s.length - 1; i >= 0; i--) {
+      const dstIdx = 4 - s.length + i;
+      strides[dstIdx] = s[i] === 1 ? 0 : st;
+      st *= s[i];
+    }
+    return strides;
+  };
+  return { out, outD, cS: makeStrides(sc), aS: makeStrides(sa), bS: makeStrides(sb) };
+}
+
+function normalizeAxis(ax, rank) {
+  let a = Number(ax);
+  if (a < 0) a += rank;
+  if (a < 0 || a >= rank) {
+    throw new Error(`Axis ${ax} out of bounds for rank ${rank}`);
+  }
+  return a;
+}
+
+function split2DGrid(totalCount, maxX = 32768) {
+  const n = Math.max(1, totalCount);
+  if (n <= maxX) return { gx: n, gy: 1, strideX: n };
+  const gy = ceilDiv(n, maxX);
+  return { gx: maxX, gy, strideX: maxX };
+}
+
+function dtypeCode(dt) {
+  if (dt === "F32") return 0;
+  if (dt === "F16") return 1;
+  if (dt === "I32") return 2;
+  if (dt === "I64") return 3;
+  return 0;
+}
+
 /**
  * Zero-copy Safetensors binary parser.
  * Produces `Uint8Array` and `DataView` views directly over `safetensorsBuffer` with zero weight copies.
@@ -416,14 +515,14 @@ export function parseSafetensors(safetensorsBuffer) {
 /**
  * Compute concrete output shape for an op given concrete input shapes.
  */
-function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symBindings = null) {
+function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symBindings = null, existingOutShape = null) {
   const in0 = inputShapes[0];
   const prefix = in0.slice(0, -1);
 
-  if (op === "e8_linear" || op === "w4_linear" || op === "w8_linear" || op === "linear") {
+  if (op === "e8_linear" || op === "w4_linear" || op === "w8_linear" || op === "linear" || op === "licm_linear") {
     let outF = attrs.out_features;
     if (!outF) {
-      const wKey = weights.codes || weights.qweight || weights.qweight_packed || weights.weight;
+      const wKey = weights.codes || weights.weight_codes || weights.qweight || weights.qweight_packed || weights.weight;
       const w = wKey ? weightTensors.get(wKey) : null;
       if (w && w.shape.length >= 1) outF = w.shape[0];
     }
@@ -433,18 +532,119 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
   if (op === "shared_basis_linear") {
     let outF = attrs.out_features;
     if (!outF) {
-      const cKey = weights.coeff_weight || weights.coeff || weights.u_weight || weights.U;
-      const w = cKey ? weightTensors.get(cKey) : null;
+      const isCol = String(attrs.mode || "row").toLowerCase() === "col";
+      const secondKey = isCol
+        ? (weights.basis || weights.U || weights.u || weights.basis_u || weights.u_weight)
+        : (weights.coeff_weight || weights.coeff || weights.C || weights.c || weights.coeffs || weights.u_weight || weights.U);
+      const w = secondKey ? weightTensors.get(secondKey) : null;
       if (w && w.shape.length >= 1) outF = w.shape[0];
     }
     if (!outF) throw new Error(`Cannot infer out_features for op '${op}'`);
     return [...prefix, Number(outF)];
   }
-  if (op === "add" || op === "residual_add" || op === "mul") {
+  if (op === "affine_bypass_ffn") {
+    let outF = attrs.out_features;
+    if (!outF) {
+      const k =
+        weights.bypass_b ||
+        weights.bypass_weight ||
+        weights.w2 ||
+        weights.down_weight ||
+        weights.fc2_weight ||
+        weights.inner_w2 ||
+        weights.bypass_bias;
+      const w = k ? weightTensors.get(k) : null;
+      if (w && w.shape.length >= 1) outF = w.shape[0];
+      else outF = in0[in0.length - 1];
+    }
+    return [...prefix, Number(outF)];
+  }
+  if (op === "glu") {
+    const ax = normalizeAxis(attrs.axis ?? attrs.dim ?? -1, in0.length);
+    const out = in0.slice();
+    out[ax] = Math.floor(in0[ax] / 2);
+    return out;
+  }
+  if (op === "rel_shift") {
+    const T = in0[in0.length - 2];
+    const outLen = attrs.out_len !== undefined ? Number(attrs.out_len) : T;
+    return [...in0.slice(0, -1), outLen];
+  }
+  if (op === "add" || op === "sub" || op === "residual_add" || op === "mul" || op === "div") {
     if (inputShapes.length >= 2 && inputShapes[1]) {
       return broadcastShapes(in0, inputShapes[1]);
     }
     return in0.slice();
+  }
+  if (op === "pow") {
+    if (inputShapes.length >= 2 && inputShapes[1]) {
+      return broadcastShapes(in0, inputShapes[1]);
+    }
+    return in0.slice();
+  }
+  if (op === "where") {
+    return broadcastShapes(broadcastShapes(in0, inputShapes[1]), inputShapes[2]);
+  }
+  if (op === "concat") {
+    const ax = normalizeAxis(attrs.axis ?? attrs.dim ?? -1, in0.length);
+    let sum = 0;
+    for (const s of inputShapes) sum += s[ax];
+    const out = in0.slice();
+    out[ax] = sum;
+    return out;
+  }
+  if (op === "slice") {
+    const ax = normalizeAxis(attrs.axis ?? attrs.dim ?? -1, in0.length);
+    const dim = in0[ax];
+    let st = Number(attrs.start ?? 0);
+    let en = attrs.end === undefined || attrs.end === null ? dim : Number(attrs.end);
+    if (st < 0) st += dim;
+    if (en < 0) en += dim;
+    st = Math.max(0, Math.min(dim, st));
+    en = Math.max(st, Math.min(dim, en));
+    const out = in0.slice();
+    out[ax] = en - st;
+    return out;
+  }
+  if (op === "gather") {
+    const ax = normalizeAxis(attrs.axis ?? attrs.dim ?? 0, in0.length);
+    const idxShape = inputShapes[1] || (weights.indices ? weightTensors.get(weights.indices)?.shape : null);
+    if (!idxShape) throw new Error("gather requires indices input or weight");
+    const mode = String(attrs.mode || "").toLowerCase();
+    const torchMode =
+      mode === "torch" ||
+      (mode === "" &&
+        in0.length > 1 &&
+        idxShape.length === in0.length &&
+        existingOutShape &&
+        existingOutShape.length === in0.length);
+    if (torchMode) return idxShape.slice();
+    return [...in0.slice(0, ax), ...idxShape, ...in0.slice(ax + 1)];
+  }
+  if (op === "embedding") {
+    const w = weights.weight ? weightTensors.get(weights.weight) : null;
+    if (!w || w.shape.length !== 2) throw new Error("embedding requires 2D weight [V, D]");
+    return [...in0, w.shape[1]];
+  }
+  if (op === "reduce_sum" || op === "reduce_mean" || op === "argmax") {
+    const ax = normalizeAxis(attrs.axis ?? attrs.dim ?? -1, in0.length);
+    const keepdim = Boolean(attrs.keepdim ?? attrs.keepdims ?? false);
+    if (keepdim) {
+      const out = in0.slice();
+      out[ax] = 1;
+      return out;
+    }
+    if (in0.length === 1) {
+      return existingOutShape && existingOutShape.length === 0 ? [] : [1];
+    }
+    return in0.filter((_, i) => i !== ax);
+  }
+  if (op === "kv_cache_update") {
+    const ax = normalizeAxis(attrs.axis ?? 2, in0.length);
+    const maxLen = Number(attrs.max_len ?? (existingOutShape ? existingOutShape[ax] : in0[ax]));
+    const out = in0.slice();
+    out[ax] = maxLen;
+    return out;
   }
   if (op === "matmul") {
     const in1 = inputShapes[1];
@@ -468,14 +668,56 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
     if (!wEntry || wEntry.shape.length !== 3) {
       throw new Error("conv1d requires 3D weight [C_out, C_in/groups, K_w]");
     }
-    const [N, , Lin] = in0;
     const Cout = wEntry.shape[0];
     const Kw = wEntry.shape[2];
     const stride = Number(attrs.stride ?? 1);
     const pad = Number(attrs.padding ?? 0);
     const dil = Number(attrs.dilation ?? 1);
+    const Lin = in0[in0.length - 1];
     const Lout = Math.floor((Lin + 2 * pad - dil * (Kw - 1) - 1) / stride) + 1;
-    return [N, Cout, Lout];
+    return in0.length === 3 ? [in0[0], Cout, Lout] : [Cout, Lout];
+  }
+  if (op === "conv_transpose1d") {
+    const wKey = weights.weight;
+    const wEntry = wKey ? weightTensors.get(wKey) : null;
+    if (!wEntry || wEntry.shape.length !== 3) {
+      throw new Error("conv_transpose1d requires 3D weight [C_in, C_out/groups, K_w]");
+    }
+    const groups = Number(attrs.groups ?? 1);
+    const Cout = wEntry.shape[1] * groups;
+    const Kw = wEntry.shape[2];
+    const stride = Number(attrs.stride ?? 1);
+    const pad = Number(attrs.padding ?? 0);
+    const outPad = Number(attrs.output_padding ?? 0);
+    const dil = Number(attrs.dilation ?? 1);
+    const Lin = in0[in0.length - 1];
+    const Lout = (Lin - 1) * stride - 2 * pad + dil * (Kw - 1) + outPad + 1;
+    return in0.length === 3 ? [in0[0], Cout, Lout] : [Cout, Lout];
+  }
+  if (op === "avg_pool1d" || op === "max_pool1d") {
+    const Kw = Number(attrs.kernel_size ?? attrs.kernel_w ?? 1);
+    const stride = Number(attrs.stride ?? attrs.stride_w ?? Kw);
+    const pad = Number(attrs.padding ?? attrs.padding_w ?? attrs.pad_w ?? 0);
+    const Lin = in0[in0.length - 1];
+    const Lout = Math.floor((Lin + 2 * pad - Kw) / stride) + 1;
+    return in0.length === 3 ? [in0[0], in0[1], Lout] : [in0[0], Lout];
+  }
+  if (op === "avg_pool2d" || op === "max_pool2d") {
+    let [Kh, Kw] = normalizePair(attrs.kernel_size, 1);
+    if (attrs.kernel_h !== undefined) Kh = Number(attrs.kernel_h);
+    if (attrs.kernel_w !== undefined) Kw = Number(attrs.kernel_w);
+    let [sH, sW] = attrs.stride !== undefined ? normalizePair(attrs.stride, Kh) : [Kh, Kw];
+    if (attrs.stride_h !== undefined) sH = Number(attrs.stride_h);
+    if (attrs.stride_w !== undefined) sW = Number(attrs.stride_w);
+    let [pH, pW] = normalizePair(attrs.padding, 0);
+    if (attrs.pad_h !== undefined) pH = Number(attrs.pad_h);
+    if (attrs.pad_w !== undefined) pW = Number(attrs.pad_w);
+    if (attrs.padding_h !== undefined) pH = Number(attrs.padding_h);
+    if (attrs.padding_w !== undefined) pW = Number(attrs.padding_w);
+    const [N, C, Hin, Win] = in0;
+    const Hout = Math.floor((Hin + 2 * pH - Kh) / sH) + 1;
+    const Wout = Math.floor((Win + 2 * pW - Kw) / sW) + 1;
+    return [N, C, Hout, Wout];
   }
   if (op === "conv2d") {
     const wKey = weights.weight;
@@ -487,9 +729,15 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
     const Cout = wEntry.shape[0];
     const Kh = wEntry.shape[2];
     const Kw = wEntry.shape[3];
-    const [sH, sW] = normalizePair(attrs.stride, 1);
-    const [pH, pW] = normalizePair(attrs.padding, 0);
-    const [dH, dW] = normalizePair(attrs.dilation, 1);
+    let [sH, sW] = normalizePair(attrs.stride, 1);
+    if (attrs.stride_h !== undefined) sH = Number(attrs.stride_h);
+    if (attrs.stride_w !== undefined) sW = Number(attrs.stride_w);
+    let [pH, pW] = normalizePair(attrs.padding, 0);
+    if (attrs.pad_h !== undefined) pH = Number(attrs.pad_h);
+    if (attrs.pad_w !== undefined) pW = Number(attrs.pad_w);
+    let [dH, dW] = normalizePair(attrs.dilation, 1);
+    if (attrs.dil_h !== undefined) dH = Number(attrs.dil_h);
+    if (attrs.dil_w !== undefined) dW = Number(attrs.dil_w);
     const Hout = Math.floor((Hin + 2 * pH - dH * (Kh - 1) - 1) / sH) + 1;
     const Wout = Math.floor((Win + 2 * pW - dW * (Kw - 1) - 1) / sW) + 1;
     return [N, Cout, Hout, Wout];
@@ -699,6 +947,40 @@ function normalizeGraph(graphInput, weightTensors) {
       "dims",
       "dim0",
       "dim1",
+      "axis",
+      "dim",
+      "start",
+      "end",
+      "out_len",
+      "mode",
+      "residual",
+      "activation",
+      "num_groups",
+      "output_padding",
+      "exponent",
+      "exp",
+      "kernel_size",
+      "kernel_h",
+      "kernel_w",
+      "stride_h",
+      "stride_w",
+      "pad_h",
+      "pad_w",
+      "padding_h",
+      "padding_w",
+      "dil_h",
+      "dil_w",
+      "count_include_pad",
+      "keepdim",
+      "keepdims",
+      "slot",
+      "max_len",
+      "ring",
+      "fwht_block_size",
+      "n_head",
+      "lrq_group_size",
+      "lrq_u_group_size",
+      "lrq_v_group_size",
     ]) {
       if (node[key] !== undefined && attrs[key] === undefined) {
         attrs[key] = node[key];
@@ -710,14 +992,26 @@ function normalizeGraph(graphInput, weightTensors) {
     if (outName && (!tensorMeta.has(outName) || !tensorMeta.get(outName).shape)) {
       const inShapes = opInputs.map((n) => tensorMeta.get(n)?.shape);
       if (inShapes[0]) {
-        const inferred = inferOpOutputShape(op, inShapes, weights, attrs, weightTensors, maxDims);
         const existing = tensorMeta.get(outName);
+        const inferred = inferOpOutputShape(op, inShapes, weights, attrs, weightTensors, maxDims, existing?.shape ?? null);
         let dtype = existing?.dtype;
         if (!dtype) {
           if (op === "cast") {
             dtype = String(attrs.to || attrs.dtype || "F32").toUpperCase();
-          } else if (op === "reshape" || op === "transpose" || op === "permute") {
+          } else if (op === "argmax") {
+            dtype = "I64";
+          } else if (
+            op === "reshape" ||
+            op === "transpose" ||
+            op === "permute" ||
+            op === "concat" ||
+            op === "slice" ||
+            op === "gather" ||
+            op === "kv_cache_update"
+          ) {
             dtype = tensorMeta.get(opInputs[0])?.dtype || "F32";
+          } else if (op === "where") {
+            dtype = tensorMeta.get(opInputs[1])?.dtype || "F32";
           } else {
             dtype = "F32";
           }
@@ -922,18 +1216,28 @@ struct OpParams {
     p11: u32,
     p12: u32,
     p13: u32,
+    p14: u32,
+    p15: u32,
     f0: f32,
     f1: f32,
+    out_scratch: u32,
+    pad0: u32,
 };
 
 @group(0) @binding(0) var<uniform> U: OpParams;
 @group(0) @binding(1) var<storage, read_write> arena: array<u32>;
-@group(0) @binding(2) var<storage, read> w0: array<f32>;
-@group(0) @binding(3) var<storage, read> w1: array<f32>;
-@group(0) @binding(4) var<storage, read> w2: array<f32>;
+@group(0) @binding(2) var<storage, read> w0: array<u32>;
+@group(0) @binding(3) var<storage, read> w1: array<u32>;
+@group(0) @binding(4) var<storage, read> w2: array<u32>;
+@group(0) @binding(5) var<storage, read_write> scratch_out: array<u32>;
 
 var<workgroup> wg_reduce: array<f32, 64>;
+var<workgroup> wg_idx: array<u32, 64>;
 var<workgroup> wg_q: array<f32, 256>;
+
+fn ld_w0_f32(i: u32) -> f32 { return bitcast<f32>(w0[i]); }
+fn ld_w1_f32(i: u32) -> f32 { return bitcast<f32>(w1[i]); }
+fn ld_w2_f32(i: u32) -> f32 { return bitcast<f32>(w2[i]); }
 
 fn arena_load(word_off: u32, elem_idx: u32, is_f16: u32) -> f32 {
     if (is_f16 != 0u) {
@@ -943,8 +1247,68 @@ fn arena_load(word_off: u32, elem_idx: u32, is_f16: u32) -> f32 {
     return bitcast<f32>(arena[word_off + elem_idx]);
 }
 
+fn arena_load_u16(word_off: u32, elem_idx: u32) -> u32 {
+    let word = arena[word_off + (elem_idx >> 1u)];
+    return select(word & 0xFFFFu, word >> 16u, (elem_idx & 1u) != 0u);
+}
+
+fn w0_load_u16(word_off: u32, elem_idx: u32) -> u32 {
+    let word = w0[word_off + (elem_idx >> 1u)];
+    return select(word & 0xFFFFu, word >> 16u, (elem_idx & 1u) != 0u);
+}
+
+// dt: 0=F32, 1=F16, 2=I32, 3=I64
+fn arena_load_typed_f32(word_off: u32, elem_idx: u32, dt: u32) -> f32 {
+    if (dt == 1u) {
+        return arena_load(word_off, elem_idx, 1u);
+    }
+    if (dt == 2u) {
+        return f32(bitcast<i32>(arena[word_off + elem_idx]));
+    }
+    if (dt == 3u) {
+        return f32(bitcast<i32>(arena[word_off + elem_idx * 2u]));
+    }
+    return bitcast<f32>(arena[word_off + elem_idx]);
+}
+
+// Read signed index from arena (from_w0 == 0u) or w0 (from_w0 != 0u). dt: 0=F32, 1=F16, 2=I32, 3=I64
+fn load_index_i32(word_off: u32, elem_idx: u32, dt: u32, from_w0: u32) -> i32 {
+    if (from_w0 != 0u) {
+        if (dt == 3u) { return bitcast<i32>(w0[word_off + elem_idx * 2u]); }
+        if (dt == 2u) { return bitcast<i32>(w0[word_off + elem_idx]); }
+        if (dt == 1u) {
+            let p = unpack2x16float(w0[word_off + (elem_idx >> 1u)]);
+            return i32(select(p.x, p.y, (elem_idx & 1u) != 0u));
+        }
+        return i32(bitcast<f32>(w0[word_off + elem_idx]));
+    }
+    if (dt == 3u) { return bitcast<i32>(arena[word_off + elem_idx * 2u]); }
+    if (dt == 2u) { return bitcast<i32>(arena[word_off + elem_idx]); }
+    if (dt == 1u) { return i32(arena_load(word_off, elem_idx, 1u)); }
+    return i32(bitcast<f32>(arena[word_off + elem_idx]));
+}
+
+fn arena_load_cond(word_off: u32, elem_idx: u32, dt: u32) -> bool {
+    if (dt == 1u) { return arena_load(word_off, elem_idx, 1u) != 0.0; }
+    if (dt == 2u) { return arena[word_off + elem_idx] != 0u; }
+    if (dt == 3u) { return (arena[word_off + elem_idx * 2u] | arena[word_off + elem_idx * 2u + 1u]) != 0u; }
+    return bitcast<f32>(arena[word_off + elem_idx]) != 0.0;
+}
+
 fn arena_store_f32(word_off: u32, elem_idx: u32, val: f32) {
-    arena[word_off + elem_idx] = bitcast<u32>(val);
+    if (U.out_scratch != 0u) {
+        scratch_out[word_off + elem_idx] = bitcast<u32>(val);
+    } else {
+        arena[word_off + elem_idx] = bitcast<u32>(val);
+    }
+}
+
+fn arena_store_u32(word_off: u32, elem_idx: u32, val: u32) {
+    if (U.out_scratch != 0u) {
+        scratch_out[word_off + elem_idx] = val;
+    } else {
+        arena[word_off + elem_idx] = val;
+    }
 }
 
 fn erf_approx(x: f32) -> f32 {
@@ -955,10 +1319,34 @@ fn erf_approx(x: f32) -> f32 {
     return s * y;
 }
 
+fn safe_pow(a: f32, b: f32) -> f32 {
+    if (b == 2.0) { return a * a; }
+    if (b == 0.5) { return sqrt(a); }
+    if (b == -1.0) { return 1.0 / a; }
+    if (b == 0.0) { return 1.0; }
+    if (b == 1.0) { return a; }
+    if (a < 0.0) {
+        let bi = i32(round(b));
+        let p = pow(-a, b);
+        return select(p, -p, (bi & 1) != 0);
+    }
+    return pow(a, b);
+}
+
+fn apply_act_f32(x: f32, act: u32) -> f32 {
+    if (act == 0u) { return x / (1.0 + exp(-x)); }
+    if (act == 1u) { return 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865476)); }
+    if (act == 2u) {
+        let c = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+        return 0.5 * x * (1.0 + tanh(c));
+    }
+    return max(0.0, x);
+}
+
 // 1. layer_norm: p0=M, p1=D, p2=in_wOff, p3=out_wOff, p4=has_weight, p5=has_bias, p6=in_f16, f0=eps
 @compute @workgroup_size(64)
 fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = wg.x;
+    let row = wg.y * U.p7 + wg.x;
     let M = U.p0;
     let D = U.p1;
     if (row >= M) { return; }
@@ -996,16 +1384,16 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
 
     for (var j: u32 = tid; j < D; j = j + 64u) {
         var v = (arena_load(U.p2, row_base + j, in_f16) - mean) * inv_std;
-        if (has_w) { v = v * w0[j]; }
-        if (has_b) { v = v + w1[j]; }
+        if (has_w) { v = v * ld_w0_f32(j); }
+        if (has_b) { v = v + ld_w1_f32(j); }
         arena_store_f32(U.p3, row_base + j, v);
     }
 }
 
-// 2. rms_norm: p0=M, p1=D, p2=in_wOff, p3=out_wOff, p4=has_weight, p6=in_f16, f0=eps
+// 2. rms_norm: p0=M, p1=D, p2=in_wOff, p3=out_wOff, p4=has_weight, p6=in_f16, p7=gridX, f0=eps
 @compute @workgroup_size(64)
 fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let row = wg.x;
+    let row = wg.y * U.p7 + wg.x;
     let M = U.p0;
     let D = U.p1;
     if (row >= M) { return; }
@@ -1028,53 +1416,99 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
     let has_w = U.p4 != 0u;
     for (var j: u32 = tid; j < D; j = j + 64u) {
         var v = arena_load(U.p2, row_base + j, in_f16) * inv_rms;
-        if (has_w) { v = v * w0[j]; }
+        if (has_w) { v = v * ld_w0_f32(j); }
         arena_store_f32(U.p3, row_base + j, v);
     }
 }
 
-// 3. unary_op: p0=N, p1=in_wOff, p2=out_wOff, p3=mode (0=silu,1=gelu_exact,2=gelu_tanh,3=relu,4=scale), p6=in_f16, f0=alpha
+// 3. unary_op: p0=N, p1=in_wOff, p2=out_wOff,
+//    p3=mode (0=silu,1=gelu_exact,2=gelu_tanh,3=relu,4=scale,5=neg,6=exp,7=log,8=sqrt,9=tanh,10=sigmoid,11=pow_scalar),
+//    p6=in_f16, f0=alpha/exponent
 @compute @workgroup_size(64)
 fn unary_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= U.p0) { return; }
     let x = arena_load(U.p1, i, U.p6);
     var y: f32 = x;
-    if (U.p3 == 0u) {
+    let m = U.p3;
+    if (m == 0u) {
         y = x / (1.0 + exp(-x));
-    } else if (U.p3 == 1u) {
+    } else if (m == 1u) {
         y = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865476));
-    } else if (U.p3 == 2u) {
+    } else if (m == 2u) {
         let c = 0.7978845608028654 * (x + 0.044715 * x * x * x);
         y = 0.5 * x * (1.0 + tanh(c));
-    } else if (U.p3 == 3u) {
+    } else if (m == 3u) {
         y = max(0.0, x);
-    } else if (U.p3 == 4u) {
+    } else if (m == 4u) {
         y = x * U.f0;
+    } else if (m == 5u) {
+        y = -x;
+    } else if (m == 6u) {
+        y = exp(x);
+    } else if (m == 7u) {
+        y = log(x);
+    } else if (m == 8u) {
+        y = sqrt(x);
+    } else if (m == 9u) {
+        y = tanh(x);
+    } else if (m == 10u) {
+        y = 1.0 / (1.0 + exp(-x));
+    } else if (m == 11u) {
+        y = safe_pow(x, U.f0);
     }
     arena_store_f32(U.p2, i, y);
 }
 
-// 4. binary_op: p0=N, p1=in0_wOff, p2=in1_wOff, p3=out_wOff, p4=mode (0=add/residual_add,1=mul), p5=in1_len, p6=in0_f16, p7=in1_f16, f0=alpha
+// 4. binary_op: General 4D broadcasting + fast flat path
+//    p0=N, p1=in0_wOff, p2=in1_wOff, p3=out_wOff,
+//    p4=mode (0=add/res_add,1=mul,2=sub,3=div,4=pow) | (in0_f16<<8) | (in1_f16<<9) | (fast_flat<<10),
+//    p5=outD1, p6=outD2, p7=outD3, p8..p11=aS0..aS3, p12..p15=bS0..bS3, f0=alpha
 @compute @workgroup_size(64)
 fn binary_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= U.p0) { return; }
-    let a = arena_load(U.p1, i, U.p6);
-    let b = arena_load(U.p2, i % U.p5, U.p7);
-    if (U.p4 == 0u) {
-        arena_store_f32(U.p3, i, a + U.f0 * b);
-    } else {
-        arena_store_f32(U.p3, i, a * b);
+    let mode = U.p4 & 0xFFu;
+    let in0_f16 = (U.p4 >> 8u) & 1u;
+    let in1_f16 = (U.p4 >> 9u) & 1u;
+    let fast_flat = ((U.p4 >> 10u) & 1u) != 0u;
+
+    var ia: u32 = i;
+    var ib: u32 = i;
+    if (!fast_flat) {
+        var rem = i;
+        let c3 = rem % U.p7; rem = rem / U.p7;
+        let c2 = rem % U.p6; rem = rem / U.p6;
+        let c1 = rem % U.p5; rem = rem / U.p5;
+        let c0 = rem;
+        ia = c0 * U.p8 + c1 * U.p9 + c2 * U.p10 + c3 * U.p11;
+        ib = c0 * U.p12 + c1 * U.p13 + c2 * U.p14 + c3 * U.p15;
     }
+
+    let a = arena_load(U.p1, ia, in0_f16);
+    let b = arena_load(U.p2, ib, in1_f16);
+    var y: f32 = 0.0;
+    if (mode == 0u) {
+        y = a + U.f0 * b;
+    } else if (mode == 1u) {
+        y = a * b;
+    } else if (mode == 2u) {
+        y = a - b;
+    } else if (mode == 3u) {
+        y = a / b;
+    } else {
+        y = safe_pow(a, b);
+    }
+    arena_store_f32(U.p3, i, y);
 }
 
 // 5. cast_op: p0=N, p1=in_wOff, p2=out_wOff, p3=mode
 //    mode=0: arena F32 -> arena F16 (pair-threaded, zero races)
 //    mode=1: arena F16 -> arena F32
-//    mode=2: arena F32 -> arena F32
+//    mode=2: arena F32/I32 -> arena F32/I32 (1 word/elem)
 //    mode=3: arena F16 -> arena F16 (word copy)
 //    mode=4: w0 F32 -> arena F16 (pair-threaded post-cast for F16 outputs)
+//    mode=5: arena I64 -> arena I64 (2 words/elem)
 @compute @workgroup_size(64)
 fn cast_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -1100,13 +1534,17 @@ fn cast_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (U.p3 == 4u) {
         let e0 = i * 2u;
         if (e0 >= N) { return; }
-        let f0 = w0[U.p1 + e0];
-        let f1 = select(0.0, w0[U.p1 + e0 + 1u], e0 + 1u < N);
+        let f0 = ld_w0_f32(U.p1 + e0);
+        let f1 = select(0.0, ld_w0_f32(U.p1 + e0 + 1u), e0 + 1u < N);
         arena[U.p2 + i] = pack2x16float(vec2<f32>(f0, f1));
+    } else if (U.p3 == 5u) {
+        let words = N * 2u;
+        if (i >= words) { return; }
+        arena[U.p2 + i] = arena[U.p1 + i];
     }
 }
 
-// 6. dense_linear: p0=M, p1=N, p2=K, p3=in_wOff, p4=out_wOff, p5=has_bias, p6=in_f16
+// 6. dense_linear: p0=M, p1=N, p2=K, p3=in_wOff, p4=out_wOff, p5=has_bias, p6=in_f16, p7=accum
 @compute @workgroup_size(64)
 fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let n = wg.x;
@@ -1120,7 +1558,7 @@ fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
 
     var acc: f32 = 0.0;
     for (var j: u32 = tid; j < K; j = j + 64u) {
-        acc = fma(arena_load(U.p3, x_base + j, in_f16), w0[w_base + j], acc);
+        acc = fma(arena_load(U.p3, x_base + j, in_f16), ld_w0_f32(w_base + j), acc);
     }
     wg_reduce[tid] = acc;
     workgroupBarrier();
@@ -1130,12 +1568,23 @@ fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     }
     if (tid == 0u) {
         var total = wg_reduce[0];
-        if (U.p5 != 0u) { total = total + w1[n]; }
-        arena_store_f32(U.p4, m * U.p1 + n, total);
+        if (U.p5 != 0u) { total = total + ld_w1_f32(n); }
+        let out_idx = m * U.p1 + n;
+        if (U.p7 != 0u) {
+            var prev: f32 = 0.0;
+            if (U.out_scratch != 0u) {
+                prev = bitcast<f32>(scratch_out[U.p4 + out_idx]);
+            } else {
+                prev = bitcast<f32>(arena[U.p4 + out_idx]);
+            }
+            total = total + prev;
+        }
+        arena_store_f32(U.p4, out_idx, total);
     }
 }
 
-// 7. dense_linear_ext: reads x from w1 (F32), weight from w0 [N, K], optional bias from w2 [N], writes to arena[out_wOff]
+// 7. dense_linear_ext: reads x from w1 (F32), weight from w0 [N, K], optional bias from w2 [N],
+//    writes (or accumulates if p6!=0) to arena[out_wOff] or scratch_out[out_wOff]
 @compute @workgroup_size(64)
 fn dense_linear_ext(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let n = wg.x;
@@ -1148,7 +1597,7 @@ fn dense_linear_ext(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
 
     var acc: f32 = 0.0;
     for (var j: u32 = tid; j < K; j = j + 64u) {
-        acc = fma(w1[x_base + j], w0[w_base + j], acc);
+        acc = fma(ld_w1_f32(x_base + j), ld_w0_f32(w_base + j), acc);
     }
     wg_reduce[tid] = acc;
     workgroupBarrier();
@@ -1158,8 +1607,18 @@ fn dense_linear_ext(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocat
     }
     if (tid == 0u) {
         var total = wg_reduce[0];
-        if (U.p5 != 0u) { total = total + w2[n]; }
-        arena_store_f32(U.p4, m * U.p1 + n, total);
+        if (U.p5 != 0u) { total = total + ld_w2_f32(n); }
+        let out_idx = m * U.p1 + n;
+        if (U.p6 != 0u) {
+            var prev: f32 = 0.0;
+            if (U.out_scratch != 0u) {
+                prev = bitcast<f32>(scratch_out[U.p4 + out_idx]);
+            } else {
+                prev = bitcast<f32>(arena[U.p4 + out_idx]);
+            }
+            total = total + prev;
+        }
+        arena_store_f32(U.p4, out_idx, total);
     }
 }
 
@@ -1358,7 +1817,7 @@ fn conv1d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = co / cout_per_g;
     let ci_start = g * cin_per_g;
 
-    var acc: f32 = select(0.0, w1[co], has_bias);
+    var acc: f32 = select(0.0, ld_w1_f32(co), has_bias);
     let w_co_base = co * cin_per_g * Kw;
     let x_n_base = n * Cin * Lin;
 
@@ -1368,7 +1827,7 @@ fn conv1d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
             let li = i32(lo * stride + kw * dil) - pad;
             if (li >= 0 && li < i32(Lin)) {
-                acc = fma(arena_load(U.p10, x_c_base + u32(li), in_f16), w0[w_c_base + kw], acc);
+                acc = fma(arena_load(U.p10, x_c_base + u32(li), in_f16), ld_w0_f32(w_c_base + kw), acc);
             }
         }
     }
@@ -1413,7 +1872,7 @@ fn conv2d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let g = co / cout_per_g;
     let ci_start = g * cin_per_g;
 
-    var acc: f32 = select(0.0, w1[co], has_bias);
+    var acc: f32 = select(0.0, ld_w1_f32(co), has_bias);
     let w_co_base = co * cin_per_g * Kh * Kw;
     let x_n_base = n * Cin * Hin * Win;
 
@@ -1428,7 +1887,7 @@ fn conv2d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
                 for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
                     let wi = i32(wo * sW + kw * dW) - pW;
                     if (wi >= 0 && wi < i32(Win)) {
-                        acc = fma(arena_load(U.p11, x_h_base + u32(wi), in_f16), w0[w_h_base + kw], acc);
+                        acc = fma(arena_load(U.p11, x_h_base + u32(wi), in_f16), ld_w0_f32(w_h_base + kw), acc);
                     }
                 }
             }
@@ -1483,8 +1942,8 @@ fn rope_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     var s_val: f32 = 0.0;
     if (has_tables) {
         let tidx = pos * half + pair;
-        c_val = w0[tidx];
-        s_val = w1[tidx];
+        c_val = ld_w0_f32(tidx);
+        s_val = ld_w1_f32(tidx);
     } else {
         let inv_freq = exp(-2.0 * f32(pair) / f32(rot_dim) * log(U.f0));
         let angle = f32(pos) * inv_freq;
@@ -1517,8 +1976,8 @@ fn rope_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     arena_store_f32(U.p7, base + d, y);
 }
 
-// 13. transpose_op: Up to 4D tensor permutation
-//     p0=N, p1=in_wOff, p2=out_wOff, p3=in_f16
+// 13. transpose_op: Up to 4D tensor permutation (F32/F16/I32/I64)
+//     p0=N, p1=in_wOff, p2=out_wOff, p3=in_dt (0=F32/I32, 1=F16, 3=I64)
 //     p4..p7=out_shape[0..3], p8..p11=permuted_in_strides[0..3]
 @compute @workgroup_size(64)
 fn transpose_op(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1530,8 +1989,759 @@ fn transpose_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c1 = rem % U.p5; rem = rem / U.p5;
     let c0 = rem;
     let in_idx = c0 * U.p8 + c1 * U.p9 + c2 * U.p10 + c3 * U.p11;
-    let v = arena_load(U.p1, in_idx, U.p3);
-    arena_store_f32(U.p2, idx, v);
+    if (U.p3 == 3u) {
+        arena[U.p2 + idx * 2u] = arena[U.p1 + in_idx * 2u];
+        arena[U.p2 + idx * 2u + 1u] = arena[U.p1 + in_idx * 2u + 1u];
+    } else if (U.p3 == 1u) {
+        arena_store_f32(U.p2, idx, arena_load(U.p1, in_idx, 1u));
+    } else {
+        arena_store_u32(U.p2, idx, arena[U.p1 + in_idx]);
+    }
+}
+
+// 14. glu_op: Split axis 2*H -> H, out = a * sigmoid(b)
+//     p0=total_out, p1=in_wOff, p2=out_wOff, p3=H, p4=inner, p5=in_f16
+@compute @workgroup_size(64)
+fn glu_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let H = U.p3;
+    let inner = U.p4;
+    let in_i = idx % inner;
+    let tmp = idx / inner;
+    let h = tmp % H;
+    let o = tmp / H;
+    let a_idx = (o * 2u * H + h) * inner + in_i;
+    let b_idx = a_idx + H * inner;
+    let av = arena_load(U.p1, a_idx, U.p5);
+    let bv = arena_load(U.p1, b_idx, U.p5);
+    arena_store_f32(U.p2, idx, av / (1.0 + exp(-bv)));
+}
+
+// 15. softmax_op: Numerically stable softmax / log_softmax along arbitrary axis
+//     p0=total_slices, p1=D, p2=inner, p3=in_wOff, p4=out_wOff, p5=is_log, p6=in_f16, p7=gridX
+@compute @workgroup_size(64)
+fn softmax_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let s = wg.y * U.p7 + wg.x;
+    if (s >= U.p0) { return; }
+    let D = U.p1;
+    let inner = U.p2;
+    let tid = lid.x;
+    let o = s / inner;
+    let in_i = s % inner;
+    let base = o * D * inner + in_i;
+    let in_f16 = U.p6;
+
+    var mx: f32 = -3.402823466e+38;
+    for (var d: u32 = tid; d < D; d = d + 64u) {
+        mx = max(mx, arena_load(U.p3, base + d * inner, in_f16));
+    }
+    wg_reduce[tid] = mx;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) { wg_reduce[tid] = max(wg_reduce[tid], wg_reduce[tid + st]); }
+        workgroupBarrier();
+    }
+    let max_val = wg_reduce[0];
+    workgroupBarrier();
+
+    var sum: f32 = 0.0;
+    for (var d: u32 = tid; d < D; d = d + 64u) {
+        sum = sum + exp(arena_load(U.p3, base + d * inner, in_f16) - max_val);
+    }
+    wg_reduce[tid] = sum;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
+        workgroupBarrier();
+    }
+    let total_sum = wg_reduce[0];
+    let is_log = U.p5 != 0u;
+    let inv_s = 1.0 / total_sum;
+    let lse = max_val + log(total_sum);
+
+    for (var d: u32 = tid; d < D; d = d + 64u) {
+        let idx = base + d * inner;
+        let x = arena_load(U.p3, idx, in_f16);
+        let y = select(exp(x - max_val) * inv_s, x - lse, is_log);
+        arena_store_f32(U.p4, idx, y);
+    }
+}
+
+// 16. rel_shift_op: Exact relative positional shift [..., T, P] -> [..., T, L_out]
+//     p0=total_out, p1=T, p2=P, p3=L_out, p4=in_wOff, p5=out_wOff, p6=in_f16
+@compute @workgroup_size(64)
+fn rel_shift_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let T = U.p1;
+    let P = U.p2;
+    let L_out = U.p3;
+    let k = idx % L_out;
+    let rem = idx / L_out;
+    let q = rem % T;
+    let o = rem / T;
+    let lin = T + q * P + k;
+    let P1 = P + 1u;
+    let r = lin / P1;
+    let c = lin % P1;
+    var val: f32 = 0.0;
+    if (c != 0u) {
+        let src = o * (T * P) + r * P + (c - 1u);
+        val = arena_load(U.p4, src, U.p6);
+    }
+    arena_store_f32(U.p5, idx, val);
+}
+
+// 17. batch_norm_op: Single-pass FMA using precomputed per-channel scale (w0) and shift (w1)
+//     p0=total_numel, p1=C, p2=inner, p3=in_wOff, p4=out_wOff, p5=in_f16
+@compute @workgroup_size(64)
+fn batch_norm_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let c = (idx / U.p2) % U.p1;
+    let v = arena_load(U.p3, idx, U.p5);
+    arena_store_f32(U.p4, idx, fma(v, ld_w0_f32(c), ld_w1_f32(c)));
+}
+
+// 18. group_norm_op: Parallel reduction per (b, group)
+//     p0=B*G, p1=C, p2=G, p3=inner, p4=in_wOff, p5=out_wOff, p6=has_w, p7=has_b, p8=in_f16, p9=gridX, f0=eps
+@compute @workgroup_size(64)
+fn group_norm_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bg = wg.y * U.p9 + wg.x;
+    if (bg >= U.p0) { return; }
+    let C = U.p1;
+    let G = U.p2;
+    let inner = U.p3;
+    let c_per_g = C / G;
+    let group_n = c_per_g * inner;
+    let b = bg / G;
+    let g = bg % G;
+    let c0 = g * c_per_g;
+    let g_base = (b * C + c0) * inner;
+    let tid = lid.x;
+    let in_f16 = U.p8;
+
+    var sum: f32 = 0.0;
+    for (var i: u32 = tid; i < group_n; i = i + 64u) {
+        sum = sum + arena_load(U.p4, g_base + i, in_f16);
+    }
+    wg_reduce[tid] = sum;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
+        workgroupBarrier();
+    }
+    let mean = wg_reduce[0] / f32(group_n);
+    workgroupBarrier();
+
+    var vsum: f32 = 0.0;
+    for (var i: u32 = tid; i < group_n; i = i + 64u) {
+        let d = arena_load(U.p4, g_base + i, in_f16) - mean;
+        vsum = vsum + d * d;
+    }
+    wg_reduce[tid] = vsum;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
+        workgroupBarrier();
+    }
+    let inv_std = inverseSqrt(wg_reduce[0] / f32(group_n) + U.f0);
+    let has_w = U.p6 != 0u;
+    let has_b = U.p7 != 0u;
+
+    for (var i: u32 = tid; i < group_n; i = i + 64u) {
+        let c = c0 + (i / inner);
+        var v = (arena_load(U.p4, g_base + i, in_f16) - mean) * inv_std;
+        if (has_w) { v = v * ld_w0_f32(c); }
+        if (has_b) { v = v + ld_w1_f32(c); }
+        arena_store_f32(U.p5, g_base + i, v);
+    }
+}
+
+// 19. concat_copy_op: Copy one input chunk into concat output at axis offset dst_axis_off
+//     p0=total_in_elems, p1=in_axis_dim, p2=out_axis_dim, p3=inner, p4=dst_axis_off,
+//     p5=in_wOff, p6=out_wOff, p7=in_dt (0=F32/I32, 1=F16, 3=I64)
+@compute @workgroup_size(64)
+fn concat_copy_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let inner = U.p3;
+    let in_i = idx % inner;
+    let tmp = idx / inner;
+    let ax_i = tmp % U.p1;
+    let o = tmp / U.p1;
+    let dst_idx = (o * U.p2 + (U.p4 + ax_i)) * inner + in_i;
+    if (U.p7 == 3u) {
+        arena[U.p6 + dst_idx * 2u] = arena[U.p5 + idx * 2u];
+        arena[U.p6 + dst_idx * 2u + 1u] = arena[U.p5 + idx * 2u + 1u];
+    } else if (U.p7 == 1u) {
+        arena_store_f32(U.p6, dst_idx, arena_load(U.p5, idx, 1u));
+    } else {
+        arena_store_u32(U.p6, dst_idx, arena[U.p5 + idx]);
+    }
+}
+
+// 20. slice_op: Slice tensor along arbitrary axis [start..end)
+//     p0=total_out_elems, p1=in_axis_dim, p2=out_axis_dim, p3=inner, p4=start,
+//     p5=in_wOff, p6=out_wOff, p7=in_dt (0=F32/I32, 1=F16, 3=I64)
+@compute @workgroup_size(64)
+fn slice_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let inner = U.p3;
+    let in_i = idx % inner;
+    let tmp = idx / inner;
+    let ax_i = tmp % U.p2;
+    let o = tmp / U.p2;
+    let src_idx = (o * U.p1 + (U.p4 + ax_i)) * inner + in_i;
+    if (U.p7 == 3u) {
+        arena[U.p6 + idx * 2u] = arena[U.p5 + src_idx * 2u];
+        arena[U.p6 + idx * 2u + 1u] = arena[U.p5 + src_idx * 2u + 1u];
+    } else if (U.p7 == 1u) {
+        arena_store_f32(U.p6, idx, arena_load(U.p5, src_idx, 1u));
+    } else {
+        arena_store_u32(U.p6, idx, arena[U.p5 + src_idx]);
+    }
+}
+
+// 21. gather_take_op: ONNX / NumPy axis-gather mode
+//     p0=total_out, p1=axis_dim, p2=M_idx, p3=inner, p4=data_wOff, p5=idx_wOff, p6=out_wOff,
+//     p7=data_dt | (idx_dt<<4) | (idx_from_w0<<8)
+@compute @workgroup_size(64)
+fn gather_take_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let axis_dim = U.p1;
+    let M = U.p2;
+    let inner = U.p3;
+    let data_dt = U.p7 & 0xFu;
+    let idx_dt = (U.p7 >> 4u) & 0xFu;
+    let idx_from_w0 = (U.p7 >> 8u) & 1u;
+
+    let in_i = idx % inner;
+    let tmp = idx / inner;
+    let m = tmp % M;
+    let o = tmp / M;
+    var g_idx = load_index_i32(U.p5, m, idx_dt, idx_from_w0);
+    if (g_idx < 0) { g_idx = g_idx + i32(axis_dim); }
+    let src_idx = (o * axis_dim + u32(g_idx)) * inner + in_i;
+
+    if (data_dt == 3u) {
+        arena[U.p6 + idx * 2u] = arena[U.p4 + src_idx * 2u];
+        arena[U.p6 + idx * 2u + 1u] = arena[U.p4 + src_idx * 2u + 1u];
+    } else if (data_dt == 1u) {
+        arena_store_f32(U.p6, idx, arena_load(U.p4, src_idx, 1u));
+    } else {
+        arena_store_u32(U.p6, idx, arena[U.p4 + src_idx]);
+    }
+}
+
+// 22. gather_torch_op: PyTorch torch.gather mode (up to 4D)
+//     p0=total_out, p1=axis4, p2=axis_dim, p3=data_wOff, p4=idx_wOff, p5=out_wOff,
+//     p6=data_dt | (idx_dt<<4) | (idx_from_w0<<8),
+//     p7=outD1, p8=outD2, p9=outD3, p10..p13=dataStrides[0..3]
+@compute @workgroup_size(64)
+fn gather_torch_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let axis4 = U.p1;
+    let axis_dim = U.p2;
+    let data_dt = U.p6 & 0xFu;
+    let idx_dt = (U.p6 >> 4u) & 0xFu;
+    let idx_from_w0 = (U.p6 >> 8u) & 1u;
+
+    var rem = idx;
+    var c3 = rem % U.p9; rem = rem / U.p9;
+    var c2 = rem % U.p8; rem = rem / U.p8;
+    var c1 = rem % U.p7; rem = rem / U.p7;
+    var c0 = rem;
+
+    var g_idx = load_index_i32(U.p4, idx, idx_dt, idx_from_w0);
+    if (g_idx < 0) { g_idx = g_idx + i32(axis_dim); }
+    let ug = u32(g_idx);
+    if (axis4 == 0u) { c0 = ug; }
+    else if (axis4 == 1u) { c1 = ug; }
+    else if (axis4 == 2u) { c2 = ug; }
+    else { c3 = ug; }
+
+    let src_idx = c0 * U.p10 + c1 * U.p11 + c2 * U.p12 + c3 * U.p13;
+    if (data_dt == 3u) {
+        arena[U.p5 + idx * 2u] = arena[U.p3 + src_idx * 2u];
+        arena[U.p5 + idx * 2u + 1u] = arena[U.p3 + src_idx * 2u + 1u];
+    } else if (data_dt == 1u) {
+        arena_store_f32(U.p5, idx, arena_load(U.p3, src_idx, 1u));
+    } else {
+        arena_store_u32(U.p5, idx, arena[U.p3 + src_idx]);
+    }
+}
+
+// 23. where_op: cond != 0 ? a : b with general 3-way 4D broadcasting
+//     w0 holds 16 u32s: [outD0..3, cS0..3, aS0..3, bS0..3]
+//     p0=N, p1=c_wOff, p2=a_wOff, p3=b_wOff, p4=out_wOff,
+//     p5=c_dt, p6=a_dt, p7=b_dt, p8=out_dt, p9=fast_flat
+@compute @workgroup_size(64)
+fn where_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    var ic: u32 = idx;
+    var ia: u32 = idx;
+    var ib: u32 = idx;
+    if (U.p9 == 0u) {
+        var rem = idx;
+        let c3 = rem % w0[3]; rem = rem / w0[3];
+        let c2 = rem % w0[2]; rem = rem / w0[2];
+        let c1 = rem % w0[1]; rem = rem / w0[1];
+        let c0 = rem;
+        ic = c0 * w0[4] + c1 * w0[5] + c2 * w0[6] + c3 * w0[7];
+        ia = c0 * w0[8] + c1 * w0[9] + c2 * w0[10] + c3 * w0[11];
+        ib = c0 * w0[12] + c1 * w0[13] + c2 * w0[14] + c3 * w0[15];
+    }
+    let take_a = arena_load_cond(U.p1, ic, U.p5);
+    if (U.p8 == 3u && U.p6 == 3u && U.p7 == 3u) {
+        let src_off = select(U.p3 + ib * 2u, U.p2 + ia * 2u, take_a);
+        arena[U.p4 + idx * 2u] = arena[src_off];
+        arena[U.p4 + idx * 2u + 1u] = arena[src_off + 1u];
+    } else if (U.p8 == 2u && U.p6 == 2u && U.p7 == 2u) {
+        let v = select(arena[U.p3 + ib], arena[U.p2 + ia], take_a);
+        arena_store_u32(U.p4, idx, v);
+    } else {
+        let v = select(
+            arena_load_typed_f32(U.p3, ib, U.p7),
+            arena_load_typed_f32(U.p2, ia, U.p6),
+            take_a
+        );
+        arena_store_f32(U.p4, idx, v);
+    }
+}
+
+// 24. embedding_op: Lookup table supporting F32, F16, and I8+scales weights with I32/I64 indices
+//     p0=M*D, p1=D, p2=in_wOff, p3=out_wOff, p4=idx_dt (2=I32, 3=I64),
+//     p5=w_mode (0=F32, 1=F16, 2=I8+scales), p6=n_g, p7=group_size
+@compute @workgroup_size(64)
+fn embedding_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= U.p0) { return; }
+    let D = U.p1;
+    let m = idx / D;
+    let d = idx % D;
+    let tok = u32(load_index_i32(U.p2, m, U.p4, 0u));
+    let elem = tok * D + d;
+    var val: f32 = 0.0;
+    if (U.p5 == 0u) {
+        val = ld_w0_f32(elem);
+    } else if (U.p5 == 1u) {
+        let p = unpack2x16float(w0[elem >> 1u]);
+        val = select(p.x, p.y, (elem & 1u) != 0u);
+    } else {
+        let q = f32(extractBits(bitcast<i32>(w0[elem >> 2u]), (elem & 3u) * 8u, 8u));
+        let n_g = U.p6;
+        let g = U.p7;
+        let gi = min(n_g - 1u, d / g);
+        let sc = ld_w1_f32(tok * n_g + gi);
+        val = q * sc;
+    }
+    arena_store_f32(U.p3, idx, val);
+}
+
+// 25. reduce_op: reduce_sum (p5=0) / reduce_mean (p5=1) along arbitrary axis
+//     p0=total_slices, p1=D, p2=inner, p3=in_wOff, p4=out_wOff, p5=is_mean, p6=in_f16, p7=gridX
+@compute @workgroup_size(64)
+fn reduce_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let s = wg.y * U.p7 + wg.x;
+    if (s >= U.p0) { return; }
+    let D = U.p1;
+    let inner = U.p2;
+    let tid = lid.x;
+    let o = s / inner;
+    let in_i = s % inner;
+    let base = o * D * inner + in_i;
+
+    var sum: f32 = 0.0;
+    for (var d: u32 = tid; d < D; d = d + 64u) {
+        sum = sum + arena_load(U.p3, base + d * inner, U.p6);
+    }
+    wg_reduce[tid] = sum;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        var res = wg_reduce[0];
+        if (U.p5 != 0u) { res = res / f32(D); }
+        arena_store_f32(U.p4, s, res);
+    }
+}
+
+// 26. argmax_op: Argmax along arbitrary axis, writing I64 (low/high u32 pair) or I32
+//     p0=total_slices, p1=D, p2=inner, p3=in_wOff, p4=out_wOff, p5=in_dt, p6=out_is_i32, p7=gridX
+@compute @workgroup_size(64)
+fn argmax_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let s = wg.y * U.p7 + wg.x;
+    if (s >= U.p0) { return; }
+    let D = U.p1;
+    let inner = U.p2;
+    let tid = lid.x;
+    let o = s / inner;
+    let in_i = s % inner;
+    let base = o * D * inner + in_i;
+
+    var best_v: f32 = -3.402823466e+38;
+    var best_d: u32 = 0xFFFFFFFFu;
+    for (var d: u32 = tid; d < D; d = d + 64u) {
+        let v = arena_load_typed_f32(U.p3, base + d * inner, U.p5);
+        if (best_d == 0xFFFFFFFFu || v > best_v) {
+            best_v = v;
+            best_d = d;
+        }
+    }
+    wg_reduce[tid] = best_v;
+    wg_idx[tid] = best_d;
+    workgroupBarrier();
+    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
+        if (tid < st) {
+            let idx_b = wg_idx[tid + st];
+            if (idx_b != 0xFFFFFFFFu) {
+                let idx_a = wg_idx[tid];
+                let va = wg_reduce[tid];
+                let vb = wg_reduce[tid + st];
+                if (idx_a == 0xFFFFFFFFu || vb > va || (vb == va && idx_b < idx_a)) {
+                    wg_reduce[tid] = vb;
+                    wg_idx[tid] = idx_b;
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        let ans = select(wg_idx[0], 0u, wg_idx[0] == 0xFFFFFFFFu);
+        if (U.p6 != 0u) {
+            arena[U.p4 + s] = ans;
+        } else {
+            arena[U.p4 + s * 2u] = ans;
+            arena[U.p4 + s * 2u + 1u] = 0u;
+        }
+    }
+}
+
+// 27. conv_transpose1d_op: Gather-form 1D transposed convolution (zero atomics)
+//     p0=B, p1=C_in, p2=L_in, p3=C_out, p4=L_out, p5=K_w,
+//     p6=stride, p7=padding, p8=dilation, p9=groups, p10=in_wOff, p11=out_wOff, p12=flags
+@compute @workgroup_size(64)
+fn conv_transpose1d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lo = gid.x;
+    let co = gid.y;
+    let b = gid.z;
+    if (lo >= U.p4 || co >= U.p3 || b >= U.p0) { return; }
+
+    let Cin = U.p1;
+    let Lin = U.p2;
+    let Cout = U.p3;
+    let Lout = U.p4;
+    let Kw = U.p5;
+    let stride = i32(U.p6);
+    let pad = i32(U.p7);
+    let dil = i32(U.p8);
+    let groups = U.p9;
+    let has_bias = (U.p12 & 1u) != 0u;
+    let in_f16 = (U.p12 >> 1u) & 1u;
+
+    let cin_g = Cin / groups;
+    let cout_g = Cout / groups;
+    let g = co / cout_g;
+    let co_local = co % cout_g;
+    let ci_base = g * cin_g;
+
+    var acc: f32 = select(0.0, ld_w1_f32(co), has_bias);
+    for (var ci: u32 = 0u; ci < cin_g; ci = ci + 1u) {
+        let ci_abs = ci_base + ci;
+        let x_base = (b * Cin + ci_abs) * Lin;
+        let w_base = (ci_abs * cout_g + co_local) * Kw;
+        for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
+            let num = i32(lo) + pad - i32(kw) * dil;
+            if (num >= 0 && (num % stride) == 0) {
+                let li = u32(num / stride);
+                if (li < Lin) {
+                    acc = fma(arena_load(U.p10, x_base + li, in_f16), ld_w0_f32(w_base + kw), acc);
+                }
+            }
+        }
+    }
+    arena_store_f32(U.p11, (b * Cout + co) * Lout + lo, acc);
+}
+
+// 28. pool1d_op: avg_pool1d (is_avg=1) & max_pool1d (is_avg=0)
+//     p0=B, p1=C, p2=L_in, p3=L_out, p4=K_w, p5=stride, p6=pad,
+//     p7=in_wOff, p8=out_wOff, p9=is_avg | (count_pad<<1) | (in_f16<<2)
+@compute @workgroup_size(64)
+fn pool1d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let lo = gid.x;
+    let c = gid.y;
+    let b = gid.z;
+    if (lo >= U.p3 || c >= U.p1 || b >= U.p0) { return; }
+
+    let Lin = U.p2;
+    let Kw = U.p4;
+    let li0 = i32(lo * U.p5) - i32(U.p6);
+    let is_avg = (U.p9 & 1u) != 0u;
+    let count_pad = ((U.p9 >> 1u) & 1u) != 0u;
+    let in_f16 = (U.p9 >> 2u) & 1u;
+    let x_base = (b * U.p1 + c) * Lin;
+
+    var out_v: f32 = 0.0;
+    if (is_avg) {
+        var sum: f32 = 0.0;
+        var valid: u32 = 0u;
+        for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
+            let li = li0 + i32(kw);
+            if (li >= 0 && li < i32(Lin)) {
+                sum = sum + arena_load(U.p7, x_base + u32(li), in_f16);
+                valid = valid + 1u;
+            }
+        }
+        let denom = select(max(1u, valid), Kw, count_pad);
+        out_v = sum / f32(denom);
+    } else {
+        var mx: f32 = -3.402823466e+38;
+        for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
+            let li = li0 + i32(kw);
+            if (li >= 0 && li < i32(Lin)) {
+                mx = max(mx, arena_load(U.p7, x_base + u32(li), in_f16));
+            }
+        }
+        out_v = mx;
+    }
+    arena_store_f32(U.p8, (b * U.p1 + c) * U.p3 + lo, out_v);
+}
+
+// 29. pool2d_op: avg_pool2d (is_avg=1) & max_pool2d (is_avg=0)
+//     p0=B, p1=C, p2=H_in, p3=W_in, p4=H_out, p5=W_out,
+//     p6=K_h|(K_w<<16), p7=sH|(sW<<16), p8=pH|(pW<<16),
+//     p9=in_wOff, p10=out_wOff, p11=is_avg | (count_pad<<1) | (in_f16<<2)
+@compute @workgroup_size(8, 8, 1)
+fn pool2d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let wo = gid.x;
+    let ho = gid.y;
+    let bc = gid.z;
+    let B = U.p0;
+    let C = U.p1;
+    let Hout = U.p4;
+    let Wout = U.p5;
+    if (wo >= Wout || ho >= Hout || bc >= B * C) { return; }
+
+    let Hin = U.p2;
+    let Win = U.p3;
+    let Kh = U.p6 & 0xFFFFu;
+    let Kw = U.p6 >> 16u;
+    let sH = U.p7 & 0xFFFFu;
+    let sW = U.p7 >> 16u;
+    let pH = i32(U.p8 & 0xFFFFu);
+    let pW = i32(U.p8 >> 16u);
+    let is_avg = (U.p11 & 1u) != 0u;
+    let count_pad = ((U.p11 >> 1u) & 1u) != 0u;
+    let in_f16 = (U.p11 >> 2u) & 1u;
+
+    let x_base = bc * Hin * Win;
+    let hi0 = i32(ho * sH) - pH;
+    let wi0 = i32(wo * sW) - pW;
+
+    var out_v: f32 = 0.0;
+    if (is_avg) {
+        var sum: f32 = 0.0;
+        var valid: u32 = 0u;
+        for (var kh: u32 = 0u; kh < Kh; kh = kh + 1u) {
+            let hi = hi0 + i32(kh);
+            if (hi >= 0 && hi < i32(Hin)) {
+                let row_off = x_base + u32(hi) * Win;
+                for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
+                    let wi = wi0 + i32(kw);
+                    if (wi >= 0 && wi < i32(Win)) {
+                        sum = sum + arena_load(U.p9, row_off + u32(wi), in_f16);
+                        valid = valid + 1u;
+                    }
+                }
+            }
+        }
+        let denom = select(max(1u, valid), Kh * Kw, count_pad);
+        out_v = sum / f32(denom);
+    } else {
+        var mx: f32 = -3.402823466e+38;
+        for (var kh: u32 = 0u; kh < Kh; kh = kh + 1u) {
+            let hi = hi0 + i32(kh);
+            if (hi >= 0 && hi < i32(Hin)) {
+                let row_off = x_base + u32(hi) * Win;
+                for (var kw: u32 = 0u; kw < Kw; kw = kw + 1u) {
+                    let wi = wi0 + i32(kw);
+                    if (wi >= 0 && wi < i32(Win)) {
+                        mx = max(mx, arena_load(U.p9, row_off + u32(wi), in_f16));
+                    }
+                }
+            }
+        }
+        out_v = mx;
+    }
+    arena_store_f32(U.p10, (bc * Hout + ho) * Wout + wo, out_v);
+}
+
+// 30. ffn_act_mul_op: In-place h0 = act(h0) * (has_mul ? w0[i] : 1.0) on arena (bound to tmp0)
+//     p0=N, p1=act_kind (0=silu,1=gelu,2=gelu_tanh,3=relu), p2=has_mul
+@compute @workgroup_size(64)
+fn ffn_act_mul_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= U.p0) { return; }
+    var v = apply_act_f32(bitcast<f32>(arena[i]), U.p1);
+    if (U.p2 != 0u) {
+        v = v * ld_w0_f32(i);
+    }
+    arena[i] = bitcast<u32>(v);
+}
+
+// 31. fill_bias_op: Fill [M, N] with bias w0[n] (if p3!=0) or 0.0
+//     p0=M*N, p1=N, p2=out_wOff, p3=has_bias
+@compute @workgroup_size(64)
+fn fill_bias_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= U.p0) { return; }
+    let v = select(0.0, ld_w0_f32(i % U.p1), U.p3 != 0u);
+    arena_store_f32(U.p2, i, v);
+}
+
+// 32. accum_x_op: y[i] += x[i] (reads x from arena[in_wOff], adds into arena[out_wOff] or scratch_out[out_wOff])
+//     p0=N, p1=in_wOff, p2=out_wOff, p3=in_f16
+@compute @workgroup_size(64)
+fn accum_x_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= U.p0) { return; }
+    let x = arena_load(U.p1, i, U.p3);
+    if (U.out_scratch != 0u) {
+        let prev = bitcast<f32>(scratch_out[U.p2 + i]);
+        scratch_out[U.p2 + i] = bitcast<u32>(prev + x);
+    } else {
+        let prev = bitcast<f32>(arena[U.p2 + i]);
+        arena[U.p2 + i] = bitcast<u32>(prev + x);
+    }
+}
+
+// 33. kv_cache_assemble_op: Pass 1 of kv_cache_update
+//     Reads old cache from w0 (slotBuf) and new input from arena[in_wOff],
+//     writes compact live [outer, new_len, inner] to arena[out_wOff].
+//     p0=total_out_elems, p1=max_len, p2=new_len, p3=t_new, p4=inner,
+//     p5=keep, p6=src_shift, p7=in_skip, p8=in_wOff, p9=out_wOff, p10=dtype_mode (0=F32/I32, 1=F16, 2=I64)
+@compute @workgroup_size(64)
+fn kv_cache_assemble_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tid = gid.x;
+    let total = U.p0;
+    let max_len = U.p1;
+    let new_len = U.p2;
+    let t_new = U.p3;
+    let inner = U.p4;
+    let keep = U.p5;
+    let src_shift = U.p6;
+    let in_skip = U.p7;
+    let dt_mode = U.p10;
+
+    if (dt_mode == 1u) {
+        // Pair-threaded F16 output word (zero write races even for odd inner!)
+        let e0 = tid * 2u;
+        if (e0 >= total) { return; }
+        var packed: u32 = 0u;
+        for (var k: u32 = 0u; k < 2u; k = k + 1u) {
+            let e = e0 + k;
+            var h: u32 = 0u;
+            if (e < total) {
+                let in_i = e % inner;
+                let tmp = e / inner;
+                let t = tmp % new_len;
+                let o = tmp / new_len;
+                if (t < keep) {
+                    let s_idx = (o * max_len + (t + src_shift)) * inner + in_i;
+                    h = w0_load_u16(0u, s_idx);
+                } else {
+                    let i_idx = (o * t_new + (t - keep + in_skip)) * inner + in_i;
+                    h = arena_load_u16(U.p8, i_idx);
+                }
+            }
+            packed = packed | (h << (k * 16u));
+        }
+        arena[U.p9 + tid] = packed;
+        return;
+    }
+
+    if (tid >= total) { return; }
+    let in_i = tid % inner;
+    let tmp = tid / inner;
+    let t = tmp % new_len;
+    let o = tmp / new_len;
+    if (dt_mode == 2u) {
+        if (t < keep) {
+            let s_idx = (o * max_len + (t + src_shift)) * inner + in_i;
+            arena[U.p9 + tid * 2u] = w0[s_idx * 2u];
+            arena[U.p9 + tid * 2u + 1u] = w0[s_idx * 2u + 1u];
+        } else {
+            let i_idx = (o * t_new + (t - keep + in_skip)) * inner + in_i;
+            arena[U.p9 + tid * 2u] = arena[U.p8 + i_idx * 2u];
+            arena[U.p9 + tid * 2u + 1u] = arena[U.p8 + i_idx * 2u + 1u];
+        }
+    } else {
+        if (t < keep) {
+            let s_idx = (o * max_len + (t + src_shift)) * inner + in_i;
+            arena[U.p9 + tid] = w0[s_idx];
+        } else {
+            let i_idx = (o * t_new + (t - keep + in_skip)) * inner + in_i;
+            arena[U.p9 + tid] = arena[U.p8 + i_idx];
+        }
+    }
+}
+
+// 34. kv_cache_commit_op: Pass 2 of kv_cache_update
+//     Copies compact live [outer, new_len, inner] from w0[out_wOff] (arena) into arena (slotBuf) [outer, max_len, inner].
+//     p0=total_live_or_slot_elems, p1=max_len, p2=new_len, p3=inner, p4=src_wOff, p5=dtype_mode (0=F32/I32, 1=F16, 2=I64)
+@compute @workgroup_size(64)
+fn kv_cache_commit_op(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let tid = gid.x;
+    let total = U.p0;
+    let max_len = U.p1;
+    let new_len = U.p2;
+    let inner = U.p3;
+    let dt_mode = U.p5;
+
+    if (dt_mode == 1u) {
+        // Pair-threaded over slotBuf words (total = outer * max_len * inner)
+        let e0 = tid * 2u;
+        if (e0 >= total) { return; }
+        var packed: u32 = 0u;
+        for (var k: u32 = 0u; k < 2u; k = k + 1u) {
+            let e = e0 + k;
+            var h: u32 = 0u;
+            if (e < total) {
+                let in_i = e % inner;
+                let tmp = e / inner;
+                let t = tmp % max_len;
+                let o = tmp / max_len;
+                if (t < new_len) {
+                    let src_idx = (o * new_len + t) * inner + in_i;
+                    h = w0_load_u16(U.p4, src_idx);
+                }
+            }
+            packed = packed | (h << (k * 16u));
+        }
+        arena[tid] = packed;
+        return;
+    }
+
+    if (tid >= total) { return; }
+    let in_i = tid % inner;
+    let tmp = tid / inner;
+    let t = tmp % new_len;
+    let o = tmp / new_len;
+    let dst_idx = (o * max_len + t) * inner + in_i;
+    if (dt_mode == 2u) {
+        arena[dst_idx * 2u] = w0[U.p4 + tid * 2u];
+        arena[dst_idx * 2u + 1u] = w0[U.p4 + tid * 2u + 1u];
+    } else {
+        arena[dst_idx] = w0[U.p4 + tid];
+    }
 }
 `;
 
@@ -1571,8 +2781,13 @@ function canExecuteOnWebGPU(rawGraph) {
     const t = typeof entry === "number" ? tensorById.get(entry) : entry;
     if (!t || typeof t !== "object") return true;
     const dt = normalizeDtypeStr(t.dtype || "f32");
-    return dt === "F32" || dt === "F16";
+    return dt === "F32" || dt === "F16" || dt === "I32" || dt === "I64";
   };
+  if (Array.isArray(rawGraph.tensors)) {
+    for (const t of rawGraph.tensors) {
+      if (!checkTensorDtype(t)) return false;
+    }
+  }
   if (Array.isArray(rawGraph.inputs)) {
     for (const inp of rawGraph.inputs) {
       if (!checkTensorDtype(inp)) return false;
@@ -1584,10 +2799,8 @@ function canExecuteOnWebGPU(rawGraph) {
     }
   }
   for (const op of rawGraph.ops) {
-    if (!op || !WEBGPU_SUPPORTED_OPS.has(op.op)) return false;
-    if (op.op === "e8_linear" && op.weights && (op.weights.lrq_u || op.weights.lrq_v)) {
-      return false;
-    }
+    const opName = op ? String(op.op || op.type || "").toLowerCase() : "";
+    if (!WEBGPU_SUPPORTED_OPS.has(opName)) return false;
   }
   return true;
 }
@@ -1689,10 +2902,19 @@ export class KiriWebSession {
     this._gpuScratchOutBuf = null;
     this._gpuScratchOutFloats = 0;
     this._gpuBasisTmpBuf = null;
+    this._gpuLrqTmpBuf = null;
+    this._gpuFfnTmp0Buf = null;
+    this._gpuFfnTmp1Buf = null;
     this._gpuGraphModule = null;
     this._gpuGraphPipelines = null;
     this._gpuGraphBgl = null;
     this._gpuDummyBuf = null;
+    this._gpuDummyRwBuf = null;
+    /** @type {Array<{name: string, buf: GPUBuffer, curLen: number, prevLen: number, newLen: number, tNew: number, keep: number, srcShift: number, inSkip: number, maxLen: number, axis: number, ring: boolean, dtype: string, elemBytes: number, opIndex: number}>} */
+    this._gpuKvSlots = [];
+    /** @type {Map<number, object>} */
+    this._gpuKvSlotByOp = new Map();
+    this._hasKvCacheOps = false;
     /** @type {Map<string, GPUBuffer>} */
     this._gpuWeightBufs = new Map();
     /** @type {Map<string, GPUBuffer>} */
@@ -1703,7 +2925,7 @@ export class KiriWebSession {
     this._gpuOutputReadbacks = new Map();
     /** @type {Map<string, Float32Array>} */
     this._gpuOutputCache = new Map();
-    /** @type {Map<string, Uint16Array | Float32Array>} */
+    /** @type {Map<string, Uint16Array | Float32Array | Int32Array | BigInt64Array>} */
     this._gpuOutputRawCache = new Map();
     this._gpuCompiledOps = [];
   }
@@ -1944,6 +3166,7 @@ export class KiriWebSession {
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       ],
     });
     const pl = device.createPipelineLayout({
@@ -1965,6 +3188,27 @@ export class KiriWebSession {
       "conv2d_op",
       "rope_op",
       "transpose_op",
+      "glu_op",
+      "softmax_op",
+      "rel_shift_op",
+      "batch_norm_op",
+      "group_norm_op",
+      "concat_copy_op",
+      "slice_op",
+      "gather_take_op",
+      "gather_torch_op",
+      "where_op",
+      "embedding_op",
+      "reduce_op",
+      "argmax_op",
+      "conv_transpose1d_op",
+      "pool1d_op",
+      "pool2d_op",
+      "ffn_act_mul_op",
+      "fill_bias_op",
+      "accum_x_op",
+      "kv_cache_assemble_op",
+      "kv_cache_commit_op",
     ]) {
       this._gpuGraphPipelines[ep] = device.createComputePipeline({
         label: `kiri_graph_${ep}`,
@@ -1981,6 +3225,14 @@ export class KiriWebSession {
     device.queue.writeBuffer(this._gpuDummyBuf, 0, new Float32Array(1));
     this._gpuOwnedBufs.push(this._gpuDummyBuf);
 
+    this._gpuDummyRwBuf = device.createBuffer({
+      label: "kiri_graph_dummy_rw",
+      size: 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this._gpuDummyRwBuf, 0, new Float32Array(1));
+    this._gpuOwnedBufs.push(this._gpuDummyRwBuf);
+
     // 2. Allocate ONE contiguous static activation arena GPUBuffer
     const arenaSize = Math.max(WEBGPU_ALIGN, align4(this._plan.arenaBytes));
     this._gpuArenaBuf = device.createBuffer({
@@ -1990,14 +3242,23 @@ export class KiriWebSession {
     });
     this._gpuOwnedBufs.push(this._gpuArenaBuf);
 
-    // 3. Determine max scratch sizes (kernel input copy + F16 output staging + shared_basis tmp)
+    // 3. Determine max scratch sizes (kernel input copy + F16 output staging + shared_basis/LRQ/FFN tmp)
     let maxKernelInBytes = 0;
     let maxBasisTmpFloats = 0;
+    let maxLrqTmpFloats = 0;
+    let maxFfnTmp0Floats = 0;
+    let maxFfnTmp1Floats = 0;
     let maxF16OutFloats = 0;
 
     for (const op of this._graph.ops) {
       const outAlloc = this._plan.allocations.get(op.outputs[0]);
-      if (outAlloc && outAlloc.dtype === "F16" && op.op !== "cast" && op.op !== "reshape") {
+      if (
+        outAlloc &&
+        outAlloc.dtype === "F16" &&
+        op.op !== "cast" &&
+        op.op !== "reshape" &&
+        op.op !== "kv_cache_update"
+      ) {
         if (outAlloc.numel > maxF16OutFloats) maxF16OutFloats = outAlloc.numel;
       }
 
@@ -2010,16 +3271,43 @@ export class KiriWebSession {
       ) {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
         if (inAlloc.size > maxKernelInBytes) maxKernelInBytes = inAlloc.size;
+        if (op.op === "e8_linear" && op.weights.lrq_u && op.weights.lrq_v) {
+          const K = inAlloc.shape[inAlloc.shape.length - 1];
+          const M = inAlloc.numel / K;
+          const vEntry = this._safetensors.tensors.get(op.weights.lrq_v);
+          const R = vEntry ? vEntry.shape[0] : 0;
+          if (M * R > maxLrqTmpFloats) maxLrqTmpFloats = M * R;
+        }
       } else if (op.op === "shared_basis_linear") {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
-        const needIn = inAlloc.dtype === "F16" ? inAlloc.numel * 4 : inAlloc.size;
-        if (needIn > maxKernelInBytes) maxKernelInBytes = needIn;
         const K = inAlloc.shape[inAlloc.shape.length - 1];
         const M = inAlloc.numel / K;
-        const bKey = op.weights.basis_weight || op.weights.basis || op.weights.v_weight || op.weights.V;
-        const bEntry = bKey ? this._safetensors.tensors.get(bKey) : null;
-        const R = op.attrs.rank || (bEntry ? bEntry.shape[0] : 0);
+        const isCol = String(op.attrs.mode || "row").toLowerCase() === "col";
+        const firstKey = isCol
+          ? (op.weights.coeff || op.weights.C || op.weights.c || op.weights.coeffs)
+          : (op.weights.basis_weight || op.weights.basis || op.weights.V || op.weights.v || op.weights.basis_v || op.weights.v_weight);
+        const firstEntry = firstKey ? this._safetensors.tensors.get(firstKey) : null;
+        const R = op.attrs.rank || (firstEntry ? firstEntry.shape[0] : 0);
         if (M * R > maxBasisTmpFloats) maxBasisTmpFloats = M * R;
+      } else if (op.op === "affine_bypass_ffn") {
+        const inAlloc = this._plan.allocations.get(op.inputs[0]);
+        const K = inAlloc.shape[inAlloc.shape.length - 1];
+        const M = inAlloc.numel / K;
+        const w = op.weights;
+        const baKey = w.bypass_a;
+        const bbKey = w.bypass_b || w.bypass_weight;
+        const w1Key = w.w1 || w.up_weight || w.fc1_weight || w.inner_w1;
+        const w2Key = w.w2 || w.down_weight || w.fc2_weight || w.inner_w2;
+        const wgKey = w.w_gate || w.gate_weight || w.inner_w_gate;
+        if (baKey && bbKey) {
+          const R = this._safetensors.tensors.get(baKey)?.shape[0] || 0;
+          if (M * R > maxFfnTmp0Floats) maxFfnTmp0Floats = M * R;
+        }
+        if (w1Key && w2Key) {
+          const R2 = this._safetensors.tensors.get(w1Key)?.shape[0] || 0;
+          if (M * R2 > maxFfnTmp0Floats) maxFfnTmp0Floats = M * R2;
+          if (wgKey && M * R2 > maxFfnTmp1Floats) maxFfnTmp1Floats = M * R2;
+        }
       }
     }
 
@@ -2050,6 +3338,33 @@ export class KiriWebSession {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
       });
       this._gpuOwnedBufs.push(this._gpuBasisTmpBuf);
+    }
+
+    if (maxLrqTmpFloats > 0) {
+      this._gpuLrqTmpBuf = device.createBuffer({
+        label: "kiri_lrq_tmp",
+        size: align4(maxLrqTmpFloats * 4),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this._gpuOwnedBufs.push(this._gpuLrqTmpBuf);
+    }
+
+    if (maxFfnTmp0Floats > 0) {
+      this._gpuFfnTmp0Buf = device.createBuffer({
+        label: "kiri_ffn_tmp0",
+        size: align4(maxFfnTmp0Floats * 4),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this._gpuOwnedBufs.push(this._gpuFfnTmp0Buf);
+    }
+
+    if (maxFfnTmp1Floats > 0) {
+      this._gpuFfnTmp1Buf = device.createBuffer({
+        label: "kiri_ffn_tmp1",
+        size: align4(maxFfnTmp1Floats * 4),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      });
+      this._gpuOwnedBufs.push(this._gpuFfnTmp1Buf);
     }
 
     // 4. Pre-allocate output readback staging buffers (sized for max shape)
@@ -2102,22 +3417,24 @@ export class KiriWebSession {
   }
 
   _allocGraphUniform() {
-    const uData = new ArrayBuffer(64);
+    const uData = new ArrayBuffer(80);
     const uBuf = this._webgpu.device.createBuffer({
-      size: 64,
+      size: 80,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this._gpuOwnedBufs.push(uBuf);
     return { uBuf, uData, dv: new DataView(uData) };
   }
 
-  _writeGraphUniform(uRec, params, f0 = 0.0, f1 = 0.0) {
+  _writeGraphUniform(uRec, params, f0 = 0.0, f1 = 0.0, outScratch = 0) {
     const { dv, uBuf, uData } = uRec;
-    for (let i = 0; i < 14; i++) {
+    for (let i = 0; i < 16; i++) {
       dv.setUint32(i * 4, (params[i] ?? 0) >>> 0, true);
     }
-    dv.setFloat32(56, f0, true);
-    dv.setFloat32(60, f1, true);
+    dv.setFloat32(64, f0, true);
+    dv.setFloat32(68, f1, true);
+    dv.setUint32(72, outScratch >>> 0, true);
+    dv.setUint32(76, 0, true);
     this._webgpu.device.queue.writeBuffer(uBuf, 0, uData);
   }
 
@@ -2136,7 +3453,7 @@ export class KiriWebSession {
     this._webgpu.device.queue.writeBuffer(uRec.uBuf, 0, uRec.uData);
   }
 
-  _makeGraphBindGroup(uBuf, arenaBuf, w0Buf, w1Buf, w2Buf = null) {
+  _makeGraphBindGroup(uBuf, arenaBuf, w0Buf, w1Buf, w2Buf = null, scratchOutBuf = null) {
     return this._webgpu.device.createBindGroup({
       layout: this._gpuGraphBgl,
       entries: [
@@ -2145,6 +3462,7 @@ export class KiriWebSession {
         { binding: 2, resource: { buffer: w0Buf || this._gpuDummyBuf } },
         { binding: 3, resource: { buffer: w1Buf || this._gpuDummyBuf } },
         { binding: 4, resource: { buffer: w2Buf || this._gpuDummyBuf } },
+        { binding: 5, resource: { buffer: scratchOutBuf || this._gpuDummyRwBuf } },
       ],
     });
   }
@@ -2200,33 +3518,21 @@ export class KiriWebSession {
     const out0W = out0.offset >>> 2;
     const in0F16 = in0.dtype === "F16" ? 1 : 0;
     const outIsF16 = out0.dtype === "F16";
+    const outScratch = outIsF16 ? 1 : 0;
+    const outScratchBuf = outIsF16 ? this._gpuScratchOutBuf : null;
+    const dstW = outIsF16 ? 0 : out0W;
     const w = op.weights;
     const a = op.attrs;
-
-    // For GRAPH_OPS_WGSL ops writing F16 output: write F32 into _gpuScratchOutBuf (wordOff 0) then post-cast to arena F16
-    const targetBuf = outIsF16 ? this._gpuScratchOutBuf : this._gpuArenaBuf;
-    const targetWOff = outIsF16 ? 0 : out0W;
 
     switch (op.op) {
       case "layer_norm": {
         const eps = Number(a.eps ?? 1e-5);
-        const wBuf = w.weight ? this._getGpuWeightF32(w.weight) : null;
-        const bBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
+        const wKey = w.weight || w.gamma;
+        const bKey = w.bias || w.beta;
+        const wBuf = wKey ? this._getGpuWeightF32(wKey) : null;
+        const bBuf = bKey ? this._getGpuWeightF32(bKey) : null;
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, outIsF16 ? this._gpuArenaBuf : this._gpuArenaBuf, wBuf, bBuf);
-        // Note: if outIsF16 we cannot bind arena AND scratchOut both to binding 1; instead read arena -> scratchOut via w0?
-        // Simpler: if outIsF16, layer_norm writes to arena F32? No, arena slot is only F16 bytes!
-        // Instead we handle outIsF16 cleanly by copying scratchOut if needed or running directly when F32:
-        if (outIsF16) {
-          // For F16 output on graph ops, copy in0 to scratchOut? No, arena has in0! We keep F32 in scratchOut only for kernel ops,
-          // OR use a dedicated helper if graph op outputs F16. Let's support F16 outputs cleanly for ALL ops:
-          // Actually for layer_norm/rms_norm/etc., out0 in arena is F16 (2B/elem), so we can't write 4B/elem into arena[out0W].
-          // Note: all standard Transformer graphs use `cast` to convert F32 <-> F16, or F16 inputs to quantized linears.
-          // If an op directly has F16 output on WebGPU, throw a clear hint or handle via scratch when possible.
-          throw new Error(
-            `Op '${op.id}' (${op.op}) with direct F16 output on WebGPU should emit F32 followed by 'cast' to F16`,
-          );
-        }
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.layer_norm,
@@ -2238,22 +3544,23 @@ export class KiriWebSession {
             const s = this._activeShapes.get(in0Name);
             const D = s[s.length - 1];
             const M = numelOf(s) / D;
-            this._writeGraphUniform(uRec, [M, D, in0W, out0W, wBuf ? 1 : 0, bBuf ? 1 : 0, in0F16], eps, 0);
-            step.gx = Math.max(1, M);
+            const g = split2DGrid(M);
+            this._writeGraphUniform(uRec, [M, D, in0W, dstW, wBuf ? 1 : 0, bBuf ? 1 : 0, in0F16, g.strideX], eps, 0, outScratch);
+            step.gx = g.gx;
+            step.gy = g.gy;
           },
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "rms_norm": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (rms_norm) with direct F16 output should use 'cast'`);
-        }
         const eps = Number(a.eps ?? 1e-6);
-        const wBuf = w.weight ? this._getGpuWeightF32(w.weight) : null;
+        const wKey = w.weight || w.gamma;
+        const wBuf = wKey ? this._getGpuWeightF32(wKey) : null;
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, null);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, null, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.rms_norm,
@@ -2265,21 +3572,109 @@ export class KiriWebSession {
             const s = this._activeShapes.get(in0Name);
             const D = s[s.length - 1];
             const M = numelOf(s) / D;
-            this._writeGraphUniform(uRec, [M, D, in0W, out0W, wBuf ? 1 : 0, 0, in0F16], eps, 0);
-            step.gx = Math.max(1, M);
+            const g = split2DGrid(M);
+            this._writeGraphUniform(uRec, [M, D, in0W, dstW, wBuf ? 1 : 0, 0, in0F16, g.strideX], eps, 0, outScratch);
+            step.gx = g.gx;
+            step.gy = g.gy;
           },
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "batch_norm": {
+        const eps = Number(a.eps ?? 1e-5);
+        const meanKey = w.running_mean || w.mean;
+        const varKey = w.running_var || w.var;
+        const gammaKey = w.weight || w.gamma;
+        const betaKey = w.bias || w.beta;
+        const meanArr = this._safetensors.tensors.get(meanKey).asFloat32();
+        const varArr = this._safetensors.tensors.get(varKey).asFloat32();
+        const gammaArr = gammaKey ? this._safetensors.tensors.get(gammaKey).asFloat32() : null;
+        const betaArr = betaKey ? this._safetensors.tensors.get(betaKey).asFloat32() : null;
+        const C = in0.shape[1];
+        const scaleArr = new Float32Array(C);
+        const shiftArr = new Float32Array(C);
+        for (let c = 0; c < C; c++) {
+          const sc = (gammaArr ? gammaArr[c] : 1.0) / Math.sqrt(varArr[c] + eps);
+          scaleArr[c] = sc;
+          shiftArr[c] = (betaArr ? betaArr[c] : 0.0) - meanArr[c] * sc;
+        }
+        const scaleBuf = rt.uploadBuffer(scaleArr);
+        const shiftBuf = rt.uploadBuffer(shiftArr);
+        this._gpuOwnedBufs.push(scaleBuf, shiftBuf);
+
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, scaleBuf, shiftBuf, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.batch_norm_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const s = this._activeShapes.get(in0Name);
+            const total = numelOf(s);
+            const inner = total / (s[0] * s[1]);
+            this._writeGraphUniform(uRec, [total, s[1], inner, in0W, dstW, in0F16], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(total, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "group_norm": {
+        const eps = Number(a.eps ?? 1e-5);
+        const G = Number(a.num_groups ?? a.groups ?? 1);
+        const wKey = w.weight || w.gamma;
+        const bKey = w.bias || w.beta;
+        const wBuf = wKey ? this._getGpuWeightF32(wKey) : null;
+        const bBuf = bKey ? this._getGpuWeightF32(bKey) : null;
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.group_norm_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const s = this._activeShapes.get(in0Name);
+            const B = s[0];
+            const C = s[1];
+            const inner = numelOf(s) / (B * C);
+            const g = split2DGrid(B * G);
+            this._writeGraphUniform(
+              uRec,
+              [B * G, C, G, inner, in0W, dstW, wBuf ? 1 : 0, bBuf ? 1 : 0, in0F16, g.strideX],
+              eps,
+              0,
+              outScratch,
+            );
+            step.gx = g.gx;
+            step.gy = g.gy;
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "silu":
       case "gelu":
       case "relu":
-      case "scale": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (${op.op}) with direct F16 output should use 'cast'`);
-        }
+      case "scale":
+      case "neg":
+      case "exp":
+      case "log":
+      case "sqrt":
+      case "tanh":
+      case "sigmoid": {
         let mode = 0;
         let alpha = 1.0;
         if (op.op === "silu") mode = 0;
@@ -2292,9 +3687,15 @@ export class KiriWebSession {
           } else {
             alpha = Number(a.scale ?? a.alpha ?? a.factor ?? 1.0);
           }
-        }
+        } else if (op.op === "neg") mode = 5;
+        else if (op.op === "exp") mode = 6;
+        else if (op.op === "log") mode = 7;
+        else if (op.op === "sqrt") mode = 8;
+        else if (op.op === "tanh") mode = 9;
+        else if (op.op === "sigmoid") mode = 10;
+
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.unary_op,
@@ -2304,28 +3705,109 @@ export class KiriWebSession {
           gz: 1,
           update: () => {
             const N = numelOf(this._activeShapes.get(in0Name));
-            this._writeGraphUniform(uRec, [N, in0W, out0W, mode, 0, 0, in0F16], alpha, 0);
+            this._writeGraphUniform(uRec, [N, in0W, dstW, mode, 0, 0, in0F16], alpha, 0, outScratch);
             step.gx = Math.max(1, ceilDiv(N, 64));
           },
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "pow": {
+        if (op.inputs.length >= 2) {
+          const in1Name = op.inputs[1];
+          const in1 = allocs.get(in1Name);
+          const in1W = in1.offset >>> 2;
+          const in1F16 = in1.dtype === "F16" ? 1 : 0;
+          const uRec = this._allocGraphUniform();
+          const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+          const step = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.binary_op,
+            bindGroup: bg,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const sa = this._activeShapes.get(in0Name);
+              const sb = this._activeShapes.get(in1Name);
+              const N = numelOf(this._activeShapes.get(out0Name));
+              const fastFlat = shapesEqual(sa, sb) ? 1 : 0;
+              const p4 = 4 | (in0F16 << 8) | (in1F16 << 9) | (fastFlat << 10);
+              if (fastFlat) {
+                this._writeGraphUniform(uRec, [N, in0W, in1W, dstW, p4, 1, 1, 1], 1.0, 0, outScratch);
+              } else {
+                const bc = compute4dBroadcast(sa, sb);
+                this._writeGraphUniform(
+                  uRec,
+                  [
+                    N,
+                    in0W,
+                    in1W,
+                    dstW,
+                    p4,
+                    bc.outD[1],
+                    bc.outD[2],
+                    bc.outD[3],
+                    bc.aS[0],
+                    bc.aS[1],
+                    bc.aS[2],
+                    bc.aS[3],
+                    bc.bS[0],
+                    bc.bS[1],
+                    bc.bS[2],
+                    bc.bS[3],
+                  ],
+                  1.0,
+                  0,
+                  outScratch,
+                );
+              }
+              step.gx = Math.max(1, ceilDiv(N, 64));
+            },
+          };
+          step.update();
+          this._gpuCompiledOps.push(step);
+        } else {
+          const exponent = Number(a.exponent ?? a.exp ?? 1.0);
+          const uRec = this._allocGraphUniform();
+          const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+          const step = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.unary_op,
+            bindGroup: bg,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const N = numelOf(this._activeShapes.get(in0Name));
+              this._writeGraphUniform(uRec, [N, in0W, dstW, 11, 0, 0, in0F16], exponent, 0, outScratch);
+              step.gx = Math.max(1, ceilDiv(N, 64));
+            },
+          };
+          step.update();
+          this._gpuCompiledOps.push(step);
+        }
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "add":
       case "residual_add":
-      case "mul": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (${op.op}) with direct F16 output should use 'cast'`);
-        }
+      case "mul":
+      case "sub":
+      case "div": {
         const in1Name = op.inputs[1];
         const in1 = allocs.get(in1Name);
         const in1W = in1.offset >>> 2;
         const in1F16 = in1.dtype === "F16" ? 1 : 0;
-        const mode = op.op === "mul" ? 1 : 0;
+        let mode = 0;
+        if (op.op === "mul") mode = 1;
+        else if (op.op === "sub") mode = 2;
+        else if (op.op === "div") mode = 3;
         const alpha = op.op === "residual_add" ? Number(a.alpha ?? 1.0) : 1.0;
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.binary_op,
@@ -2334,21 +3816,587 @@ export class KiriWebSession {
           gy: 1,
           gz: 1,
           update: () => {
+            const sa = this._activeShapes.get(in0Name);
+            const sb = this._activeShapes.get(in1Name);
             const N = numelOf(this._activeShapes.get(out0Name));
-            const N1 = numelOf(this._activeShapes.get(in1Name));
-            this._writeGraphUniform(uRec, [N, in0W, in1W, out0W, mode, N1, in0F16, in1F16], alpha, 0);
+            const fastFlat = shapesEqual(sa, sb) ? 1 : 0;
+            const p4 = mode | (in0F16 << 8) | (in1F16 << 9) | (fastFlat << 10);
+            if (fastFlat) {
+              this._writeGraphUniform(uRec, [N, in0W, in1W, dstW, p4, 1, 1, 1], alpha, 0, outScratch);
+            } else {
+              const bc = compute4dBroadcast(sa, sb);
+              this._writeGraphUniform(
+                uRec,
+                [
+                  N,
+                  in0W,
+                  in1W,
+                  dstW,
+                  p4,
+                  bc.outD[1],
+                  bc.outD[2],
+                  bc.outD[3],
+                  bc.aS[0],
+                  bc.aS[1],
+                  bc.aS[2],
+                  bc.aS[3],
+                  bc.bS[0],
+                  bc.bS[1],
+                  bc.bS[2],
+                  bc.bS[3],
+                ],
+                alpha,
+                0,
+                outScratch,
+              );
+            }
             step.gx = Math.max(1, ceilDiv(N, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "where": {
+        const aName = op.inputs[1];
+        const bName = op.inputs[2];
+        const aAlloc = allocs.get(aName);
+        const bAlloc = allocs.get(bName);
+        const cDt = dtypeCode(in0.dtype);
+        const aDt = dtypeCode(aAlloc.dtype);
+        const bDt = dtypeCode(bAlloc.dtype);
+        const oDt = dtypeCode(out0.dtype);
+        const descData = new Uint32Array(16);
+        const descBuf = rt.device.createBuffer({
+          label: `kiri_where_desc_${op.id}`,
+          size: 64,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this._gpuOwnedBufs.push(descBuf);
+
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, descBuf, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.where_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const sc = this._activeShapes.get(in0Name);
+            const sa = this._activeShapes.get(aName);
+            const sb = this._activeShapes.get(bName);
+            const N = numelOf(this._activeShapes.get(out0Name));
+            const fastFlat = shapesEqual(sc, sa) && shapesEqual(sc, sb) ? 1 : 0;
+            if (!fastFlat) {
+              const bc = compute4dBroadcast3(sc, sa, sb);
+              for (let k = 0; k < 4; k++) {
+                descData[k] = bc.outD[k];
+                descData[4 + k] = bc.cS[k];
+                descData[8 + k] = bc.aS[k];
+                descData[12 + k] = bc.bS[k];
+              }
+              rt.device.queue.writeBuffer(descBuf, 0, descData);
+            }
+            this._writeGraphUniform(
+              uRec,
+              [N, in0W, aAlloc.offset >>> 2, bAlloc.offset >>> 2, dstW, cDt, aDt, bDt, oDt, fastFlat],
+              0,
+              0,
+              outScratch,
+            );
+            step.gx = Math.max(1, ceilDiv(N, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "glu": {
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.glu_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const ax = normalizeAxis(a.axis ?? a.dim ?? -1, inS.length);
+            const H = outS[ax];
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const total = numelOf(outS);
+            this._writeGraphUniform(uRec, [total, in0W, dstW, H, inner, in0F16], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(total, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "softmax":
+      case "log_softmax": {
+        const isLog = op.op === "log_softmax" ? 1 : 0;
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.softmax_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const ax = normalizeAxis(a.axis ?? a.dim ?? -1, inS.length);
+            const D = inS[ax];
+            let outer = 1;
+            for (let i = 0; i < ax; i++) outer *= inS[i];
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const totalSlices = outer * inner;
+            const g = split2DGrid(totalSlices);
+            this._writeGraphUniform(uRec, [totalSlices, D, inner, in0W, dstW, isLog, in0F16, g.strideX], 0, 0, outScratch);
+            step.gx = g.gx;
+            step.gy = g.gy;
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "rel_shift": {
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.rel_shift_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const nd = inS.length;
+            const T = inS[nd - 2];
+            const P = inS[nd - 1];
+            const Lout = outS[nd - 1];
+            const total = numelOf(outS);
+            this._writeGraphUniform(uRec, [total, T, P, Lout, in0W, dstW, in0F16], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(total, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "concat": {
+        const numIn = op.inputs.length;
+        const inAllocs = op.inputs.map((n) => allocs.get(n));
+        for (let ci = 0; ci < numIn; ci++) {
+          const inName = op.inputs[ci];
+          const inAlloc = inAllocs[ci];
+          const inDt = dtypeCode(inAlloc.dtype);
+          const uRec = this._allocGraphUniform();
+          const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+          const step = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.concat_copy_op,
+            bindGroup: bg,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const s0 = this._activeShapes.get(op.inputs[0]);
+              const si = this._activeShapes.get(inName);
+              const outS = this._activeShapes.get(out0Name);
+              const ax = normalizeAxis(a.axis ?? a.dim ?? -1, s0.length);
+              let inner = 1;
+              for (let i = ax + 1; i < s0.length; i++) inner *= s0[i];
+              let dstAxisOff = 0;
+              for (let j = 0; j < ci; j++) {
+                dstAxisOff += this._activeShapes.get(op.inputs[j])[ax];
+              }
+              const totalIn = numelOf(si);
+              this._writeGraphUniform(
+                uRec,
+                [totalIn, si[ax], outS[ax], inner, dstAxisOff, inAlloc.offset >>> 2, dstW, inDt],
+                0,
+                0,
+                outScratch,
+              );
+              step.gx = Math.max(1, ceilDiv(totalIn, 64));
+            },
+          };
+          step.update();
+          this._gpuCompiledOps.push(step);
+        }
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "slice": {
+        const inDt = dtypeCode(in0.dtype);
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.slice_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const ax = normalizeAxis(a.axis ?? a.dim ?? -1, inS.length);
+            const dim = inS[ax];
+            let st = Number(a.start ?? 0);
+            if (st < 0) st += dim;
+            st = Math.max(0, Math.min(dim, st));
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const totalOut = numelOf(outS);
+            this._writeGraphUniform(uRec, [totalOut, dim, outS[ax], inner, st, in0W, dstW, inDt], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(totalOut, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "gather": {
+        const hasIdxInput = op.inputs.length >= 2;
+        const idxName = hasIdxInput ? op.inputs[1] : null;
+        const idxAlloc = hasIdxInput ? allocs.get(idxName) : null;
+        const idxWeightEntry = !hasIdxInput && w.indices ? this._safetensors.tensors.get(w.indices) : null;
+        const idxWeightBuf = !hasIdxInput && w.indices ? this._getGpuWeightRaw(w.indices) : null;
+        if (!idxAlloc && !idxWeightEntry) {
+          throw new Error(`gather op '${op.id}' requires indices input or weight`);
+        }
+        const dataDt = dtypeCode(in0.dtype);
+        const idxDt = dtypeCode(idxAlloc ? idxAlloc.dtype : idxWeightEntry.dtype);
+        const idxFromW0 = hasIdxInput ? 0 : 1;
+        const idxWOff = hasIdxInput ? idxAlloc.offset >>> 2 : 0;
+        const modeStr = String(a.mode || "").toLowerCase();
+        const initIdxShape = hasIdxInput ? idxAlloc.shape : idxWeightEntry.shape;
+        const torchMode =
+          modeStr === "torch" ||
+          (modeStr === "" &&
+            in0.shape.length > 1 &&
+            initIdxShape.length === in0.shape.length &&
+            out0.shape.length === in0.shape.length);
+
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, idxWeightBuf, null, null, outScratchBuf);
+        const flags = (dataDt & 0xf) | ((idxDt & 0xf) << 4) | (idxFromW0 << 8);
+
+        if (torchMode) {
+          const step = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.gather_torch_op,
+            bindGroup: bg,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const ds = this._activeShapes.get(in0Name);
+              const os = this._activeShapes.get(out0Name);
+              const rank = ds.length;
+              if (rank > 4) throw new Error(`gather(torch) supports up to 4D, got ${rank}D`);
+              const ax = normalizeAxis(a.axis ?? a.dim ?? 0, rank);
+              const pad = 4 - rank;
+              const outD = [1, 1, 1, 1];
+              const dStrides = [0, 0, 0, 0];
+              let st = 1;
+              for (let i = rank - 1; i >= 0; i--) {
+                dStrides[pad + i] = st;
+                st *= ds[i];
+                outD[pad + i] = os[i];
+              }
+              const total = numelOf(os);
+              this._writeGraphUniform(
+                uRec,
+                [
+                  total,
+                  pad + ax,
+                  ds[ax],
+                  in0W,
+                  idxWOff,
+                  dstW,
+                  flags,
+                  outD[1],
+                  outD[2],
+                  outD[3],
+                  dStrides[0],
+                  dStrides[1],
+                  dStrides[2],
+                  dStrides[3],
+                ],
+                0,
+                0,
+                outScratch,
+              );
+              step.gx = Math.max(1, ceilDiv(total, 64));
+            },
+          };
+          step.update();
+          this._gpuCompiledOps.push(step);
+        } else {
+          const step = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.gather_take_op,
+            bindGroup: bg,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const ds = this._activeShapes.get(in0Name);
+              const is = hasIdxInput ? this._activeShapes.get(idxName) : idxWeightEntry.shape;
+              const os = this._activeShapes.get(out0Name);
+              const ax = normalizeAxis(a.axis ?? a.dim ?? 0, ds.length);
+              let inner = 1;
+              for (let i = ax + 1; i < ds.length; i++) inner *= ds[i];
+              const M = numelOf(is);
+              const total = numelOf(os);
+              this._writeGraphUniform(uRec, [total, ds[ax], M, inner, in0W, idxWOff, dstW, flags], 0, 0, outScratch);
+              step.gx = Math.max(1, ceilDiv(total, 64));
+            },
+          };
+          step.update();
+          this._gpuCompiledOps.push(step);
+        }
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "embedding": {
+        const wEntry = this._safetensors.tensors.get(w.weight);
+        const D = wEntry.shape[1];
+        const scalesKey = w.scales || w.weight_scales;
+        let wMode = 0;
+        let wBuf = null;
+        let sBuf = null;
+        let nG = 1;
+        let gSize = D;
+        if (wEntry.dtype === "I8" && scalesKey) {
+          wMode = 2;
+          wBuf = this._getGpuWeightRaw(w.weight);
+          const sEntry = this._safetensors.tensors.get(scalesKey);
+          sBuf = this._getGpuWeightF32(scalesKey);
+          nG = sEntry.shape.length >= 2 ? sEntry.shape[1] : 1;
+          const attrG = Number(a.group_size ?? 0);
+          gSize = attrG > 0 ? attrG : Math.max(1, ceilDiv(D, Math.max(1, nG)));
+        } else if (wEntry.dtype === "F16") {
+          wMode = 1;
+          wBuf = this._getGpuWeightRaw(w.weight);
+        } else {
+          wMode = 0;
+          wBuf = this._getGpuWeightF32(w.weight);
+        }
+        const idxDt = dtypeCode(in0.dtype);
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, sBuf, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.embedding_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const total = numelOf(this._activeShapes.get(in0Name)) * D;
+            this._writeGraphUniform(uRec, [total, D, in0W, dstW, idxDt, wMode, nG, gSize], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(total, 64));
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "reduce_sum":
+      case "reduce_mean": {
+        const isMean = op.op === "reduce_mean" ? 1 : 0;
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.reduce_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const ax = normalizeAxis(a.axis ?? a.dim ?? -1, inS.length);
+            const D = inS[ax];
+            let outer = 1;
+            for (let i = 0; i < ax; i++) outer *= inS[i];
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const totalSlices = outer * inner;
+            const g = split2DGrid(totalSlices);
+            this._writeGraphUniform(uRec, [totalSlices, D, inner, in0W, dstW, isMean, in0F16, g.strideX], 0, 0, outScratch);
+            step.gx = g.gx;
+            step.gy = g.gy;
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "argmax": {
+        const inDt = dtypeCode(in0.dtype);
+        const outIsI32 = out0.dtype === "I32" ? 1 : 0;
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.argmax_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const ax = normalizeAxis(a.axis ?? a.dim ?? -1, inS.length);
+            const D = inS[ax];
+            let outer = 1;
+            for (let i = 0; i < ax; i++) outer *= inS[i];
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const totalSlices = outer * inner;
+            const g = split2DGrid(totalSlices);
+            this._writeGraphUniform(uRec, [totalSlices, D, inner, in0W, out0W, inDt, outIsI32, g.strideX]);
+            step.gx = g.gx;
+            step.gy = g.gy;
           },
         };
         step.update();
         this._gpuCompiledOps.push(step);
         break;
       }
+      case "kv_cache_update": {
+        const ax = normalizeAxis(a.axis ?? 2, in0.shape.length);
+        const maxLen = Number(a.max_len ?? out0.shape[ax]);
+        const ring = Boolean(a.ring ?? false);
+        let maxOuter = 1;
+        for (let i = 0; i < ax; i++) maxOuter *= in0.shape[i];
+        let maxInner = 1;
+        for (let i = ax + 1; i < in0.shape.length; i++) maxInner *= in0.shape[i];
+        const capBytes = align4(maxOuter * maxLen * maxInner * out0.elemBytes);
+        const slotBuf = rt.device.createBuffer({
+          label: `kiri_kv_slot_${a.slot || op.index}`,
+          size: capBytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        this._gpuOwnedBufs.push(slotBuf);
+
+        const dtMode = out0.dtype === "F16" ? 1 : out0.dtype === "I64" ? 2 : 0;
+        const slot = {
+          name: String(a.slot || `kv_${op.index}`),
+          buf: slotBuf,
+          curLen: 0,
+          prevLen: 0,
+          newLen: Math.min(maxLen, in0.shape[ax]),
+          tNew: in0.shape[ax],
+          keep: 0,
+          srcShift: 0,
+          inSkip: 0,
+          maxLen,
+          axis: ax,
+          ring,
+          dtype: out0.dtype,
+          elemBytes: out0.elemBytes,
+          opIndex: op.index,
+        };
+        this._gpuKvSlots.push(slot);
+        this._gpuKvSlotByOp.set(op.index, slot);
+        this._hasKvCacheOps = true;
+
+        // Pass 1: assemble compact live [outer, newLen, inner] into arena[out0W] from slotBuf + arena[in0W]
+        const u1 = this._allocGraphUniform();
+        const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, slotBuf, null, null);
+        const step1 = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.kv_cache_assemble_op,
+          bindGroup: bg1,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            let outer = 1;
+            for (let i = 0; i < ax; i++) outer *= inS[i];
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const newLen = Math.max(1, slot.newLen);
+            const totalOut = outer * newLen * inner;
+            this._writeGraphUniform(u1, [
+              totalOut,
+              maxLen,
+              newLen,
+              Math.max(1, slot.tNew),
+              inner,
+              slot.keep,
+              slot.srcShift,
+              slot.inSkip,
+              in0W,
+              out0W,
+              dtMode,
+            ]);
+            const work = dtMode === 1 ? ceilDiv(totalOut, 2) : totalOut;
+            step1.gx = Math.max(1, ceilDiv(work, 64));
+          },
+        };
+        step1.update();
+        this._gpuCompiledOps.push(step1);
+
+        // Pass 2: commit compact live [outer, newLen, inner] from arena[out0W] into persistent slotBuf
+        const u2 = this._allocGraphUniform();
+        const bg2 = this._makeGraphBindGroup(u2.uBuf, slotBuf, this._gpuArenaBuf, null, null);
+        const step2 = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.kv_cache_commit_op,
+          bindGroup: bg2,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            let outer = 1;
+            for (let i = 0; i < ax; i++) outer *= inS[i];
+            let inner = 1;
+            for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
+            const newLen = Math.max(1, slot.newLen);
+            const total = dtMode === 1 ? outer * maxLen * inner : outer * newLen * inner;
+            this._writeGraphUniform(u2, [total, maxLen, newLen, inner, out0W, dtMode]);
+            const work = dtMode === 1 ? ceilDiv(total, 2) : total;
+            step2.gx = Math.max(1, ceilDiv(work, 64));
+          },
+        };
+        step2.update();
+        this._gpuCompiledOps.push(step2);
+        break;
+      }
       case "cast": {
-        let mode = 2; // F32 -> F32
+        let mode = 2; // F32/I32 -> F32/I32
         if (in0.dtype === "F32" && out0.dtype === "F16") mode = 0;
         else if (in0.dtype === "F16" && out0.dtype === "F32") mode = 1;
         else if (in0.dtype === "F16" && out0.dtype === "F16") mode = 3;
+        else if (in0.dtype === "I64" && out0.dtype === "I64") mode = 5;
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
         const step = {
@@ -2361,7 +4409,7 @@ export class KiriWebSession {
           update: () => {
             const N = numelOf(this._activeShapes.get(in0Name));
             this._writeGraphUniform(uRec, [N, in0W, out0W, mode]);
-            const work = mode === 0 || mode === 3 ? ceilDiv(N, 2) : N;
+            const work = mode === 0 || mode === 3 ? ceilDiv(N, 2) : mode === 5 ? N * 2 : N;
             step.gx = Math.max(1, ceilDiv(work, 64));
           },
         };
@@ -2371,7 +4419,7 @@ export class KiriWebSession {
       }
       case "reshape": {
         // WebGPU forbids copyBufferToBuffer(buf, ..., buf, ...); copy via cast_op inside arena
-        const copyMode = in0.dtype === "F16" ? 3 : 2;
+        const copyMode = in0.dtype === "F16" ? 3 : in0.dtype === "I64" ? 5 : 2;
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
         const step = {
@@ -2384,7 +4432,7 @@ export class KiriWebSession {
           update: () => {
             const N = numelOf(this._activeShapes.get(in0Name));
             this._writeGraphUniform(uRec, [N, in0W, out0W, copyMode]);
-            const work = copyMode === 3 ? ceilDiv(N, 2) : N;
+            const work = copyMode === 3 ? ceilDiv(N, 2) : copyMode === 5 ? N * 2 : N;
             step.gx = Math.max(1, ceilDiv(work, 64));
           },
         };
@@ -2394,11 +4442,9 @@ export class KiriWebSession {
       }
       case "transpose":
       case "permute": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (transpose) with direct F16 output should use 'cast'`);
-        }
+        const inDt = dtypeCode(in0.dtype);
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.transpose_op,
@@ -2419,14 +4465,12 @@ export class KiriWebSession {
               perm[d0] = perm[d1];
               perm[d1] = tmp;
             }
-            // Compute input strides
             const inStrides = new Array(rank);
             let s = 1;
             for (let i = rank - 1; i >= 0; i--) {
               inStrides[i] = s;
               s *= inS[i];
             }
-            // Pad to 4D on the left
             const pad = 4 - rank;
             const outD = [1, 1, 1, 1];
             const permInS = [0, 0, 0, 0];
@@ -2436,31 +4480,35 @@ export class KiriWebSession {
               permInS[pad + i] = inStrides[p];
             }
             const total = numelOf(inS);
-            this._writeGraphUniform(uRec, [
-              total,
-              in0W,
-              out0W,
-              in0F16,
-              outD[0],
-              outD[1],
-              outD[2],
-              outD[3],
-              permInS[0],
-              permInS[1],
-              permInS[2],
-              permInS[3],
-            ]);
+            this._writeGraphUniform(
+              uRec,
+              [
+                total,
+                in0W,
+                dstW,
+                inDt,
+                outD[0],
+                outD[1],
+                outD[2],
+                outD[3],
+                permInS[0],
+                permInS[1],
+                permInS[2],
+                permInS[3],
+              ],
+              0,
+              0,
+              outScratch,
+            );
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "matmul": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (matmul) with direct F16 output should use 'cast'`);
-        }
         const in1Name = op.inputs[1];
         const in1 = allocs.get(in1Name);
         const in1W = in1.offset >>> 2;
@@ -2471,7 +4519,7 @@ export class KiriWebSession {
         const flags = (transA ? 1 : 0) | (transB ? 2 : 0) | (in0F16 << 2) | (in1F16 << 3);
 
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.matmul_op,
@@ -2504,9 +4552,10 @@ export class KiriWebSession {
 
             this._writeGraphUniform(
               uRec,
-              [M, N, K, B0, B1, in0W, in1W, out0W, aB0Stride, aB1Stride, bB0Stride, bB1Stride, flags],
+              [M, N, K, B0, B1, in0W, in1W, dstW, aB0Stride, aB1Stride, bB0Stride, bB1Stride, flags],
               scale,
               0,
+              outScratch,
             );
             step.gx = Math.max(1, ceilDiv(N, 8));
             step.gy = Math.max(1, ceilDiv(M, 8));
@@ -2515,12 +4564,10 @@ export class KiriWebSession {
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "sdpa": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (sdpa) with direct F16 output should use 'cast'`);
-        }
         const qName = op.inputs[0];
         const kName = op.inputs[1];
         const vName = op.inputs[2];
@@ -2537,7 +4584,7 @@ export class KiriWebSession {
         const mF16 = maskAlloc && maskAlloc.dtype === "F16" ? 1 : 0;
 
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.sdpa_op,
@@ -2599,12 +4646,13 @@ export class KiriWebSession {
                 in0W,
                 kAlloc.offset >>> 2,
                 vAlloc.offset >>> 2,
-                out0W,
+                dstW,
                 flags,
                 maskAlloc ? maskAlloc.offset >>> 2 : 0,
               ],
               scale,
               0,
+              outScratch,
             );
             step.gx = Math.max(1, Tq);
             step.gy = Math.max(1, B * Hq);
@@ -2613,12 +4661,10 @@ export class KiriWebSession {
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "conv1d": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (conv1d) with direct F16 output should use 'cast'`);
-        }
         const wEntry = this._safetensors.tensors.get(w.weight);
         const wBuf = this._getGpuWeightF32(w.weight);
         const bBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
@@ -2631,7 +4677,7 @@ export class KiriWebSession {
         const flags = (bBuf ? 1 : 0) | (in0F16 << 1);
 
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.conv1d_op,
@@ -2640,23 +4686,19 @@ export class KiriWebSession {
           gy: 1,
           gz: 1,
           update: () => {
-            const [N, Cin, Lin] = this._activeShapes.get(in0Name);
-            const [, , Lout] = this._activeShapes.get(out0Name);
-            this._writeGraphUniform(uRec, [
-              N,
-              Cin,
-              Lin,
-              Cout,
-              Lout,
-              Kw,
-              stride,
-              pad,
-              dil,
-              groups,
-              in0W,
-              out0W,
-              flags,
-            ]);
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const N = inS.length === 3 ? inS[0] : 1;
+            const Cin = inS.length === 3 ? inS[1] : inS[0];
+            const Lin = inS[inS.length - 1];
+            const Lout = outS[outS.length - 1];
+            this._writeGraphUniform(
+              uRec,
+              [N, Cin, Lin, Cout, Lout, Kw, stride, pad, dil, groups, in0W, dstW, flags],
+              0,
+              0,
+              outScratch,
+            );
             step.gx = Math.max(1, ceilDiv(Lout, 64));
             step.gy = Math.max(1, Cout);
             step.gz = Math.max(1, N);
@@ -2664,25 +4706,153 @@ export class KiriWebSession {
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "conv_transpose1d": {
+        const wEntry = this._safetensors.tensors.get(w.weight);
+        const wBuf = this._getGpuWeightF32(w.weight);
+        const bBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
+        const groups = Number(a.groups ?? 1);
+        const Cout = wEntry.shape[1] * groups;
+        const Kw = wEntry.shape[2];
+        const stride = Number(a.stride ?? 1);
+        const pad = Number(a.padding ?? 0);
+        const dil = Number(a.dilation ?? 1);
+        const flags = (bBuf ? 1 : 0) | (in0F16 << 1);
+
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.conv_transpose1d_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const B = inS.length === 3 ? inS[0] : 1;
+            const Cin = inS.length === 3 ? inS[1] : inS[0];
+            const Lin = inS[inS.length - 1];
+            const Lout = outS[outS.length - 1];
+            this._writeGraphUniform(
+              uRec,
+              [B, Cin, Lin, Cout, Lout, Kw, stride, pad, dil, groups, in0W, dstW, flags],
+              0,
+              0,
+              outScratch,
+            );
+            step.gx = Math.max(1, ceilDiv(Lout, 64));
+            step.gy = Math.max(1, Cout);
+            step.gz = Math.max(1, B);
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "avg_pool1d":
+      case "max_pool1d": {
+        const isAvg = op.op === "avg_pool1d" ? 1 : 0;
+        const Kw = Number(a.kernel_size ?? a.kernel_w ?? 1);
+        const stride = Number(a.stride ?? a.stride_w ?? Kw);
+        const pad = Number(a.padding ?? a.padding_w ?? a.pad_w ?? 0);
+        const countPad = Boolean(a.count_include_pad ?? true) ? 1 : 0;
+        const flags = isAvg | (countPad << 1) | (in0F16 << 2);
+
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.pool1d_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const B = inS.length === 3 ? inS[0] : 1;
+            const C = inS.length === 3 ? inS[1] : inS[0];
+            const Lin = inS[inS.length - 1];
+            const Lout = outS[outS.length - 1];
+            this._writeGraphUniform(uRec, [B, C, Lin, Lout, Kw, stride, pad, in0W, dstW, flags], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(Lout, 64));
+            step.gy = Math.max(1, C);
+            step.gz = Math.max(1, B);
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "avg_pool2d":
+      case "max_pool2d": {
+        const isAvg = op.op === "avg_pool2d" ? 1 : 0;
+        let [Kh, Kw] = normalizePair(a.kernel_size, 1);
+        if (a.kernel_h !== undefined) Kh = Number(a.kernel_h);
+        if (a.kernel_w !== undefined) Kw = Number(a.kernel_w);
+        let [sH, sW] = a.stride !== undefined ? normalizePair(a.stride, Kh) : [Kh, Kw];
+        if (a.stride_h !== undefined) sH = Number(a.stride_h);
+        if (a.stride_w !== undefined) sW = Number(a.stride_w);
+        let [pH, pW] = normalizePair(a.padding, 0);
+        if (a.pad_h !== undefined) pH = Number(a.pad_h);
+        if (a.pad_w !== undefined) pW = Number(a.pad_w);
+        if (a.padding_h !== undefined) pH = Number(a.padding_h);
+        if (a.padding_w !== undefined) pW = Number(a.padding_w);
+        const countPad = Boolean(a.count_include_pad ?? true) ? 1 : 0;
+        const flags = isAvg | (countPad << 1) | (in0F16 << 2);
+
+        const uRec = this._allocGraphUniform();
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const step = {
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.pool2d_op,
+          bindGroup: bg,
+          gx: 1,
+          gy: 1,
+          gz: 1,
+          update: () => {
+            const [B, C, Hin, Win] = this._activeShapes.get(in0Name);
+            const [, , Hout, Wout] = this._activeShapes.get(out0Name);
+            const p6 = (Kh & 0xffff) | ((Kw & 0xffff) << 16);
+            const p7 = (sH & 0xffff) | ((sW & 0xffff) << 16);
+            const p8 = (pH & 0xffff) | ((pW & 0xffff) << 16);
+            this._writeGraphUniform(uRec, [B, C, Hin, Win, Hout, Wout, p6, p7, p8, in0W, dstW, flags], 0, 0, outScratch);
+            step.gx = Math.max(1, ceilDiv(Wout, 8));
+            step.gy = Math.max(1, ceilDiv(Hout, 8));
+            step.gz = Math.max(1, B * C);
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "conv2d": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (conv2d) with direct F16 output should use 'cast'`);
-        }
         const wEntry = this._safetensors.tensors.get(w.weight);
         const wBuf = this._getGpuWeightF32(w.weight);
         const bBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
         const Cout = wEntry.shape[0];
         const Kh = wEntry.shape[2];
         const Kw = wEntry.shape[3];
-        const [sH, sW] = normalizePair(a.stride, 1);
-        const [pH, pW] = normalizePair(a.padding, 0);
-        const [dH, dW] = normalizePair(a.dilation, 1);
+        let [sH, sW] = normalizePair(a.stride, 1);
+        if (a.stride_h !== undefined) sH = Number(a.stride_h);
+        if (a.stride_w !== undefined) sW = Number(a.stride_w);
+        let [pH, pW] = normalizePair(a.padding, 0);
+        if (a.pad_h !== undefined) pH = Number(a.pad_h);
+        if (a.pad_w !== undefined) pW = Number(a.pad_w);
+        let [dH, dW] = normalizePair(a.dilation, 1);
+        if (a.dil_h !== undefined) dH = Number(a.dil_h);
+        if (a.dil_w !== undefined) dW = Number(a.dil_w);
         const groups = Number(a.groups ?? 1);
 
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.conv2d_op,
@@ -2698,7 +4868,13 @@ export class KiriWebSession {
             const p9 = (pH & 0xffff) | ((pW & 0xffff) << 16);
             const p10 = (dH & 0xffff) | ((dW & 0xffff) << 16);
             const p13 = (groups & 0xffff) | ((bBuf ? 1 : 0) << 16) | (in0F16 << 17);
-            this._writeGraphUniform(uRec, [N, Cin, Hin, Win, Cout, Hout, Wout, p7, p8, p9, p10, in0W, out0W, p13]);
+            this._writeGraphUniform(
+              uRec,
+              [N, Cin, Hin, Win, Cout, Hout, Wout, p7, p8, p9, p10, in0W, dstW, p13],
+              0,
+              0,
+              outScratch,
+            );
             step.gx = Math.max(1, ceilDiv(Wout, 8));
             step.gy = Math.max(1, ceilDiv(Hout, 8));
             step.gz = Math.max(1, N * Cout);
@@ -2706,12 +4882,10 @@ export class KiriWebSession {
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "rope": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (rope) with direct F16 output should use 'cast'`);
-        }
         const theta = Number(a.theta ?? a.rope_theta ?? a.base ?? 10000.0);
         const posOffset = Number(a.pos_offset ?? a.offset ?? 0);
         const interleaved = Boolean(a.interleaved ?? false);
@@ -2722,7 +4896,7 @@ export class KiriWebSession {
         const flags = (interleaved ? 1 : 0) | (isBthd ? 2 : 0) | (hasTables ? 4 : 0) | (in0F16 << 3);
 
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, cosBuf, sinBuf);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, cosBuf, sinBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.rope_op,
@@ -2742,7 +4916,7 @@ export class KiriWebSession {
               [B, H, T, D] = s;
             }
             const rotDim = Number(a.rotary_dim ?? D);
-            this._writeGraphUniform(uRec, [B, H, T, D, rotDim, posOffset, in0W, out0W, flags], theta, 0);
+            this._writeGraphUniform(uRec, [B, H, T, D, rotDim, posOffset, in0W, dstW, flags], theta, 0, outScratch);
             step.gx = Math.max(1, ceilDiv(D, 64));
             step.gy = Math.max(1, T);
             step.gz = Math.max(1, B * H);
@@ -2750,16 +4924,15 @@ export class KiriWebSession {
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
-      case "linear": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (linear) with direct F16 output should use 'cast'`);
-        }
+      case "linear":
+      case "licm_linear": {
         const wBuf = this._getGpuWeightF32(w.weight);
         const bBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.dense_linear,
@@ -2773,33 +4946,36 @@ export class KiriWebSession {
             const K = inS[inS.length - 1];
             const M = numelOf(inS) / K;
             const N = outS[outS.length - 1];
-            this._writeGraphUniform(uRec, [M, N, K, in0W, out0W, bBuf ? 1 : 0, in0F16]);
+            this._writeGraphUniform(uRec, [M, N, K, in0W, dstW, bBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
             step.gx = Math.max(1, N);
             step.gy = Math.max(1, M);
           },
         };
         step.update();
         this._gpuCompiledOps.push(step);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "shared_basis_linear": {
-        if (outIsF16) {
-          throw new Error(`Op '${op.id}' (shared_basis_linear) with direct F16 output should use 'cast'`);
-        }
-        const bKey = w.basis_weight || w.basis || w.v_weight || w.V;
-        const cKey = w.coeff_weight || w.coeff || w.u_weight || w.U;
-        const basisEntry = this._safetensors.tensors.get(bKey);
-        const R = Number(a.rank ?? basisEntry.shape[0]);
-        const basisBuf = this._getGpuWeightF32(bKey);
-        const coeffBuf = this._getGpuWeightF32(cKey);
+        const isCol = String(a.mode || "row").toLowerCase() === "col";
+        const firstKey = isCol
+          ? (w.coeff || w.C || w.c || w.coeffs)
+          : (w.basis_weight || w.basis || w.V || w.v || w.basis_v || w.v_weight);
+        const secondKey = isCol
+          ? (w.basis || w.U || w.u || w.basis_u || w.u_weight)
+          : (w.coeff_weight || w.coeff || w.C || w.c || w.coeffs || w.u_weight || w.U);
+        const firstEntry = this._safetensors.tensors.get(firstKey);
+        const R = Number(a.rank ?? firstEntry.shape[0]);
+        const firstBuf = this._getGpuWeightF32(firstKey);
+        const secondBuf = this._getGpuWeightF32(secondKey);
         const biasBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
 
+        // Step 1: tmp = x @ W0^T -> write F32 into _gpuBasisTmpBuf via out_scratch=1 (supports in0F16!)
         const u1 = this._allocGraphUniform();
-        const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuBasisTmpBuf, basisBuf, this._gpuScratchInBuf, null);
+        const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, firstBuf, null, null, this._gpuBasisTmpBuf);
         const step1 = {
-          kind: "kernel",
-          copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-          pipeline: this._gpuGraphPipelines.dense_linear_ext,
+          kind: "graph",
+          pipeline: this._gpuGraphPipelines.dense_linear,
           bindGroup: bg1,
           gx: R,
           gy: 1,
@@ -2808,8 +4984,7 @@ export class KiriWebSession {
             const inS = this._activeShapes.get(in0Name);
             const K = inS[inS.length - 1];
             const M = numelOf(inS) / K;
-            step1.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-            this._writeGraphUniform(u1, [M, R, K, 0, 0, 0]);
+            this._writeGraphUniform(u1, [M, R, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
             step1.gx = Math.max(1, R);
             step1.gy = Math.max(1, M);
           },
@@ -2817,8 +4992,9 @@ export class KiriWebSession {
         step1.update();
         this._gpuCompiledOps.push(step1);
 
+        // Step 2: y = tmp @ W1^T + bias -> write to arena or _gpuScratchOutBuf
         const u2 = this._allocGraphUniform();
-        const bg2 = this._makeGraphBindGroup(u2.uBuf, this._gpuArenaBuf, coeffBuf, this._gpuBasisTmpBuf, biasBuf);
+        const bg2 = this._makeGraphBindGroup(u2.uBuf, this._gpuArenaBuf, secondBuf, this._gpuBasisTmpBuf, biasBuf, outScratchBuf);
         const step2 = {
           kind: "graph",
           pipeline: this._gpuGraphPipelines.dense_linear_ext,
@@ -2832,20 +5008,303 @@ export class KiriWebSession {
             const K = inS[inS.length - 1];
             const M = numelOf(inS) / K;
             const N = outS[outS.length - 1];
-            this._writeGraphUniform(u2, [M, N, R, 0, out0W, biasBuf ? 1 : 0]);
+            this._writeGraphUniform(u2, [M, N, R, 0, dstW, biasBuf ? 1 : 0, 0], 0, 0, outScratch);
             step2.gx = Math.max(1, N);
             step2.gy = Math.max(1, M);
           },
         };
         step2.update();
         this._gpuCompiledOps.push(step2);
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "affine_bypass_ffn": {
+        const baKey = w.bypass_a;
+        const bbKey = w.bypass_b || w.bypass_weight;
+        const bBiasKey = w.bypass_bias;
+        const w1Key = w.w1 || w.up_weight || w.fc1_weight || w.inner_w1;
+        const w2Key = w.w2 || w.down_weight || w.fc2_weight || w.inner_w2;
+        const b1Key = w.b1 || w.up_bias || w.fc1_bias || w.inner_b1;
+        const b2Key = w.b2 || w.down_bias || w.fc2_bias || w.inner_b2;
+        const wgKey = w.w_gate || w.gate_weight || w.inner_w_gate;
+        const hasResidual = Boolean(a.residual ?? false);
+        const hasInner = Boolean(w1Key && w2Key);
+        const actStr = String(a.activation || "silu").toLowerCase();
+        const actKind = actStr === "gelu" ? 1 : actStr === "gelu_tanh" ? 2 : actStr === "relu" ? 3 : 0;
+
+        // 1. Bypass branch into y (dstW / outScratch)
+        if (baKey && bbKey) {
+          const R = this._safetensors.tensors.get(baKey).shape[0];
+          const baBuf = this._getGpuWeightF32(baKey);
+          const bbBuf = this._getGpuWeightF32(bbKey);
+          const bBiasBuf = bBiasKey ? this._getGpuWeightF32(bBiasKey) : null;
+
+          const uBa = this._allocGraphUniform();
+          const bgBa = this._makeGraphBindGroup(uBa.uBuf, this._gpuArenaBuf, baBuf, null, null, this._gpuFfnTmp0Buf);
+          const sBa = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.dense_linear,
+            bindGroup: bgBa,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const inS = this._activeShapes.get(in0Name);
+              const K = inS[inS.length - 1];
+              const M = numelOf(inS) / K;
+              this._writeGraphUniform(uBa, [M, R, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
+              sBa.gx = Math.max(1, R);
+              sBa.gy = Math.max(1, M);
+            },
+          };
+          sBa.update();
+          this._gpuCompiledOps.push(sBa);
+
+          const uBb = this._allocGraphUniform();
+          const bgBb = this._makeGraphBindGroup(uBb.uBuf, this._gpuArenaBuf, bbBuf, this._gpuFfnTmp0Buf, bBiasBuf, outScratchBuf);
+          const sBb = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.dense_linear_ext,
+            bindGroup: bgBb,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const inS = this._activeShapes.get(in0Name);
+              const outS = this._activeShapes.get(out0Name);
+              const K = inS[inS.length - 1];
+              const M = numelOf(inS) / K;
+              const N = outS[outS.length - 1];
+              this._writeGraphUniform(uBb, [M, N, R, 0, dstW, bBiasBuf ? 1 : 0, 0], 0, 0, outScratch);
+              sBb.gx = Math.max(1, N);
+              sBb.gy = Math.max(1, M);
+            },
+          };
+          sBb.update();
+          this._gpuCompiledOps.push(sBb);
+        } else if (bbKey) {
+          const bbBuf = this._getGpuWeightF32(bbKey);
+          const bBiasBuf = bBiasKey ? this._getGpuWeightF32(bBiasKey) : null;
+          const uBb = this._allocGraphUniform();
+          const bgBb = this._makeGraphBindGroup(uBb.uBuf, this._gpuArenaBuf, bbBuf, bBiasBuf, null, outScratchBuf);
+          const sBb = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.dense_linear,
+            bindGroup: bgBb,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const inS = this._activeShapes.get(in0Name);
+              const outS = this._activeShapes.get(out0Name);
+              const K = inS[inS.length - 1];
+              const M = numelOf(inS) / K;
+              const N = outS[outS.length - 1];
+              this._writeGraphUniform(uBb, [M, N, K, in0W, dstW, bBiasBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
+              sBb.gx = Math.max(1, N);
+              sBb.gy = Math.max(1, M);
+            },
+          };
+          sBb.update();
+          this._gpuCompiledOps.push(sBb);
+        } else {
+          const bBiasBuf = bBiasKey ? this._getGpuWeightF32(bBiasKey) : null;
+          const uFill = this._allocGraphUniform();
+          const bgFill = this._makeGraphBindGroup(uFill.uBuf, this._gpuArenaBuf, bBiasBuf, null, null, outScratchBuf);
+          const sFill = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.fill_bias_op,
+            bindGroup: bgFill,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const outS = this._activeShapes.get(out0Name);
+              const total = numelOf(outS);
+              const N = outS[outS.length - 1];
+              this._writeGraphUniform(uFill, [total, N, dstW, bBiasBuf ? 1 : 0], 0, 0, outScratch);
+              sFill.gx = Math.max(1, ceilDiv(total, 64));
+            },
+          };
+          sFill.update();
+          this._gpuCompiledOps.push(sFill);
+        }
+
+        // 2. Optional inner FFN: y += act(x @ w_gate^T) * (x @ w1^T + b1) @ w2^T + b2  OR  act(x @ w1^T + b1) @ w2^T + b2
+        if (hasInner) {
+          const R2 = this._safetensors.tensors.get(w1Key).shape[0];
+          const w1Buf = this._getGpuWeightF32(w1Key);
+          const w2Buf = this._getGpuWeightF32(w2Key);
+          const b1Buf = b1Key ? this._getGpuWeightF32(b1Key) : null;
+          const b2Buf = b2Key ? this._getGpuWeightF32(b2Key) : null;
+
+          if (wgKey) {
+            const wgBuf = this._getGpuWeightF32(wgKey);
+            // h0 = x @ w_gate^T -> tmp0
+            const uG = this._allocGraphUniform();
+            const bgG = this._makeGraphBindGroup(uG.uBuf, this._gpuArenaBuf, wgBuf, null, null, this._gpuFfnTmp0Buf);
+            const sG = {
+              kind: "graph",
+              pipeline: this._gpuGraphPipelines.dense_linear,
+              bindGroup: bgG,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                this._writeGraphUniform(uG, [M, R2, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
+                sG.gx = Math.max(1, R2);
+                sG.gy = Math.max(1, M);
+              },
+            };
+            sG.update();
+            this._gpuCompiledOps.push(sG);
+
+            // h1 = x @ w1^T + b1 -> tmp1
+            const u1 = this._allocGraphUniform();
+            const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, w1Buf, b1Buf, null, this._gpuFfnTmp1Buf);
+            const s1 = {
+              kind: "graph",
+              pipeline: this._gpuGraphPipelines.dense_linear,
+              bindGroup: bg1,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                this._writeGraphUniform(u1, [M, R2, K, in0W, 0, b1Buf ? 1 : 0, in0F16, 0], 0, 0, 1);
+                s1.gx = Math.max(1, R2);
+                s1.gy = Math.max(1, M);
+              },
+            };
+            s1.update();
+            this._gpuCompiledOps.push(s1);
+
+            // tmp0 = act(tmp0) * tmp1
+            const uAct = this._allocGraphUniform();
+            const bgAct = this._makeGraphBindGroup(uAct.uBuf, this._gpuFfnTmp0Buf, this._gpuFfnTmp1Buf, null, null);
+            const sAct = {
+              kind: "graph",
+              pipeline: this._gpuGraphPipelines.ffn_act_mul_op,
+              bindGroup: bgAct,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const M = numelOf(inS) / inS[inS.length - 1];
+                const total = M * R2;
+                this._writeGraphUniform(uAct, [total, actKind, 1]);
+                sAct.gx = Math.max(1, ceilDiv(total, 64));
+              },
+            };
+            sAct.update();
+            this._gpuCompiledOps.push(sAct);
+          } else {
+            // h0 = x @ w1^T + b1 -> tmp0
+            const u1 = this._allocGraphUniform();
+            const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, w1Buf, b1Buf, null, this._gpuFfnTmp0Buf);
+            const s1 = {
+              kind: "graph",
+              pipeline: this._gpuGraphPipelines.dense_linear,
+              bindGroup: bg1,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                this._writeGraphUniform(u1, [M, R2, K, in0W, 0, b1Buf ? 1 : 0, in0F16, 0], 0, 0, 1);
+                s1.gx = Math.max(1, R2);
+                s1.gy = Math.max(1, M);
+              },
+            };
+            s1.update();
+            this._gpuCompiledOps.push(s1);
+
+            // tmp0 = act(tmp0)
+            const uAct = this._allocGraphUniform();
+            const bgAct = this._makeGraphBindGroup(uAct.uBuf, this._gpuFfnTmp0Buf, null, null, null);
+            const sAct = {
+              kind: "graph",
+              pipeline: this._gpuGraphPipelines.ffn_act_mul_op,
+              bindGroup: bgAct,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const M = numelOf(inS) / inS[inS.length - 1];
+                const total = M * R2;
+                this._writeGraphUniform(uAct, [total, actKind, 0]);
+                sAct.gx = Math.max(1, ceilDiv(total, 64));
+              },
+            };
+            sAct.update();
+            this._gpuCompiledOps.push(sAct);
+          }
+
+          // y += tmp0 @ w2^T + b2 (accum = 1)
+          const u2 = this._allocGraphUniform();
+          const bg2 = this._makeGraphBindGroup(u2.uBuf, this._gpuArenaBuf, w2Buf, this._gpuFfnTmp0Buf, b2Buf, outScratchBuf);
+          const s2 = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.dense_linear_ext,
+            bindGroup: bg2,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const inS = this._activeShapes.get(in0Name);
+              const outS = this._activeShapes.get(out0Name);
+              const M = numelOf(inS) / inS[inS.length - 1];
+              const N = outS[outS.length - 1];
+              this._writeGraphUniform(u2, [M, N, R2, 0, dstW, b2Buf ? 1 : 0, 1], 0, 0, outScratch);
+              s2.gx = Math.max(1, N);
+              s2.gy = Math.max(1, M);
+            },
+          };
+          s2.update();
+          this._gpuCompiledOps.push(s2);
+        }
+
+        // 3. Optional residual: y += x (when K === N)
+        const inK = in0.shape[in0.shape.length - 1];
+        const outN = out0.shape[out0.shape.length - 1];
+        if (hasResidual && inK === outN) {
+          const uRes = this._allocGraphUniform();
+          const bgRes = this._makeGraphBindGroup(uRes.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+          const sRes = {
+            kind: "graph",
+            pipeline: this._gpuGraphPipelines.accum_x_op,
+            bindGroup: bgRes,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const total = numelOf(this._activeShapes.get(out0Name));
+              this._writeGraphUniform(uRes, [total, in0W, dstW, in0F16], 0, 0, outScratch);
+              sRes.gx = Math.max(1, ceilDiv(total, 64));
+            },
+          };
+          sRes.update();
+          this._gpuCompiledOps.push(sRes);
+        }
+
+        if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "shared_fwht":
       case "fwht_block": {
-        const blockSize = Number(a.block_size ?? in0.shape[in0.shape.length - 1]);
+        const blockSize = Number(a.block_size ?? a.fwht_block_size ?? in0.shape[in0.shape.length - 1]);
         const inverse = a.inverse ? 1 : 0;
-        const signsBuf = this._getGpuWeightRaw(w.signs);
+        const signsKey = w.fwht_signs || w.signs;
+        const signsBuf = this._getGpuWeightRaw(signsKey);
         const xDt = in0F16 ? KIRI_DT.F16 : KIRI_DT.F32;
         const uRec = this._allocKernelUniform();
         const outSlice = outIsF16
@@ -2864,9 +5323,10 @@ export class KiriWebSession {
             const inS = this._activeShapes.get(in0Name);
             const K = inS[inS.length - 1];
             const M = numelOf(inS) / K;
+            const nHead = Number(a.n_head ?? K);
             step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-            this._writeKernelUniform(uRec, [M, K, blockSize, K, K, inverse, xDt, 0]);
-            step.gx = Math.max(1, Math.floor(K / blockSize));
+            this._writeKernelUniform(uRec, [M, nHead, blockSize, K, K, inverse, xDt, 0]);
+            step.gx = Math.max(1, Math.floor(nHead / blockSize));
             step.gy = Math.max(1, M);
           },
         };
@@ -2878,10 +5338,13 @@ export class KiriWebSession {
       case "e8_linear": {
         const kLevel = Number(a.k ?? a.k_level ?? 4);
         const groupBlocks = Number(a.group_blocks ?? 0);
-        const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !w.signs;
-        const codesBuf = this._getGpuWeightRaw(w.codes);
-        const scalesEntry = this._safetensors.tensors.get(w.scales);
-        const scalesBuf = this._getGpuWeightRaw(w.scales);
+        const signsKey = w.fwht_signs || w.signs;
+        const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !signsKey;
+        const codesKey = w.codes || w.weight_codes || w.qweight;
+        const scalesKey = w.scales || w.weight_scales;
+        const codesBuf = this._getGpuWeightRaw(codesKey);
+        const scalesEntry = this._safetensors.tensors.get(scalesKey);
+        const scalesBuf = this._getGpuWeightRaw(scalesKey);
         const biasEntry = w.bias ? this._safetensors.tensors.get(w.bias) : null;
         const biasBuf = w.bias ? this._getGpuWeightRaw(w.bias) : null;
         const xDt = in0F16 ? KIRI_DT.F16 : KIRI_DT.F32;
@@ -2896,9 +5359,9 @@ export class KiriWebSession {
           ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
           : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
 
-        if (!preRotated && w.signs) {
-          const signsBuf = this._getGpuWeightRaw(w.signs);
-          const blockSize = Number(a.block_size ?? 128);
+        if (!preRotated && signsKey) {
+          const signsBuf = this._getGpuWeightRaw(signsKey);
+          const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
           const uRec = this._allocKernelUniform();
           const bg = this._makeKernelBindGroup(
             uRec.uBuf,
@@ -2973,16 +5436,160 @@ export class KiriWebSession {
           step.update();
           this._gpuCompiledOps.push(step);
         }
+
+        // Optional LRQ low-rank residual branch: out += (x @ V^T) @ U^T
+        if (w.lrq_u && w.lrq_v) {
+          const vEntry = this._safetensors.tensors.get(w.lrq_v);
+          const uEntry = this._safetensors.tensors.get(w.lrq_u);
+          const R = vEntry.shape[0];
+          const lrqUGroupAttr = Number(a.lrq_u_group_size ?? a.lrq_group_size ?? 0);
+          const lrqVGroupAttr = Number(a.lrq_v_group_size ?? a.lrq_group_size ?? 0);
+          const lrqTmpSlice = { buffer: this._gpuLrqTmpBuf, offset: 0, size: this._gpuLrqTmpBuf.size };
+
+          // Step 2a: h = x @ V^T -> _gpuLrqTmpBuf [M, R] (F32)
+          if (vEntry.dtype === "I8" && w.lrq_v_scales) {
+            const vBuf = this._getGpuWeightRaw(w.lrq_v);
+            const vsEntry = this._safetensors.tensors.get(w.lrq_v_scales);
+            const vsBuf = this._getGpuWeightRaw(w.lrq_v_scales);
+            const vFlags = (xDt & 0xf) | ((vsEntry.kiriDtype & 0xf) << 4) | ((KIRI_DT.F32 & 0xf) << 8) | ((KIRI_DT.F32 & 0xf) << 12);
+            const uV = this._allocKernelUniform();
+            const bgV = this._makeKernelBindGroup(uV.uBuf, this._gpuScratchInBuf, vBuf, vsBuf, null, null, lrqTmpSlice);
+            const stepV = {
+              kind: "kernel",
+              pipeline: rt._pipelines.w8_linear,
+              bindGroup: bgV,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                let gV = lrqVGroupAttr;
+                if (gV <= 0 && vsEntry.shape.length >= 2 && vsEntry.shape[1] > 1) {
+                  gV = ceilDiv(K, vsEntry.shape[1]);
+                }
+                this._writeKernelUniform(uV, [M, R, K, gV > 0 ? gV : K, 1, vFlags, 0, 0]);
+                stepV.gx = Math.max(1, R);
+                stepV.gy = Math.max(1, ceilDiv(M, 4));
+              },
+            };
+            stepV.update();
+            this._gpuCompiledOps.push(stepV);
+          } else if (vEntry.dtype === "U8" && w.lrq_v_scales) {
+            const vBuf = this._getGpuWeightRaw(w.lrq_v);
+            const vsEntry = this._safetensors.tensors.get(w.lrq_v_scales);
+            const vsBuf = this._getGpuWeightRaw(w.lrq_v_scales);
+            const vFlags = (xDt & 0xf) | ((vsEntry.kiriDtype & 0xf) << 4) | ((KIRI_DT.F32 & 0xf) << 8) | ((KIRI_DT.F32 & 0xf) << 12);
+            const uV = this._allocKernelUniform();
+            const bgV = this._makeKernelBindGroup(uV.uBuf, this._gpuScratchInBuf, vBuf, vsBuf, null, null, lrqTmpSlice);
+            const stepV = {
+              kind: "kernel",
+              pipeline: rt._pipelines.w4_linear,
+              bindGroup: bgV,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                let gV = lrqVGroupAttr;
+                if (gV <= 0 && vsEntry.shape.length >= 2 && vsEntry.shape[1] > 1) {
+                  gV = ceilDiv(K, vsEntry.shape[1]);
+                }
+                const kPacked = (K + 1) >> 1;
+                this._writeKernelUniform(uV, [M, R, K, gV > 0 ? gV : K, 1, vFlags, kPacked, 0]);
+                stepV.gx = Math.max(1, R);
+                stepV.gy = Math.max(1, ceilDiv(M, 4));
+              },
+            };
+            stepV.update();
+            this._gpuCompiledOps.push(stepV);
+          } else {
+            // Dense F16 / F32 / BF16 lrq_v
+            const vBuf = this._getGpuWeightF32(w.lrq_v);
+            const uV = this._allocGraphUniform();
+            const bgV = this._makeGraphBindGroup(uV.uBuf, this._gpuArenaBuf, vBuf, null, null, this._gpuLrqTmpBuf);
+            const stepV = {
+              kind: "graph",
+              pipeline: this._gpuGraphPipelines.dense_linear,
+              bindGroup: bgV,
+              gx: 1,
+              gy: 1,
+              gz: 1,
+              update: () => {
+                const inS = this._activeShapes.get(in0Name);
+                const K = inS[inS.length - 1];
+                const M = numelOf(inS) / K;
+                this._writeGraphUniform(uV, [M, R, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
+                stepV.gx = Math.max(1, R);
+                stepV.gy = Math.max(1, M);
+              },
+            };
+            stepV.update();
+            this._gpuCompiledOps.push(stepV);
+          }
+
+          // Step 2b: out += h @ U^T in-place via kernels.wgsl `lrq_u_add` (W8 / W4 / dense F16/F32)
+          const uBuf = this._getGpuWeightRaw(w.lrq_u);
+          const usEntry = w.lrq_u_scales ? this._safetensors.tensors.get(w.lrq_u_scales) : null;
+          const usBuf = w.lrq_u_scales ? this._getGpuWeightRaw(w.lrq_u_scales) : null;
+          const uMode =
+            uEntry.dtype === "I8" && usBuf
+              ? KIRI_U_MODE.W8
+              : uEntry.dtype === "U8" && usBuf
+                ? KIRI_U_MODE.W4
+                : KIRI_U_MODE.LINEAR;
+          const uWDtype = uEntry.kiriDtype;
+          const uSDtype = usEntry ? usEntry.kiriDtype : KIRI_DT.F32;
+          let gU = lrqUGroupAttr;
+          if (gU <= 0 && usEntry && usEntry.shape.length >= 2 && usEntry.shape[1] > 1) {
+            gU = ceilDiv(R, usEntry.shape[1]);
+          }
+          const uRowBytes = uMode === KIRI_U_MODE.W4 ? (R + 1) >> 1 : R;
+          const uFlags =
+            (KIRI_DT.F32 & 0xf) |
+            ((uWDtype & 0xf) << 4) |
+            ((uSDtype & 0xf) << 8) |
+            ((KIRI_DT.F32 & 0xf) << 12) |
+            ((KIRI_DT.F32 & 0xf) << 16);
+          const uRecU = this._allocKernelUniform();
+          const bgU = this._makeKernelBindGroup(uRecU.uBuf, this._gpuLrqTmpBuf, uBuf, usBuf, null, null, outSlice);
+          const stepU = {
+            kind: "kernel",
+            pipeline: rt._pipelines.lrq_u_add,
+            bindGroup: bgU,
+            gx: 1,
+            gy: 1,
+            gz: 1,
+            update: () => {
+              const inS = this._activeShapes.get(in0Name);
+              const outS = this._activeShapes.get(out0Name);
+              const K = inS[inS.length - 1];
+              const M = numelOf(inS) / K;
+              const N = outS[outS.length - 1];
+              this._writeKernelUniform(uRecU, [M, N, R, uMode, gU, 1, uFlags, uRowBytes]);
+              stepU.gx = Math.max(1, ceilDiv(N, 64));
+              stepU.gy = Math.max(1, M);
+            },
+          };
+          stepU.update();
+          this._gpuCompiledOps.push(stepU);
+        }
+
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "w4_linear": {
         const qwKey = w.qweight_packed || w.qweight || w.weight;
+        const scalesKey = w.scales || w.weight_scales;
+        const zerosKey = w.zeros || w.qzeros;
         const qwBuf = this._getGpuWeightRaw(qwKey);
-        const scalesEntry = this._safetensors.tensors.get(w.scales);
-        const scalesBuf = this._getGpuWeightRaw(w.scales);
-        const zerosEntry = w.zeros ? this._safetensors.tensors.get(w.zeros) : null;
-        const zerosBuf = w.zeros ? this._getGpuWeightRaw(w.zeros) : null;
+        const scalesEntry = this._safetensors.tensors.get(scalesKey);
+        const scalesBuf = this._getGpuWeightRaw(scalesKey);
+        const zerosEntry = zerosKey ? this._safetensors.tensors.get(zerosKey) : null;
+        const zerosBuf = zerosKey ? this._getGpuWeightRaw(zerosKey) : null;
         const biasEntry = w.bias ? this._safetensors.tensors.get(w.bias) : null;
         const biasBuf = w.bias ? this._getGpuWeightRaw(w.bias) : null;
         const sym = a.symmetric !== undefined ? Boolean(a.symmetric) : !zerosBuf;
@@ -3037,11 +5644,13 @@ export class KiriWebSession {
       }
       case "w8_linear": {
         const qwKey = w.qweight || w.weight;
+        const scalesKey = w.scales || w.weight_scales;
+        const zerosKey = w.zeros || w.qzeros;
         const qwBuf = this._getGpuWeightRaw(qwKey);
-        const scalesEntry = this._safetensors.tensors.get(w.scales);
-        const scalesBuf = this._getGpuWeightRaw(w.scales);
-        const zerosEntry = w.zeros ? this._safetensors.tensors.get(w.zeros) : null;
-        const zerosBuf = w.zeros ? this._getGpuWeightRaw(w.zeros) : null;
+        const scalesEntry = this._safetensors.tensors.get(scalesKey);
+        const scalesBuf = this._getGpuWeightRaw(scalesKey);
+        const zerosEntry = zerosKey ? this._safetensors.tensors.get(zerosKey) : null;
+        const zerosBuf = zerosKey ? this._getGpuWeightRaw(zerosKey) : null;
         const biasEntry = w.bias ? this._safetensors.tensors.get(w.bias) : null;
         const biasBuf = w.bias ? this._getGpuWeightRaw(w.bias) : null;
         const sym = a.symmetric !== undefined ? Boolean(a.symmetric) : !zerosBuf;
@@ -3102,8 +5711,8 @@ export class KiriWebSession {
   // Dynamic Shape Propagation (Zero Arena Reallocation)
   // --------------------------------------------------------------------------
 
-  _recomputeActiveShapes() {
-    if (!this._shapesDirty) return;
+  _recomputeActiveShapes(advanceKv = false) {
+    if (!this._shapesDirty && !(advanceKv && this._hasKvCacheOps)) return;
     const allocs = this._plan.allocations;
 
     // 1. Seed active shapes from inputs
@@ -3119,7 +5728,48 @@ export class KiriWebSession {
       if (!outName) continue;
       const outAlloc = allocs.get(outName);
       let activeOut;
-      if (op.op === "reshape" && !op.attrs.shape && !op.attrs.target_shape && outAlloc.symShape) {
+
+      if (op.op === "kv_cache_update") {
+        const slot = this._gpuKvSlotByOp.get(op.index);
+        const inS = inShapes[0];
+        const tNew = inS[slot.axis];
+        if (advanceKv) {
+          const prevLen = slot.curLen;
+          let newLen = 0;
+          let keep = 0;
+          let srcShift = 0;
+          let inSkip = 0;
+          if (!slot.ring) {
+            if (prevLen + tNew > slot.maxLen) {
+              throw new Error(
+                `kv_cache_update '${slot.name}' overflow: curLen(${prevLen}) + tNew(${tNew}) > maxLen(${slot.maxLen})`,
+              );
+            }
+            newLen = prevLen + tNew;
+            keep = prevLen;
+          } else if (tNew >= slot.maxLen) {
+            newLen = slot.maxLen;
+            keep = 0;
+            inSkip = tNew - slot.maxLen;
+          } else if (prevLen + tNew <= slot.maxLen) {
+            newLen = prevLen + tNew;
+            keep = prevLen;
+          } else {
+            srcShift = prevLen + tNew - slot.maxLen;
+            keep = prevLen - srcShift;
+            newLen = slot.maxLen;
+          }
+          slot.prevLen = prevLen;
+          slot.newLen = newLen;
+          slot.tNew = tNew;
+          slot.keep = keep;
+          slot.srcShift = srcShift;
+          slot.inSkip = inSkip;
+          slot.curLen = newLen;
+        }
+        activeOut = inS.slice();
+        activeOut[slot.axis] = slot.curLen > 0 ? slot.curLen : tNew;
+      } else if (op.op === "reshape" && !op.attrs.shape && !op.attrs.target_shape && outAlloc.symShape) {
         activeOut = evalSymShape(outAlloc.symShape, this._symBindings);
       } else {
         activeOut = inferOpOutputShape(
@@ -3129,8 +5779,10 @@ export class KiriWebSession {
           op.attrs,
           this._safetensors.tensors,
           this._symBindings,
+          outAlloc.shape,
         );
       }
+
       const activeBytes = numelOf(activeOut) * outAlloc.elemBytes;
       if (activeBytes > outAlloc.size) {
         throw new Error(
@@ -3414,6 +6066,42 @@ export class KiriWebSession {
 
     const activeNumel = numelOf(resolvedShape);
 
+    if (alloc.dtype === "I64") {
+      let i64;
+      if (data instanceof BigInt64Array) {
+        i64 = data;
+      } else {
+        i64 = new BigInt64Array(activeNumel);
+        for (let i = 0; i < activeNumel; i++) i64[i] = BigInt(data[i]);
+      }
+      this._webgpu.device.queue.writeBuffer(
+        this._gpuArenaBuf,
+        alloc.offset,
+        i64.buffer,
+        i64.byteOffset,
+        activeNumel * 8,
+      );
+      return;
+    }
+
+    if (alloc.dtype === "I32") {
+      let i32;
+      if (data instanceof Int32Array) {
+        i32 = data;
+      } else {
+        i32 = new Int32Array(activeNumel);
+        for (let i = 0; i < activeNumel; i++) i32[i] = Number(data[i]) | 0;
+      }
+      this._webgpu.device.queue.writeBuffer(
+        this._gpuArenaBuf,
+        alloc.offset,
+        i32.buffer,
+        i32.byteOffset,
+        activeNumel * 4,
+      );
+      return;
+    }
+
     if (alloc.dtype === "F16") {
       let u16;
       if (data instanceof Uint16Array) {
@@ -3445,13 +6133,13 @@ export class KiriWebSession {
       alloc.offset,
       src.buffer,
       src.byteOffset,
-      src.byteLength,
+      activeNumel * 4,
     );
   }
 
   /**
    * Execute the full KIRI Graph IR inside the static arena.
-   * - On WASM: synchronous C++20 30-op execution with ZERO heap allocations.
+   * - On WASM: synchronous C++20 57-op execution with ZERO heap allocations.
    * - On WebGPU: submits ONE `GPUCommandEncoder` for the entire DAG with zero per-run GPUBuffer allocations.
    */
   run() {
@@ -3468,8 +6156,8 @@ export class KiriWebSession {
     }
 
     this._runAllocCount = 0;
-    if (this._shapesDirty) {
-      this._recomputeActiveShapes();
+    if (this._shapesDirty || this._hasKvCacheOps) {
+      this._recomputeActiveShapes(true);
     }
     return this._runWebGPU();
   }
@@ -3489,11 +6177,19 @@ export class KiriWebSession {
       }
       return;
     }
+    for (const slot of this._gpuKvSlots) {
+      slot.curLen = 0;
+      slot.prevLen = 0;
+      slot.newLen = 0;
+      slot.keep = 0;
+      slot.srcShift = 0;
+      slot.inSkip = 0;
+    }
     this._shapesDirty = true;
   }
 
   /**
-   * Read an output tensor as a `Float32Array` (automatically decoding F16 outputs if needed).
+   * Read an output tensor as a `Float32Array` (automatically decoding F16/I32/I64 outputs if needed).
    * @param {string} name
    * @returns {Float32Array}
    */
@@ -3538,7 +6234,18 @@ export class KiriWebSession {
       }
       return /** @type {BigInt64Array} */ (this._readWasmOutput(name));
     }
-    throw new Error(`getOutputI64('${name}') is only supported for I64 outputs on the WASM backend`);
+    const rb = this._gpuOutputReadbacks.get(name);
+    if (!rb) {
+      throw new Error(`Unknown output tensor '${name}'`);
+    }
+    if (rb.dtype !== "I64") {
+      throw new Error(`Output '${name}' has dtype '${rb.dtype}', expected 'I64'`);
+    }
+    const cached = this._gpuOutputRawCache.get(name);
+    if (!cached) {
+      throw new Error(`Output '${name}' not ready; await session.run() first`);
+    }
+    return /** @type {BigInt64Array} */ (cached.slice());
   }
 
   /**
@@ -3657,6 +6364,8 @@ export class KiriWebSession {
       this._gpuOutputCache.clear();
       this._gpuOutputRawCache.clear();
       this._gpuCompiledOps.length = 0;
+      this._gpuKvSlots.length = 0;
+      this._gpuKvSlotByOp.clear();
     }
   }
 
@@ -3710,6 +6419,18 @@ export class KiriWebSession {
         const f32 = new Float32Array(activeNumel);
         for (let i = 0; i < activeNumel; i++) f32[i] = f16BitsToF32(u16[i]);
         this._gpuOutputRawCache.set(name, u16);
+        this._gpuOutputCache.set(name, f32);
+      } else if (rb.dtype === "I64") {
+        const i64 = new BigInt64Array(mapped.slice(0, activeNumel * 8));
+        const f32 = new Float32Array(activeNumel);
+        for (let i = 0; i < activeNumel; i++) f32[i] = Number(i64[i]);
+        this._gpuOutputRawCache.set(name, i64);
+        this._gpuOutputCache.set(name, f32);
+      } else if (rb.dtype === "I32") {
+        const i32 = new Int32Array(mapped.slice(0, activeNumel * 4));
+        const f32 = new Float32Array(activeNumel);
+        for (let i = 0; i < activeNumel; i++) f32[i] = i32[i];
+        this._gpuOutputRawCache.set(name, i32);
         this._gpuOutputCache.set(name, f32);
       } else {
         const f32 = new Float32Array(mapped.slice(0, activeNumel * 4));

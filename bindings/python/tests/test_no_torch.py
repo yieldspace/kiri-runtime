@@ -23,6 +23,7 @@ def test_core_modules_have_no_top_level_torch_import() -> None:
         PKG_ROOT / "kiri_runtime" / "__init__.py",
         PKG_ROOT / "kiri_runtime" / "ir" / "__init__.py",
         PKG_ROOT / "kiri_runtime" / "ir" / "arena.py",
+        PKG_ROOT / "kiri_runtime" / "ir" / "bundle.py",
         PKG_ROOT / "kiri_runtime" / "ir" / "native.py",
         PKG_ROOT / "kiri_runtime" / "kernels" / "__init__.py",
         PKG_ROOT / "kiri_runtime" / "kernels" / "_build.py",
@@ -35,8 +36,14 @@ def test_core_modules_have_no_top_level_torch_import() -> None:
                     assert alias.name != "torch" and not alias.name.startswith("torch."), (
                         f"Top-level `import {alias.name}` found in {py_file}"
                     )
+                    assert alias.name != "safetensors" and not alias.name.startswith("safetensors."), (
+                        f"Top-level `import {alias.name}` found in {py_file}"
+                    )
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module != "torch" and not node.module.startswith("torch."), (
+                    f"Top-level `from {node.module} import ...` found in {py_file}"
+                )
+                assert node.module != "safetensors" and not node.module.startswith("safetensors."), (
                     f"Top-level `from {node.module} import ...` found in {py_file}"
                 )
 
@@ -68,6 +75,7 @@ from kiri_runtime.kernels import _build
 assert sys.modules.get("torch") is None
 assert isinstance(kr.__version__, str) and len(kr.__version__) > 0
 assert hasattr(kr, "NativeSession")
+assert hasattr(kr, "BundleSession")
 assert hasattr(kr, "plan_static_arena")
 
 # 2. Verify repo_root() & core_dir() discovery works from bindings/python/kiri_runtime.
@@ -80,7 +88,7 @@ assert _build.find_common_header() is not None
 # 3. Verify torch-only exports raise a clear ImportError mentioning kiri-runtime[torch].
 for sym in ("SeedVQLinear", "QuantizedLinear", "LRQLinear", "RoPE", "RelShift", "STFT", "ISTFT",
             "LengthRegulate", "KVCacheUpdate", "load", "load_with_meta",
-            "inspect", "export_kiri_graph", "set_fused_kernels", "kernel_status",
+            "inspect", "export_kiri_graph", "export_kiri_bundle", "set_fused_kernels", "kernel_status",
             "BaseWeightVault", "CartridgeRuntime"):
     try:
         getattr(kr, sym)
@@ -225,7 +233,39 @@ with tempfile.TemporaryDirectory() as td:
         assert st["arena_bytes"] < st["naive_bytes"]
         assert st["run_alloc_count"] == 0
 
+    # 8. Verify BundleSession loads both v1 and v2 bundles via single shared mmap with zero torch.
+    with kr.BundleSession.load(td_path) as bs_v1:
+        assert bs_v1.function_names == ["main"]
+        x_in = rng.standard_normal((1, 5, D)).astype(np.float32)
+        y_v1 = bs_v1.run_pipeline({"x": x_in})["out"]
+        assert np.allclose(y_v1, ref_numpy(x_in), atol=1e-5)
+
+    v2_doc = {
+        "format": "kiri_graph_ir",
+        "version": 2,
+        "name": "pure_numpy_v2_bundle",
+        "default_function": "mlp_a",
+        "functions": {
+            "mlp_a": {**graph_doc, "preferred_backend": "cpu"},
+            "mlp_b": {**graph_doc, "preferred_backend": "webgpu"},
+        },
+        "pipeline": {"type": "single", "function": "mlp_a"},
+        "metadata": {"zero_torch": True},
+    }
+    (td_path / "kiri_graph.json").write_text(json.dumps(v2_doc), encoding="utf-8")
+    with kr.BundleSession.load(td_path) as bs_v2:
+        assert bs_v2.function_names == ["mlp_a", "mlp_b"]
+        assert bs_v2.metadata == {"zero_torch": True}
+        x_in = rng.standard_normal((1, 6, D)).astype(np.float32)
+        expected = ref_numpy(x_in)
+        assert np.allclose(bs_v2.run_pipeline({"x": x_in})["out"], expected, atol=1e-5)
+        assert np.allclose(bs_v2.call("mlp_b", {"x": x_in})["out"], expected, atol=1e-5)
+        bs_v2.reset_state()
+        bst = bs_v2.arena_stats()
+        assert bst["total_run_alloc_count"] == 0
+
 assert sys.modules.get("torch") is None
+assert sys.modules.get("safetensors") is None
 print(
     f"NO_TORCH_VERIFIED: arena_bytes={plan['arena_bytes']} naive_bytes={plan['naive_bytes']} "
     f"run_alloc_count=0"

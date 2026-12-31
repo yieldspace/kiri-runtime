@@ -22,6 +22,7 @@ from typing import Any, Dict, Tuple
 __version__ = "0.1.0"
 
 from kiri_runtime.ir.arena import plan_static_arena
+from kiri_runtime.ir.bundle import BundleSession
 from kiri_runtime.ir.native import NativeSession
 
 _TORCH_INSTALL_MSG = "Install PyTorch support via: pip install kiri-runtime[torch]"
@@ -40,6 +41,7 @@ _LAZY_TORCH_EXPORTS: Dict[str, Tuple[str, str]] = {
     "CartridgeRuntime": ("kiri_runtime.io.vault", "CartridgeRuntime"),
     # Graph IR Exporter
     "export_kiri_graph": ("kiri_runtime.ir.exporter", "export_kiri_graph"),
+    "export_kiri_bundle": ("kiri_runtime.ir.exporter", "export_kiri_bundle"),
     # Fused Kernels Dispatch
     "fused_kernels_enabled": ("kiri_runtime.kernels", "fused_kernels_enabled"),
     "kernel_status": ("kiri_runtime.kernels", "kernel_status"),
@@ -114,6 +116,7 @@ __all__ = [
     "__version__",
     "plan_static_arena",
     "NativeSession",
+    "BundleSession",
     *_LAZY_TORCH_EXPORTS.keys(),
 ]
 

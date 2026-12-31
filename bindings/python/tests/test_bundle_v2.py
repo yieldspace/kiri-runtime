@@ -1,0 +1,797 @@
+"""Comprehensive tests for Multi-Function Graph IR v2 (`export_kiri_bundle`, `BundleSession`).
+
+Covers:
+  1. `single` pipeline (both v1 backward compatibility and v2 bundles), shared weight
+     deduplication, `extra_files`, and duck-typed external custom layers.
+  2. `autoregressive` pipeline (stateful `KVCacheUpdate` causal model AND explicit
+     `state_pairs` prefill + step recurrent model) with exact PyTorch parity.
+  3. `tdt_greedy` and `rnnt_greedy` pipelines (3-function `encoder` + recurrent
+     `prednet_step` + `joint_step`), verifying exact token-for-token & timestamp
+     parity against PyTorch reference AND incremental chunk-by-chunk decoding.
+  4. `streaming_cached` pipeline (stateful chunked encoder + TDT greedy decoder),
+     verifying exact parity and `reset_state()` idempotence.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+PKG_ROOT = Path(__file__).resolve().parents[1]
+if str(PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(PKG_ROOT))
+
+import kiri_runtime as kr
+from kiri_runtime import (
+    BundleSession,
+    FactorizedLinear,
+    KVCacheUpdate,
+    QuantConfig,
+    QuantizedConv1d,
+    QuantizedLinear,
+    SeedVQLinear,
+    SeedVQSpec,
+    export_kiri_bundle,
+    export_kiri_graph,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Single pipeline (v1 & v2), Weight Deduplication, Extra Files & Duck-Typing
+# ---------------------------------------------------------------------------
+
+def test_single_v1_v2_weight_dedup_and_duck_typing() -> None:
+    torch.manual_seed(101)
+    d = 32
+    shared_w = nn.Parameter(torch.randn(d, d) * 0.2)
+
+    class SharedLinearModel(nn.Module):
+        def __init__(self, w: nn.Parameter, scale: float) -> None:
+            super().__init__()
+            self.w = w
+            self.scale = scale
+            self.bias = nn.Parameter(torch.randn(d) * 0.05)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.silu(F.linear(x, self.w, self.bias)) * self.scale
+
+    # External duck-typed custom classes (distinct class objects from kiri_runtime.layers)
+    class ExternalFactorized(nn.Module):
+        def __init__(self, in_f: int, r: int, out_f: int) -> None:
+            super().__init__()
+            self.proj_a = nn.Linear(in_f, r, bias=False)
+            self.proj_b = nn.Linear(r, out_f, bias=True)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj_b(self.proj_a(x))
+
+    ExternalFactorized.__name__ = "FactorizedLinear"
+
+    class DuckTypedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fact = ExternalFactorized(d, 8, d)
+            q_conv = nn.Conv1d(d, d, kernel_size=1, bias=True)
+            self.qconv = QuantizedConv1d(
+                d,
+                d,
+                kernel_size=1,
+                spec=QuantConfig(bits=8, group_size=16, symmetric=True),
+                q_int=torch.randint(-64, 64, (d, d), dtype=torch.int8),
+                scales=torch.full((d, 2), 0.02, dtype=torch.float16),
+                bias=q_conv.bias.detach().clone(),
+            )
+            self.qlinear = QuantizedLinear(
+                d,
+                d,
+                QuantConfig(bits=4, group_size=16, symmetric=True),
+                q_int=torch.randint(-7, 7, (d, d), dtype=torch.int8),
+                scales=torch.full((d, 2), 0.05, dtype=torch.float16),
+                bias=torch.randn(d) * 0.05,
+            )
+            self.svq = SeedVQLinear(
+                d,
+                d,
+                SeedVQSpec(mode="e8_2p0", group_size=16, use_fwht=False),
+                codes=torch.randint(0, 256, (d, (d // 8) * 2), dtype=torch.uint8),
+                scales=torch.full((d, 2), 0.05, dtype=torch.float16),
+                bias=torch.randn(d) * 0.05,
+            )
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.fact(x)
+            h = self.qconv(h.transpose(1, 2)).transpose(1, 2)
+            h = self.qlinear(h)
+            return self.svq(h)
+
+    m_a = SharedLinearModel(shared_w, 1.0).eval()
+    m_b = SharedLinearModel(shared_w, 0.5).eval()
+    m_duck = DuckTypedModel().eval()
+
+    x_ex = torch.randn(1, 4, d)
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+
+        # (A) v1 backward compatibility
+        v1_dir = td_path / "v1"
+        export_kiri_graph(
+            m_a,
+            x_ex,
+            v1_dir,
+            name="v1_single",
+            input_names=["x"],
+            output_names=["y"],
+            dynamic_axes={"x": {1: "T"}},
+            max_dims={"T": 8},
+        )
+        with BundleSession.load(v1_dir) as bs_v1:
+            assert bs_v1.function_names == ["main"]
+            assert bs_v1.default_function == "main"
+            assert bs_v1.pipeline["type"] == "single"
+            x_test = torch.randn(1, 6, d)
+            with torch.no_grad():
+                ref = m_a(x_test).numpy()
+            out = bs_v1.run_pipeline({"x": x_test.numpy()})["y"]
+            assert np.allclose(out, ref, atol=1e-4), f"v1 max diff={np.max(np.abs(out - ref))}"
+
+        # (B) v2 bundle with shared weight deduplication, extra_files, and duck-typed layers
+        v2_dir = td_path / "v2"
+        summary = export_kiri_bundle(
+            {
+                "fn_a": {
+                    "model": m_a,
+                    "example_inputs": x_ex,
+                    "input_names": ["x"],
+                    "output_names": ["y"],
+                    "dynamic_axes": {"x": {1: "T"}},
+                    "max_dims": {"T": 8},
+                    "preferred_backend": "webgpu",
+                },
+                "fn_b": {
+                    "model": m_b,
+                    "example_inputs": x_ex,
+                    "input_names": ["x"],
+                    "output_names": ["y"],
+                    "dynamic_axes": {"x": {1: "T"}},
+                    "max_dims": {"T": 8},
+                    "preferred_backend": "cpu",
+                },
+                "fn_duck": {
+                    "model": m_duck,
+                    "example_inputs": x_ex,
+                    "input_names": ["x"],
+                    "output_names": ["y"],
+                    "preferred_backend": "auto",
+                },
+            },
+            v2_dir,
+            name="multi_single_bundle",
+            default_function="fn_a",
+            pipeline={"type": "single", "function": "fn_a"},
+            metadata={"task": "unit_test"},
+            extra_files={"vocab.json": json.dumps(["a", "b", "c"])},
+        )
+
+        assert (v2_dir / "vocab.json").is_file()
+        assert json.loads((v2_dir / "vocab.json").read_text(encoding="utf-8")) == ["a", "b", "c"]
+
+        # Verify shared_w was deduplicated: fn_b's linear op must reference fn_a's weight key!
+        gdoc = summary["graph"]
+        assert gdoc["version"] == 2
+        assert gdoc["functions"]["fn_a"]["preferred_backend"] == "webgpu"
+        assert gdoc["functions"]["fn_b"]["preferred_backend"] == "cpu"
+        w_a = gdoc["functions"]["fn_a"]["ops"][0]["weights"]["weight"]
+        w_b = gdoc["functions"]["fn_b"]["ops"][0]["weights"]["weight"]
+        assert w_a == w_b, f"Expected deduplicated shared weight key, got {w_a} vs {w_b}"
+
+        # Verify duck-typed layers emitted quantized ops cleanly
+        duck_ops = [op["op"] for op in gdoc["functions"]["fn_duck"]["ops"]]
+        assert "w8_linear" in duck_ops, f"Expected w8_linear from QuantizedConv1d, got {duck_ops}"
+        assert "w4_linear" in duck_ops, f"Expected w4_linear from QuantizedLinear, got {duck_ops}"
+        assert "e8_linear" in duck_ops, f"Expected e8_linear from SeedVQLinear, got {duck_ops}"
+
+        with BundleSession.load(v2_dir) as bs:
+            assert bs.function_names == ["fn_a", "fn_b", "fn_duck"]
+            assert bs.default_function == "fn_a"
+            assert bs.metadata == {"task": "unit_test"}
+
+            x_test = torch.randn(1, 5, d)
+            with torch.no_grad():
+                ref_a = m_a(x_test).numpy()
+                ref_b = m_b(x_test).numpy()
+                ref_duck = m_duck(x_ex).numpy()
+
+            out_a = bs.run_pipeline({"x": x_test.numpy()})["y"]
+            out_b = bs.call("fn_b", {"x": x_test.numpy()})["y"]
+            out_duck = bs.call("fn_duck", {"x": x_ex.numpy()})["y"]
+
+            assert np.allclose(out_a, ref_a, atol=1e-4)
+            assert np.allclose(out_b, ref_b, atol=1e-4)
+            assert np.allclose(out_duck, ref_duck, atol=2e-3), (
+                f"duck max diff={np.max(np.abs(out_duck - ref_duck))}"
+            )
+            stats = bs.arena_stats()
+            assert stats["total_arena_bytes"] > 0
+            assert stats["total_run_alloc_count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Autoregressive Pipeline (KVCacheUpdate stateful + explicit state_pairs)
+# ---------------------------------------------------------------------------
+
+def test_autoregressive_kv_cache_and_explicit_state() -> None:
+    torch.manual_seed(202)
+    vocab = 16
+    d_model = 16
+    n_heads = 2
+    head_dim = d_model // n_heads
+    max_seq = 16
+
+    # (A) Implicit stateful causal self-attention with KVCacheUpdate
+    class TinyCausalLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, d_model)
+            self.q_proj = nn.Linear(d_model, d_model)
+            self.k_proj = nn.Linear(d_model, d_model)
+            self.v_proj = nn.Linear(d_model, d_model)
+            self.kv_k = KVCacheUpdate(max_len=max_seq, axis=2, slot="k0")
+            self.kv_v = KVCacheUpdate(max_len=max_seq, axis=2, slot="v0")
+            self.o_proj = nn.Linear(d_model, d_model)
+            self.lm_head = nn.Linear(d_model, vocab)
+
+        def reset_state(self) -> None:
+            self.kv_k.reset_state()
+            self.kv_v.reset_state()
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            x = self.emb(input_ids)  # [1, T, D]
+            b, t, _ = x.shape
+            q = self.q_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            k = self.k_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            v = self.v_proj(x).reshape(b, t, n_heads, head_dim).transpose(1, 2)
+            k_all = self.kv_k(k)
+            v_all = self.kv_v(v)
+            attn = F.scaled_dot_product_attention(q, k_all, v_all, is_causal=(t > 1))
+            out = self.o_proj(attn.transpose(1, 2).reshape(b, t, d_model))
+            return self.lm_head(F.silu(out + x))
+
+    lm = TinyCausalLM().eval()
+    prompt = [2, 5, 1]
+    max_new = 6
+
+    # PyTorch reference greedy autoregressive decode
+    lm.reset_state()
+    with torch.no_grad():
+        pf_logits = lm(torch.tensor([prompt], dtype=torch.long))
+        next_tok = int(pf_logits[0, -1].argmax().item())
+        ref_tokens: List[int] = [next_tok]
+        last_ref_logits = pf_logits.numpy()
+        for _ in range(max_new - 1):
+            step_logits = lm(torch.tensor([[next_tok]], dtype=torch.long))
+            last_ref_logits = step_logits.numpy()
+            next_tok = int(step_logits[0, -1].argmax().item())
+            ref_tokens.append(next_tok)
+    lm.reset_state()
+
+    with tempfile.TemporaryDirectory() as td:
+        kv_dir = Path(td) / "kv_lm"
+        export_kiri_bundle(
+            {
+                "decode_step": {
+                    "model": lm,
+                    "example_inputs": torch.tensor([[1, 2, 3]], dtype=torch.long),
+                    "input_names": ["input_ids"],
+                    "output_names": ["logits"],
+                    "dynamic_axes": {"input_ids": {1: "T"}},
+                    "max_dims": {"T": max_seq},
+                    "preferred_backend": "cpu",
+                }
+            },
+            kv_dir,
+            name="tiny_causal_kv",
+            pipeline={
+                "type": "autoregressive",
+                "step_function": "decode_step",
+                "token_input": "input_ids",
+                "logits_output": "logits",
+                "max_tokens": max_new,
+            },
+        )
+        with BundleSession.load(kv_dir) as bs:
+            res1 = bs.run_pipeline({"input_ids": np.array([prompt], dtype=np.int64)})
+            assert res1["tokens"] == ref_tokens, f"KV AR mismatch: {res1['tokens']} vs {ref_tokens}"
+            assert np.allclose(res1["logits"], last_ref_logits, atol=1e-4)
+
+            # Verify automatic reset_state produces identical tokens on second run
+            res2 = bs.run_pipeline({"input_ids": np.array([prompt], dtype=np.int64)})
+            assert res2["tokens"] == ref_tokens
+
+    # (B) Explicit state_pairs prefill + step recurrent LM with EOS stopping
+    class ExplicitStateStep(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.Embedding(vocab, d_model)
+            self.w_x = nn.Linear(d_model, d_model)
+            self.w_h = nn.Linear(d_model, d_model, bias=False)
+            self.head = nn.Linear(d_model, vocab)
+
+        def forward(
+            self, input_ids: torch.Tensor, h_in: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            x = self.emb(input_ids).squeeze(1)  # [1, D]
+            h_out = torch.tanh(self.w_x(x) + self.w_h(h_in))
+            logits = self.head(h_out)
+            return logits, h_out
+
+    step_mod = ExplicitStateStep().eval()
+    bos_id = 1
+    with torch.no_grad():
+        h = torch.zeros(1, d_model)
+        tok = bos_id
+        ref_explicit: List[int] = []
+        for _ in range(5):
+            lg, h = step_mod(torch.tensor([[tok]], dtype=torch.long), h)
+            tok = int(lg[0].argmax().item())
+            ref_explicit.append(tok)
+
+    # Pick a generated token as EOS and verify stopping at its first occurrence
+    eos_stop_id = next((tok for i, tok in enumerate(ref_explicit) if i > 0 and tok not in ref_explicit[:i]), ref_explicit[0])
+    expected_with_eos = ref_explicit[: ref_explicit.index(eos_stop_id)]
+
+    with tempfile.TemporaryDirectory() as td:
+        ex_dir = Path(td) / "explicit_ar"
+        export_kiri_bundle(
+            {
+                "decode_step": {
+                    "model": step_mod,
+                    "example_inputs": (torch.tensor([[1]], dtype=torch.long), torch.zeros(1, d_model)),
+                    "input_names": ["input_ids", "h_in"],
+                    "output_names": ["logits", "h_out"],
+                    "preferred_backend": "cpu",
+                }
+            },
+            ex_dir,
+            name="explicit_state_ar",
+            pipeline={
+                "type": "autoregressive",
+                "step_function": "decode_step",
+                "token_input": "input_ids",
+                "logits_output": "logits",
+                "bos_id": bos_id,
+                "max_tokens": 5,
+                "state_pairs": [["h_in", "h_out"]],
+            },
+        )
+        with BundleSession.load(ex_dir) as bs:
+            res = bs.run_pipeline({})
+            assert res["tokens"] == ref_explicit, f"{res['tokens']} != {ref_explicit}"
+
+            # Test EOS early stop override via kwargs
+            res_eos = bs.run_pipeline({}, eos_id=eos_stop_id)
+            assert res_eos["tokens"] == expected_with_eos, (
+                f"EOS stop mismatch: {res_eos['tokens']} != {expected_with_eos}"
+            )
+
+
+# ---------------------------------------------------------------------------
+# 3. TDT Greedy & RNN-T Greedy (3-Function + Incremental Chunk Decoding)
+# ---------------------------------------------------------------------------
+
+class _TinyEncoder(nn.Module):
+    def __init__(self, in_dim: int, enc_dim: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(in_dim, enc_dim)
+        self.norm = nn.LayerNorm(enc_dim)
+
+    def forward(self, feats: torch.Tensor) -> torch.Tensor:
+        return self.norm(F.silu(self.proj(feats)))
+
+
+class _TinyPredNetStep(nn.Module):
+    """Recurrent prediction network step with 2 state tensors (h, c) like an LSTM cell."""
+
+    def __init__(self, vocab_size: int, pred_dim: int) -> None:
+        super().__init__()
+        self.emb = nn.Embedding(vocab_size, pred_dim)
+        self.ih = nn.Linear(pred_dim, pred_dim * 2)
+        self.hh = nn.Linear(pred_dim, pred_dim * 2, bias=False)
+        self.out_proj = nn.Linear(pred_dim, pred_dim)
+
+    def forward(
+        self, token: torch.Tensor, h_in: torch.Tensor, c_in: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        e = self.emb(token)  # [1, 1, D]
+        gates = self.ih(e) + self.hh(h_in)
+        g_i, g_f = torch.chunk(gates, 2, dim=-1)
+        c_out = torch.sigmoid(g_f) * c_in + torch.tanh(g_i)
+        h_out = torch.tanh(c_out)
+        pred_proj = self.out_proj(h_out)
+        return pred_proj, h_out, c_out
+
+
+class _TinyJointStep(nn.Module):
+    def __init__(self, enc_dim: int, pred_dim: int, joint_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.enc_lin = nn.Linear(enc_dim, joint_dim)
+        self.pred_lin = nn.Linear(pred_dim, joint_dim)
+        self.out_lin = nn.Linear(joint_dim, out_dim)
+
+    def forward(self, enc_proj: torch.Tensor, pred_proj: torch.Tensor) -> torch.Tensor:
+        h = F.relu(self.enc_lin(enc_proj) + self.pred_lin(pred_proj))
+        return self.out_lin(h)
+
+
+def _pytorch_ref_tdt_greedy(
+    enc_frames: torch.Tensor,
+    prednet: _TinyPredNetStep,
+    joint: _TinyJointStep,
+    *,
+    blank_id: int,
+    durations: List[int],
+    max_symbols: int = 10,
+) -> Tuple[List[int], List[int]]:
+    pred_dim = prednet.emb.embedding_dim
+    h = torch.zeros(1, 1, pred_dim)
+    c = torch.zeros(1, 1, pred_dim)
+    with torch.no_grad():
+        pred_proj, h, c = prednet(torch.tensor([[blank_id]], dtype=torch.long), h, c)
+        T = int(enc_frames.shape[1])
+        t = 0
+        symbols_on_frame = 0
+        tokens: List[int] = []
+        timestamps: List[int] = []
+        use_tdt = len(durations) > 1
+        while t < T:
+            logits = joint(enc_frames[:, t : t + 1, :], pred_proj).reshape(-1)
+            label = int(logits[: blank_id + 1].argmax().item())
+            if use_tdt:
+                dur = int(durations[int(logits[blank_id + 1 : blank_id + 1 + len(durations)].argmax().item())])
+            else:
+                dur = int(durations[0]) if (durations and label == blank_id) else (1 if label == blank_id else 0)
+
+            if label == blank_id:
+                if dur == 0:
+                    dur = 1
+                t += dur
+                symbols_on_frame = 0
+            else:
+                tokens.append(label)
+                timestamps.append(t)
+                pred_proj, h, c = prednet(torch.tensor([[label]], dtype=torch.long), h, c)
+                if dur == 0:
+                    symbols_on_frame += 1
+                    if symbols_on_frame >= max_symbols:
+                        t += 1
+                        symbols_on_frame = 0
+                else:
+                    t += dur
+                    symbols_on_frame = 0
+    return tokens, timestamps
+
+
+def test_tdt_greedy_and_incremental_chunks_and_rnnt() -> None:
+    torch.manual_seed(303)
+    in_dim = 12
+    enc_dim = 16
+    pred_dim = 16
+    joint_dim = 16
+    blank_id = 7  # 8 labels: 0..6 tokens + 7 blank
+    durations = [0, 1, 2, 3, 4]
+    max_symbols = 4
+
+    encoder = _TinyEncoder(in_dim, enc_dim).eval()
+    prednet = _TinyPredNetStep(blank_id + 1, pred_dim).eval()
+    joint = _TinyJointStep(enc_dim, pred_dim, joint_dim, (blank_id + 1) + len(durations)).eval()
+
+    # Slightly bias duration & label weights so test exercises dur=0, dur>1, blank, and non-blank!
+    with torch.no_grad():
+        joint.out_lin.bias.zero_()
+        joint.out_lin.bias[blank_id] = -0.15  # encourage plenty of non-blank emissions
+        joint.out_lin.bias[blank_id + 1] = 0.25  # encourage dur=0 (multi-symbol + max_symbols)
+        joint.out_lin.bias[blank_id + 3] = 0.20  # encourage dur=2 (multi-frame skips across chunks!)
+
+    feats = torch.randn(1, 20, in_dim)
+    with torch.no_grad():
+        enc_ref = encoder(feats)
+    ref_tokens, ref_ts = _pytorch_ref_tdt_greedy(
+        enc_ref, prednet, joint, blank_id=blank_id, durations=durations, max_symbols=max_symbols
+    )
+    assert len(ref_tokens) >= 4, f"Expected nontrivial decoded tokens, got {ref_tokens}"
+
+    with tempfile.TemporaryDirectory() as td:
+        tdt_dir = Path(td) / "tdt_bundle"
+        export_kiri_bundle(
+            {
+                "encoder": {
+                    "model": encoder,
+                    "example_inputs": torch.randn(1, 8, in_dim),
+                    "input_names": ["feats"],
+                    "output_names": ["enc_proj"],
+                    "dynamic_axes": {"feats": {1: "T"}},
+                    "max_dims": {"T": 32},
+                    "preferred_backend": "webgpu",
+                },
+                "prednet_step": {
+                    "model": prednet,
+                    "example_inputs": (
+                        torch.tensor([[blank_id]], dtype=torch.long),
+                        torch.zeros(1, 1, pred_dim),
+                        torch.zeros(1, 1, pred_dim),
+                    ),
+                    "input_names": ["token", "h_in", "c_in"],
+                    "output_names": ["pred_proj", "h_out", "c_out"],
+                    "preferred_backend": "cpu",
+                },
+                "joint_step": {
+                    "model": joint,
+                    "example_inputs": (torch.zeros(1, 1, enc_dim), torch.zeros(1, 1, pred_dim)),
+                    "input_names": ["enc_proj", "pred_proj"],
+                    "output_names": ["logits"],
+                    "preferred_backend": "cpu",
+                },
+            },
+            tdt_dir,
+            name="tiny_tdt_asr",
+            default_function="encoder",
+            pipeline={
+                "type": "tdt_greedy",
+                "encoder_function": "encoder",
+                "prednet_function": "prednet_step",
+                "joint_function": "joint_step",
+                "blank_id": blank_id,
+                "durations": durations,
+                "max_symbols": max_symbols,
+                "encoder_output": "enc_proj",
+                "pred_token_input": "token",
+                "pred_output": "pred_proj",
+                "joint_enc_input": "enc_proj",
+                "joint_pred_input": "pred_proj",
+                "joint_output": "logits",
+                "pred_state_pairs": [["h_in", "h_out"], ["c_in", "c_out"]],
+            },
+        )
+
+        with BundleSession.load(tdt_dir) as bs:
+            # 1. Full sequence TDT greedy decode
+            full_res = bs.run_pipeline({"feats": feats.numpy()})
+            assert full_res["tokens"] == ref_tokens, (
+                f"TDT token mismatch: {full_res['tokens']} != {ref_tokens}"
+            )
+            assert full_res["timestamps"] == ref_ts, (
+                f"TDT timestamp mismatch: {full_res['timestamps']} != {ref_ts}"
+            )
+
+            # 2. Incremental chunk-by-chunk decoding (splitting 20 frames into [6, 5, 4, 5])
+            enc_np = full_res["encoder_outputs"]["enc_proj"]
+            state = bs.init_tdt_state()
+            inc_tokens: List[int] = []
+            inc_ts: List[int] = []
+            cursor = 0
+            for sz in (6, 5, 4, 5):
+                chunk_frames = enc_np[:, cursor : cursor + sz, :]
+                cursor += sz
+                step_res = bs.tdt_decode_frames(chunk_frames, state)
+                inc_tokens.extend(step_res["tokens"])
+                inc_ts.extend(step_res["timestamps"])
+
+            assert inc_tokens == ref_tokens, (
+                f"Incremental TDT mismatch: {inc_tokens} != {ref_tokens}"
+            )
+            assert inc_ts == ref_ts, f"Incremental timestamp mismatch: {inc_ts} != {ref_ts}"
+            assert state["tokens"] == ref_tokens
+            assert state["timestamps"] == ref_ts
+
+    # Also test plain `rnnt_greedy` (durations=[1])
+    joint_rnnt = _TinyJointStep(enc_dim, pred_dim, joint_dim, blank_id + 1).eval()
+    ref_rnnt_toks, ref_rnnt_ts = _pytorch_ref_tdt_greedy(
+        enc_ref, prednet, joint_rnnt, blank_id=blank_id, durations=[1], max_symbols=max_symbols
+    )
+    with tempfile.TemporaryDirectory() as td:
+        rnnt_dir = Path(td) / "rnnt_bundle"
+        export_kiri_bundle(
+            {
+                "encoder": {
+                    "model": encoder,
+                    "example_inputs": torch.randn(1, 8, in_dim),
+                    "input_names": ["feats"],
+                    "output_names": ["enc_proj"],
+                    "dynamic_axes": {"feats": {1: "T"}},
+                    "max_dims": {"T": 32},
+                },
+                "prednet_step": {
+                    "model": prednet,
+                    "example_inputs": (
+                        torch.tensor([[blank_id]], dtype=torch.long),
+                        torch.zeros(1, 1, pred_dim),
+                        torch.zeros(1, 1, pred_dim),
+                    ),
+                    "input_names": ["token", "h_in", "c_in"],
+                    "output_names": ["pred_proj", "h_out", "c_out"],
+                },
+                "joint_step": {
+                    "model": joint_rnnt,
+                    "example_inputs": (torch.zeros(1, 1, enc_dim), torch.zeros(1, 1, pred_dim)),
+                    "input_names": ["enc_proj", "pred_proj"],
+                    "output_names": ["logits"],
+                },
+            },
+            rnnt_dir,
+            name="tiny_rnnt",
+            pipeline={
+                "type": "rnnt_greedy",
+                "blank_id": blank_id,
+                "durations": [1],
+                "max_symbols": max_symbols,
+                "pred_state_pairs": [["h_in", "h_out"], ["c_in", "c_out"]],
+            },
+        )
+        with BundleSession.load(rnnt_dir) as bs:
+            res = bs.run_pipeline({"feats": feats.numpy()})
+            assert res["tokens"] == ref_rnnt_toks
+            assert res["timestamps"] == ref_rnnt_ts
+
+
+# ---------------------------------------------------------------------------
+# 4. Streaming Cached Pipeline (Chunked Stateful Encoder + TDT Greedy Decoder)
+# ---------------------------------------------------------------------------
+
+def test_streaming_cached_encoder_with_tdt_decoder_and_reset() -> None:
+    torch.manual_seed(404)
+    in_dim = 12
+    enc_dim = 16
+    pred_dim = 16
+    joint_dim = 16
+    chunk_len = 5
+    cache_len = 2
+    blank_id = 6
+    durations = [0, 1, 2, 3]
+    max_symbols = 5
+
+    class StatefulChunkEncoder(nn.Module):
+        """Chunk encoder carrying a 2-frame causal context cache across chunks."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.in_proj = nn.Linear(in_dim, enc_dim)
+            self.conv = nn.Conv1d(enc_dim, enc_dim, kernel_size=cache_len + 1, padding=0)
+            self.norm = nn.LayerNorm(enc_dim)
+
+        def forward(
+            self, chunk: torch.Tensor, cache_in: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor]:
+            # chunk: [1, chunk_len, in_dim], cache_in: [1, enc_dim, cache_len]
+            h = F.silu(self.in_proj(chunk)).transpose(1, 2)  # [1, enc_dim, chunk_len]
+            cat = torch.cat([cache_in, h], dim=2)  # [1, enc_dim, cache_len + chunk_len]
+            y = self.conv(cat).transpose(1, 2)  # [1, chunk_len, enc_dim]
+            y = self.norm(y)
+            # Last `cache_len` frames become next chunk's cache
+            cache_out = cat[:, :, chunk_len:]  # [1, enc_dim, cache_len]
+            return y, cache_out
+
+    chunk_enc = StatefulChunkEncoder().eval()
+    prednet = _TinyPredNetStep(blank_id + 1, pred_dim).eval()
+    joint = _TinyJointStep(enc_dim, pred_dim, joint_dim, (blank_id + 1) + len(durations)).eval()
+    with torch.no_grad():
+        joint.out_lin.bias.zero_()
+        joint.out_lin.bias[blank_id] = -0.1
+
+    chunks = [torch.randn(1, chunk_len, in_dim) for _ in range(4)]
+
+    # PyTorch reference chunked encoding + TDT greedy decoding
+    ref_enc_list: List[torch.Tensor] = []
+    cache = torch.zeros(1, enc_dim, cache_len)
+    with torch.no_grad():
+        for ch in chunks:
+            y_ch, cache = chunk_enc(ch, cache)
+            ref_enc_list.append(y_ch)
+    ref_full_enc = torch.cat(ref_enc_list, dim=1)
+    ref_tokens, ref_ts = _pytorch_ref_tdt_greedy(
+        ref_full_enc, prednet, joint, blank_id=blank_id, durations=durations, max_symbols=max_symbols
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        stream_dir = Path(td) / "streaming_bundle"
+        export_kiri_bundle(
+            {
+                "encoder_chunk": {
+                    "model": chunk_enc,
+                    "example_inputs": (
+                        torch.zeros(1, chunk_len, in_dim),
+                        torch.zeros(1, enc_dim, cache_len),
+                    ),
+                    "input_names": ["chunk", "cache_in"],
+                    "output_names": ["enc_proj", "cache_out"],
+                    "preferred_backend": "webgpu",
+                },
+                "prednet_step": {
+                    "model": prednet,
+                    "example_inputs": (
+                        torch.tensor([[blank_id]], dtype=torch.long),
+                        torch.zeros(1, 1, pred_dim),
+                        torch.zeros(1, 1, pred_dim),
+                    ),
+                    "input_names": ["token", "h_in", "c_in"],
+                    "output_names": ["pred_proj", "h_out", "c_out"],
+                    "preferred_backend": "cpu",
+                },
+                "joint_step": {
+                    "model": joint,
+                    "example_inputs": (torch.zeros(1, 1, enc_dim), torch.zeros(1, 1, pred_dim)),
+                    "input_names": ["enc_proj", "pred_proj"],
+                    "output_names": ["logits"],
+                    "preferred_backend": "cpu",
+                },
+            },
+            stream_dir,
+            name="streaming_cached_tdt",
+            default_function="encoder_chunk",
+            pipeline={
+                "type": "streaming_cached",
+                "chunk_function": "encoder_chunk",
+                "chunk_output": "enc_proj",
+                "state_pairs": [["cache_in", "cache_out"]],
+                "decoder": {
+                    "type": "tdt_greedy",
+                    "prednet_function": "prednet_step",
+                    "joint_function": "joint_step",
+                    "blank_id": blank_id,
+                    "durations": durations,
+                    "max_symbols": max_symbols,
+                    "pred_state_pairs": [["h_in", "h_out"], ["c_in", "c_out"]],
+                },
+            },
+        )
+
+        chunk_inputs = [{"chunk": ch.numpy()} for ch in chunks]
+
+        with BundleSession.load(stream_dir) as bs:
+            # 1. Run full streaming pipeline
+            res1 = bs.run_pipeline(chunk_inputs)
+            assert res1["tokens"] == ref_tokens, (
+                f"Streaming TDT tokens mismatch: {res1['tokens']} != {ref_tokens}"
+            )
+            assert res1["timestamps"] == ref_ts, (
+                f"Streaming TDT timestamps mismatch: {res1['timestamps']} != {ref_ts}"
+            )
+            for idx, ref_y in enumerate(ref_enc_list):
+                got_y = res1["chunk_outputs"][idx]["enc_proj"]
+                assert np.allclose(got_y, ref_y.numpy(), atol=1e-4)
+
+            # 2. Manual step_chunk with reset_state() idempotence check
+            bs.reset_state()
+            manual_tokens: List[int] = []
+            manual_ts: List[int] = []
+            for idx, ci in enumerate(chunk_inputs):
+                step_out = bs.step_chunk(ci)
+                manual_tokens.extend(step_out["tokens"])
+                manual_ts.extend(step_out["timestamps"])
+                assert np.allclose(step_out["outputs"]["enc_proj"], ref_enc_list[idx].numpy(), atol=1e-4)
+            assert manual_tokens == ref_tokens
+            assert manual_ts == ref_ts
+
+            # 3. Reset via step_chunk(reset=True) and re-verify first chunk matches chunk 0 cleanly
+            first_again = bs.step_chunk(chunk_inputs[0], reset=True)
+            assert np.allclose(first_again["outputs"]["enc_proj"], ref_enc_list[0].numpy(), atol=1e-4)
+
+
+if __name__ == "__main__":
+    tests = [
+        test_single_v1_v2_weight_dedup_and_duck_typing,
+        test_autoregressive_kv_cache_and_explicit_state,
+        test_tdt_greedy_and_incremental_chunks_and_rnnt,
+        test_streaming_cached_encoder_with_tdt_decoder_and_reset,
+    ]
+    for fn in tests:
+        fn()
+        print(f"PASS: {fn.__name__}")
+    print(f"ALL {len(tests)} BUNDLE V2 TESTS PASSED")

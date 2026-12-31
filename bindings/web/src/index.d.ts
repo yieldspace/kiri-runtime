@@ -162,3 +162,19 @@ export declare class KiriWebSession {
   getOutputRaw(name: string): Float32Array | Uint16Array | BigInt64Array;
   destroy(): void;
 }
+
+export { KiriBundleSession } from "./bundle_session.js";
+
+export type {
+  KiriTypedArray,
+  KiriShapedArray,
+  KiriBundleTensorInput,
+  KiriBundleInputs,
+  KiriBundleOutputs,
+  KiriBundleLoadOptions,
+  KiriBundleArenaStats,
+  KiriTdtState,
+  KiriTdtDecodeResult,
+  KiriStepChunkOptions,
+  KiriStepChunkResult,
+} from "./bundle_session.js";

@@ -1,0 +1,836 @@
+"""Zero-PyTorch Multi-Function Graph IR v2 `BundleSession` and generic pipeline drivers.
+
+Requires only NumPy and the Python standard library (`mmap`, `json`, `pathlib`).
+Never imports `torch` or `safetensors`.
+"""
+
+from __future__ import annotations
+
+import json
+import mmap
+from pathlib import Path
+from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+from kiri_runtime.ir.native import NativeSession
+
+_IR_TO_NP_DTYPE: Dict[str, Any] = {
+    "f32": np.float32,
+    "float32": np.float32,
+    "f16": np.float16,
+    "float16": np.float16,
+    "i8": np.int8,
+    "int8": np.int8,
+    "u8": np.uint8,
+    "uint8": np.uint8,
+    "i32": np.int32,
+    "int32": np.int32,
+    "i64": np.int64,
+    "int64": np.int64,
+}
+
+
+def _normalize_bundle_doc(doc: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize a v1 or v2 `kiri_graph.json` dict into canonical v2 bundle form."""
+    if not isinstance(doc, Mapping):
+        raise ValueError("Graph IR document must be a JSON object")
+
+    version = int(doc.get("version", 1))
+    if version == 2 or ("functions" in doc and isinstance(doc["functions"], Mapping)):
+        raw_fns = doc.get("functions")
+        if not isinstance(raw_fns, Mapping) or not raw_fns:
+            raise ValueError("Graph IR v2 bundle must contain a non-empty 'functions' mapping")
+        functions = {str(k): dict(v) for k, v in raw_fns.items()}
+        default_fn = str(doc.get("default_function") or next(iter(functions.keys())))
+        if default_fn not in functions:
+            raise ValueError(
+                f"default_function={default_fn!r} not found in bundle functions {list(functions.keys())}"
+            )
+        pipeline = (
+            dict(doc["pipeline"])
+            if isinstance(doc.get("pipeline"), Mapping)
+            else {"type": "single", "function": default_fn}
+        )
+        metadata = dict(doc["metadata"]) if isinstance(doc.get("metadata"), Mapping) else {}
+        return {
+            "format": str(doc.get("format", "kiri_graph_ir")),
+            "version": 2,
+            "name": str(doc.get("name", "bundle")),
+            "default_function": default_fn,
+            "functions": functions,
+            "pipeline": pipeline,
+            "metadata": metadata,
+        }
+
+    # Backward-compatible v1 single-function graph
+    fn_doc = dict(doc)
+    metadata = dict(doc["metadata"]) if isinstance(doc.get("metadata"), Mapping) else {}
+    return {
+        "format": str(doc.get("format", "kiri_graph_ir")),
+        "version": 1,
+        "name": str(doc.get("name", "model")),
+        "default_function": "main",
+        "functions": {"main": fn_doc},
+        "pipeline": {"type": "single", "function": "main"},
+        "metadata": metadata,
+    }
+
+
+def _extract_fn_input_specs(fn_doc: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+    tensors = fn_doc.get("tensors")
+    if not isinstance(tensors, list):
+        return {}
+    by_id: Dict[int, Mapping[str, Any]] = {}
+    for td in tensors:
+        if isinstance(td, Mapping) and "id" in td:
+            by_id[int(td["id"])] = td
+    specs: Dict[str, Dict[str, Any]] = {}
+    for idx, tid in enumerate(fn_doc.get("inputs") or ()):
+        td = by_id.get(int(tid))
+        if td is None:
+            continue
+        name = str(td.get("name") or f"input_{idx}")
+        shape = [int(d) for d in (td.get("shape") or ())]
+        dt = str(td.get("dtype", "f32")).lower()
+        sym_shape = list(td["sym_shape"]) if isinstance(td.get("sym_shape"), list) else None
+        specs[name] = {"name": name, "dtype": dt, "shape": shape, "sym_shape": sym_shape}
+    return specs
+
+
+def _make_zero_tensor(spec: Mapping[str, Any]) -> np.ndarray:
+    np_dt = _IR_TO_NP_DTYPE.get(str(spec.get("dtype", "f32")).lower(), np.float32)
+    shape = tuple(int(d) for d in spec.get("shape", ()))
+    return np.zeros(shape, dtype=np_dt)
+
+
+def _format_token_array(token_id: int, spec: Optional[Mapping[str, Any]]) -> np.ndarray:
+    if spec is None:
+        return np.array([[int(token_id)]], dtype=np.int64)
+    np_dt = _IR_TO_NP_DTYPE.get(str(spec.get("dtype", "i64")).lower(), np.int64)
+    shape = spec.get("shape") or []
+    rank = len(shape)
+    if rank == 0:
+        return np.array(int(token_id), dtype=np_dt)
+    return np.full((1,) * rank, int(token_id), dtype=np_dt)
+
+
+def _last_step_logits(logits: np.ndarray) -> np.ndarray:
+    arr = np.asarray(logits)
+    if arr.ndim == 0:
+        return arr.reshape(1)
+    if arr.ndim == 1:
+        return arr
+    return arr.reshape(-1, int(arr.shape[-1]))[-1]
+
+
+def _extract_enc_frame(
+    enc_frames: np.ndarray,
+    t: int,
+    target_spec: Optional[Mapping[str, Any]],
+) -> np.ndarray:
+    if enc_frames.ndim == 3:
+        frame = enc_frames[:, t : t + 1, :]
+    elif enc_frames.ndim == 2:
+        frame = enc_frames[t : t + 1, :]
+    else:
+        raise ValueError(
+            f"Expected 2D [T, D] or 3D [B, T, D] encoder frames, got shape {enc_frames.shape}"
+        )
+    if target_spec is not None:
+        t_shape = tuple(int(d) for d in target_spec.get("shape", ()))
+        if t_shape and int(np.prod(t_shape)) == int(frame.size) and frame.shape != t_shape:
+            frame = frame.reshape(t_shape)
+    return np.ascontiguousarray(frame)
+
+
+def _align_tensor_shape(arr: np.ndarray, target_spec: Optional[Mapping[str, Any]]) -> np.ndarray:
+    if target_spec is None:
+        return arr
+    t_shape = tuple(int(d) for d in target_spec.get("shape", ()))
+    if t_shape and int(np.prod(t_shape)) == int(arr.size) and arr.shape != t_shape:
+        return np.ascontiguousarray(arr.reshape(t_shape))
+    return arr
+
+
+def _num_time_frames(enc_frames: np.ndarray) -> int:
+    if enc_frames.ndim == 3:
+        return int(enc_frames.shape[1])
+    if enc_frames.ndim == 2:
+        return int(enc_frames.shape[0])
+    raise ValueError(f"Expected 2D [T, D] or 3D [B, T, D] encoder frames, got shape {enc_frames.shape}")
+
+
+def _slice_leading_frames(enc_frames: np.ndarray, count: int) -> np.ndarray:
+    if enc_frames.ndim == 3:
+        return enc_frames[:, :count, :]
+    if enc_frames.ndim == 2:
+        return enc_frames[:count, :]
+    return enc_frames[:count]
+
+
+class BundleSession:
+    """Zero-PyTorch Multi-Function Graph IR v2 session with generic dynamic pipeline drivers.
+
+    Memory-maps `model.safetensors` ONCE and shares it zero-copy across all function
+    `NativeSession` instances via `kiri_session_load_memory`. Backward-compatible with
+    both v1 single-function and v2 multi-function `kiri_graph.json` files.
+    """
+
+    def __init__(
+        self,
+        bundle_doc: Dict[str, Any],
+        sessions: Dict[str, NativeSession],
+        *,
+        mmap_obj: Optional[mmap.mmap] = None,
+        file_obj: Optional[BinaryIO] = None,
+        pinned_weights: Optional[Any] = None,
+    ) -> None:
+        self._doc = bundle_doc
+        self._sessions: Dict[str, NativeSession] = sessions
+        self._mmap: Optional[mmap.mmap] = mmap_obj
+        self._file: Optional[BinaryIO] = file_obj
+        self._pinned_weights: Optional[Any] = pinned_weights
+        self._fn_docs: Dict[str, Dict[str, Any]] = dict(bundle_doc["functions"])
+        self._input_specs: Dict[str, Dict[str, Dict[str, Any]]] = {
+            fn_name: _extract_fn_input_specs(fn_doc)
+            for fn_name, fn_doc in self._fn_docs.items()
+        }
+        self._streaming_states: Optional[Dict[str, np.ndarray]] = None
+        self._streaming_tdt_state: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def load(
+        cls,
+        graph_path: Union[str, Path],
+        weights_path: Optional[Union[str, Path]] = None,
+        *,
+        lib_path: Optional[Union[str, Path]] = None,
+    ) -> "BundleSession":
+        """Load a v1 or v2 KIRI Graph IR bundle from disk with a single shared mmap."""
+        gp = Path(graph_path)
+        if gp.is_dir():
+            wp = Path(weights_path) if weights_path is not None else (gp / "model.safetensors")
+            gp = gp / "kiri_graph.json"
+        else:
+            wp = Path(weights_path) if weights_path is not None else (gp.parent / "model.safetensors")
+
+        if not gp.is_file():
+            raise FileNotFoundError(f"Missing kiri_graph.json: {gp}")
+        if not wp.is_file():
+            raise FileNotFoundError(f"Missing model.safetensors: {wp}")
+
+        raw_doc = json.loads(gp.read_text(encoding="utf-8"))
+        bundle_doc = _normalize_bundle_doc(raw_doc)
+
+        file_obj = open(wp, "rb")
+        mmap_obj: Optional[mmap.mmap] = None
+        sessions: Dict[str, NativeSession] = {}
+        try:
+            mmap_obj = mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ)
+            for fn_name, fn_doc in bundle_doc["functions"].items():
+                fn_json_bytes = json.dumps(fn_doc, separators=(",", ":")).encode("utf-8")
+                sessions[fn_name] = NativeSession.from_memory(
+                    fn_json_bytes,
+                    mmap_obj,
+                    copy_weights=False,
+                    lib_path=lib_path,
+                )
+        except Exception:
+            for s in sessions.values():
+                s.close()
+            sessions.clear()
+            if mmap_obj is not None:
+                try:
+                    mmap_obj.close()
+                except BufferError:
+                    pass
+            file_obj.close()
+            raise
+
+        return cls(bundle_doc, sessions, mmap_obj=mmap_obj, file_obj=file_obj)
+
+    @classmethod
+    def from_memory(
+        cls,
+        graph_json: Union[bytes, bytearray, str, Mapping[str, Any]],
+        weights_buf: Union[bytes, bytearray, memoryview, np.ndarray, Any],
+        *,
+        copy_weights: bool = False,
+        lib_path: Optional[Union[str, Path]] = None,
+    ) -> "BundleSession":
+        """Load a v1 or v2 KIRI Graph IR bundle directly from in-memory buffers."""
+        if isinstance(graph_json, Mapping):
+            raw_doc = graph_json
+        elif isinstance(graph_json, str):
+            raw_doc = json.loads(graph_json)
+        else:
+            raw_doc = json.loads(bytes(graph_json).decode("utf-8"))
+
+        bundle_doc = _normalize_bundle_doc(raw_doc)
+        sessions: Dict[str, NativeSession] = {}
+        try:
+            for fn_name, fn_doc in bundle_doc["functions"].items():
+                fn_json_bytes = json.dumps(fn_doc, separators=(",", ":")).encode("utf-8")
+                sessions[fn_name] = NativeSession.from_memory(
+                    fn_json_bytes,
+                    weights_buf,
+                    copy_weights=copy_weights,
+                    lib_path=lib_path,
+                )
+        except Exception:
+            for s in sessions.values():
+                s.close()
+            sessions.clear()
+            raise
+
+        return cls(bundle_doc, sessions, pinned_weights=None if copy_weights else weights_buf)
+
+    # ------------------------------------------------------------------
+    # Properties & Introspection
+    # ------------------------------------------------------------------
+
+    @property
+    def function_names(self) -> List[str]:
+        return list(self._sessions.keys())
+
+    @property
+    def default_function(self) -> str:
+        return str(self._doc["default_function"])
+
+    @property
+    def pipeline(self) -> Dict[str, Any]:
+        return dict(self._doc["pipeline"])
+
+    @property
+    def metadata(self) -> Dict[str, Any]:
+        return dict(self._doc["metadata"])
+
+    def get_session(self, fn_name: str) -> NativeSession:
+        if fn_name not in self._sessions:
+            raise KeyError(
+                f"Unknown bundle function {fn_name!r}; available: {list(self._sessions.keys())}"
+            )
+        return self._sessions[fn_name]
+
+    def arena_stats(self) -> Dict[str, Any]:
+        per_fn: Dict[str, Dict[str, int]] = {}
+        total_arena = 0
+        total_naive = 0
+        total_ops = 0
+        total_allocs = 0
+        weight_mmap_bytes = 0
+        for fn_name, sess in self._sessions.items():
+            st = sess.arena_stats()
+            per_fn[fn_name] = st
+            total_arena += int(st["arena_bytes"])
+            total_naive += int(st["naive_bytes"])
+            total_ops += int(st["num_ops"])
+            total_allocs += int(st["run_alloc_count"])
+            weight_mmap_bytes = max(weight_mmap_bytes, int(st["weight_mmap_bytes"]))
+        return {
+            "total_arena_bytes": total_arena,
+            "total_naive_bytes": total_naive,
+            "weight_mmap_bytes": weight_mmap_bytes,
+            "total_num_ops": total_ops,
+            "total_run_alloc_count": total_allocs,
+            "functions": per_fn,
+        }
+
+    # ------------------------------------------------------------------
+    # Execution & State Reset
+    # ------------------------------------------------------------------
+
+    def call(self, fn_name: str, inputs: Mapping[str, Any]) -> Dict[str, np.ndarray]:
+        """Execute a single named function in the bundle and return NumPy outputs."""
+        sess = self.get_session(fn_name)
+        return sess.run(dict(inputs))
+
+    def reset_state(self) -> None:
+        """Reset all function stateful buffers (KV-cache, LICM) and streaming pipeline states."""
+        for sess in self._sessions.values():
+            try:
+                sess.reset_state()
+            except NotImplementedError:
+                pass
+        self._streaming_states = None
+        self._streaming_tdt_state = None
+
+    # ------------------------------------------------------------------
+    # TDT / RNN-T Incremental Greedy Decoder Helpers
+    # ------------------------------------------------------------------
+
+    def _resolve_tdt_config(self, config: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        if config is not None:
+            return dict(config)
+        pipe = self._doc["pipeline"]
+        if pipe.get("type") == "streaming_cached" and isinstance(pipe.get("decoder"), Mapping):
+            return dict(pipe["decoder"])
+        return dict(pipe)
+
+    def init_tdt_state(self, config: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Initialize TDT / RNN-T greedy decoder state by priming `prednet_step` with `blank_id`."""
+        cfg = self._resolve_tdt_config(config)
+        pred_fn = str(cfg.get("prednet_function", "prednet_step"))
+        pred_tok_in = str(cfg.get("pred_token_input", "token"))
+        pred_out_name = str(cfg.get("pred_output", "pred_proj"))
+        blank_id = int(cfg["blank_id"])
+        pred_state_pairs: List[Tuple[str, str]] = [
+            (str(pair[0]), str(pair[1])) for pair in (cfg.get("pred_state_pairs") or ())
+        ]
+
+        pred_specs = self._input_specs.get(pred_fn, {})
+        states: Dict[str, np.ndarray] = {}
+        for in_name, _out_name in pred_state_pairs:
+            if in_name not in pred_specs:
+                raise KeyError(f"pred_state_pairs input {in_name!r} not found in function {pred_fn!r}")
+            states[in_name] = _make_zero_tensor(pred_specs[in_name])
+
+        tok_arr = _format_token_array(blank_id, pred_specs.get(pred_tok_in))
+        pred_in: Dict[str, Any] = {pred_tok_in: tok_arr, **states}
+        pred_out = self.call(pred_fn, pred_in)
+        pred_proj = pred_out[pred_out_name]
+        for in_name, out_name in pred_state_pairs:
+            states[in_name] = pred_out[out_name]
+
+        return {
+            "pred_proj": pred_proj,
+            "states": states,
+            "last_token": blank_id,
+            "time_offset": 0,
+            "skip_frames": 0,
+            "symbols_on_frame": 0,
+            "tokens": [],
+            "timestamps": [],
+        }
+
+    def tdt_decode_frames(
+        self,
+        enc_frames: np.ndarray,
+        state: Optional[Dict[str, Any]] = None,
+        *,
+        config: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Run exact TDT / RNN-T greedy decoding over encoder frames, updating `state` incrementally."""
+        cfg = self._resolve_tdt_config(config)
+        if state is None:
+            state = self.init_tdt_state(cfg)
+
+        pipe_type = str(cfg.get("type", "tdt_greedy")).lower()
+        pred_fn = str(cfg.get("prednet_function", "prednet_step"))
+        joint_fn = str(cfg.get("joint_function", "joint_step"))
+        blank_id = int(cfg["blank_id"])
+        raw_durations = cfg.get("durations")
+        if raw_durations is None:
+            durations = [1] if pipe_type == "rnnt_greedy" else [0, 1, 2, 3, 4]
+        else:
+            durations = [int(d) for d in raw_durations]
+        max_symbols = int(cfg.get("max_symbols", 10))
+
+        pred_tok_in = str(cfg.get("pred_token_input", "token"))
+        pred_out_name = str(cfg.get("pred_output", "pred_proj"))
+        joint_enc_in = str(cfg.get("joint_enc_input", "enc_proj"))
+        joint_pred_in = str(cfg.get("joint_pred_input", "pred_proj"))
+        joint_out_name = str(cfg.get("joint_output", "logits"))
+        pred_state_pairs: List[Tuple[str, str]] = [
+            (str(pair[0]), str(pair[1])) for pair in (cfg.get("pred_state_pairs") or ())
+        ]
+
+        pred_specs = self._input_specs.get(pred_fn, {})
+        joint_specs = self._input_specs.get(joint_fn, {})
+        joint_enc_spec = joint_specs.get(joint_enc_in)
+        joint_pred_spec = joint_specs.get(joint_pred_in)
+        pred_tok_spec = pred_specs.get(pred_tok_in)
+
+        enc_arr = np.asarray(enc_frames)
+        total_t = _num_time_frames(enc_arr)
+        t = int(state.get("skip_frames", 0))
+        state["skip_frames"] = 0
+        time_offset = int(state.get("time_offset", 0))
+        symbols_on_frame = int(state.get("symbols_on_frame", 0))
+        pred_proj = state["pred_proj"]
+        states: Dict[str, np.ndarray] = state["states"]
+
+        new_tokens: List[int] = []
+        new_timestamps: List[int] = []
+
+        use_tdt_durations = len(durations) > 1
+        vocab_end = blank_id + 1
+
+        while t < total_t:
+            enc_t = _extract_enc_frame(enc_arr, t, joint_enc_spec)
+            pred_t = _align_tensor_shape(pred_proj, joint_pred_spec)
+            joint_out = self.call(joint_fn, {joint_enc_in: enc_t, joint_pred_in: pred_t})
+            logits = np.asarray(joint_out[joint_out_name]).reshape(-1)
+
+            label_logits = logits[:vocab_end]
+            label = int(np.argmax(label_logits))
+
+            if use_tdt_durations:
+                dur_logits = logits[vocab_end : vocab_end + len(durations)]
+                dur = int(durations[int(np.argmax(dur_logits))])
+            else:
+                # Plain RNN-T: blank advances by durations[0] (default 1); non-blank stays on frame (dur=0)
+                if label == blank_id:
+                    dur = int(durations[0]) if durations else 1
+                else:
+                    dur = 0
+
+            if label == blank_id:
+                if dur == 0:
+                    dur = 1
+                t += dur
+                symbols_on_frame = 0
+            else:
+                new_tokens.append(label)
+                new_timestamps.append(time_offset + t)
+
+                tok_arr = _format_token_array(label, pred_tok_spec)
+                pred_in: Dict[str, Any] = {pred_tok_in: tok_arr, **states}
+                pred_out = self.call(pred_fn, pred_in)
+                pred_proj = pred_out[pred_out_name]
+                for in_name, out_name in pred_state_pairs:
+                    states[in_name] = pred_out[out_name]
+                state["last_token"] = label
+
+                if dur == 0:
+                    symbols_on_frame += 1
+                    if symbols_on_frame >= max_symbols:
+                        t += 1
+                        symbols_on_frame = 0
+                else:
+                    t += dur
+                    symbols_on_frame = 0
+
+        state["pred_proj"] = pred_proj
+        state["states"] = states
+        state["time_offset"] = time_offset + total_t
+        state["skip_frames"] = max(0, t - total_t)
+        state["symbols_on_frame"] = symbols_on_frame
+        state["tokens"].extend(new_tokens)
+        state["timestamps"].extend(new_timestamps)
+
+        return {
+            "tokens": new_tokens,
+            "timestamps": new_timestamps,
+            "state": state,
+        }
+
+    # ------------------------------------------------------------------
+    # Streaming Cached Chunk Step
+    # ------------------------------------------------------------------
+
+    def step_chunk(
+        self,
+        inputs: Mapping[str, Any],
+        *,
+        reset: bool = False,
+        config: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Execute one stateful streaming chunk (with optional incremental TDT/RNN-T decoding)."""
+        if reset:
+            self.reset_state()
+
+        cfg = dict(config) if config is not None else dict(self._doc["pipeline"])
+        chunk_fn = str(cfg.get("chunk_function", "encoder_chunk"))
+        state_pairs: List[Tuple[str, str]] = [
+            (str(pair[0]), str(pair[1])) for pair in (cfg.get("state_pairs") or ())
+        ]
+        chunk_specs = self._input_specs.get(chunk_fn, {})
+
+        if self._streaming_states is None:
+            self._streaming_states = {}
+            for in_name, _out_name in state_pairs:
+                if in_name not in chunk_specs:
+                    raise KeyError(
+                        f"streaming_cached state_pairs input {in_name!r} not found in function {chunk_fn!r}"
+                    )
+                self._streaming_states[in_name] = _make_zero_tensor(chunk_specs[in_name])
+
+        call_inputs: Dict[str, Any] = dict(self._streaming_states)
+        call_inputs.update(inputs)
+        chunk_out = self.call(chunk_fn, call_inputs)
+
+        for in_name, out_name in state_pairs:
+            self._streaming_states[in_name] = chunk_out[out_name]
+
+        decoder_cfg = cfg.get("decoder")
+        if isinstance(decoder_cfg, Mapping):
+            dec_type = str(decoder_cfg.get("type", "tdt_greedy")).lower()
+            if dec_type not in ("tdt_greedy", "rnnt_greedy"):
+                raise ValueError(f"Unsupported streaming_cached decoder type: {dec_type!r}")
+            if self._streaming_tdt_state is None:
+                self._streaming_tdt_state = self.init_tdt_state(decoder_cfg)
+            enc_out_key = str(
+                cfg.get("chunk_output") or decoder_cfg.get("encoder_output", "enc_proj")
+            )
+            frames = chunk_out[enc_out_key]
+            commit_frames = cfg.get("commit_frames")
+            if commit_frames is not None:
+                frames = _slice_leading_frames(frames, int(commit_frames))
+            dec_res = self.tdt_decode_frames(
+                frames,
+                self._streaming_tdt_state,
+                config=decoder_cfg,
+            )
+            return {
+                "outputs": chunk_out,
+                "tokens": dec_res["tokens"],
+                "timestamps": dec_res["timestamps"],
+                "all_tokens": list(self._streaming_tdt_state["tokens"]),
+            }
+
+        return {"outputs": chunk_out}
+
+    # ------------------------------------------------------------------
+    # Generic Dynamic Pipeline Runner
+    # ------------------------------------------------------------------
+
+    def _run_autoregressive(
+        self,
+        inputs: Mapping[str, Any],
+        cfg: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        prefill_fn = cfg.get("prefill_function")
+        step_fn = str(
+            cfg.get("step_function")
+            or ("decode_step" if "decode_step" in self._sessions else self.default_function)
+        )
+        token_input = str(cfg.get("token_input", "input_ids"))
+        logits_output = str(cfg.get("logits_output", "logits"))
+        bos_id = cfg.get("bos_id")
+        eos_id = cfg.get("eos_id")
+        max_tokens = int(cfg.get("max_tokens", 64))
+        state_pairs: List[Tuple[str, str]] = [
+            (str(pair[0]), str(pair[1])) for pair in (cfg.get("state_pairs") or ())
+        ]
+        do_reset = bool(cfg.get("reset", True))
+        if do_reset:
+            self.reset_state()
+
+        step_specs = self._input_specs.get(step_fn, {})
+        step_tok_spec = step_specs.get(token_input)
+        state_in_names = {in_name for in_name, _ in state_pairs}
+
+        states: Dict[str, np.ndarray] = {}
+        for in_name, _out_name in state_pairs:
+            if in_name in inputs:
+                states[in_name] = np.asarray(inputs[in_name])
+            else:
+                init_spec = (
+                    self._input_specs.get(str(prefill_fn), {}).get(in_name)
+                    if prefill_fn
+                    else None
+                ) or step_specs.get(in_name)
+                if init_spec is None:
+                    raise KeyError(f"state_pairs input {in_name!r} not found in graph IR")
+                states[in_name] = _make_zero_tensor(init_spec)
+
+        extra_inputs = {
+            k: v for k, v in inputs.items() if k != token_input and k not in state_in_names
+        }
+
+        # Resolve prompt token sequence
+        if token_input in inputs:
+            prompt_raw = np.asarray(inputs[token_input], dtype=np.int64)
+            prompt_ids = [int(v) for v in prompt_raw.reshape(-1)]
+        elif bos_id is not None:
+            prompt_ids = [int(bos_id)]
+        else:
+            raise ValueError(
+                f"autoregressive pipeline requires input {token_input!r} or config 'bos_id'"
+            )
+
+        if not prompt_ids:
+            raise ValueError("autoregressive pipeline requires at least 1 prompt or BOS token")
+
+        def _filter_inputs_for(fn_name: str, base_in: Dict[str, Any]) -> Dict[str, Any]:
+            fn_specs = self._input_specs.get(fn_name)
+            if not fn_specs:
+                return base_in
+            return {k: v for k, v in base_in.items() if k in fn_specs}
+
+        # 1. Prefill phase
+        last_logits: Optional[np.ndarray] = None
+        if prefill_fn is not None:
+            pf_name = str(prefill_fn)
+            pf_tok_spec = self._input_specs.get(pf_name, {}).get(token_input)
+            if pf_tok_spec is not None and len(pf_tok_spec["shape"]) == 1:
+                pf_tok_arr = np.array(prompt_ids, dtype=np.int64)
+            else:
+                pf_tok_arr = np.array([prompt_ids], dtype=np.int64)
+            pf_in = _filter_inputs_for(pf_name, {**extra_inputs, **states, token_input: pf_tok_arr})
+            pf_out = self.call(pf_name, pf_in)
+            for in_name, out_name in state_pairs:
+                if out_name in pf_out:
+                    states[in_name] = pf_out[out_name]
+            last_logits = pf_out[logits_output]
+        else:
+            # Determine if step_fn accepts multi-token prompt in one shot
+            can_batch_prefill = False
+            if len(prompt_ids) == 1:
+                can_batch_prefill = True
+            elif step_tok_spec is not None:
+                has_sym = bool(step_tok_spec.get("sym_shape"))
+                max_seq = int(step_tok_spec["shape"][-1]) if step_tok_spec["shape"] else 1
+                if has_sym and max_seq >= len(prompt_ids):
+                    can_batch_prefill = True
+
+            if can_batch_prefill:
+                if step_tok_spec is not None and len(step_tok_spec["shape"]) == 1:
+                    p_arr = np.array(prompt_ids, dtype=np.int64)
+                else:
+                    p_arr = np.array([prompt_ids], dtype=np.int64)
+                out = self.call(
+                    step_fn,
+                    _filter_inputs_for(step_fn, {**extra_inputs, **states, token_input: p_arr}),
+                )
+                for in_name, out_name in state_pairs:
+                    if out_name in out:
+                        states[in_name] = out[out_name]
+                last_logits = out[logits_output]
+            else:
+                for tok in prompt_ids:
+                    tok_arr = _format_token_array(tok, step_tok_spec)
+                    out = self.call(
+                        step_fn,
+                        _filter_inputs_for(step_fn, {**extra_inputs, **states, token_input: tok_arr}),
+                    )
+                    for in_name, out_name in state_pairs:
+                        if out_name in out:
+                            states[in_name] = out[out_name]
+                    last_logits = out[logits_output]
+
+        assert last_logits is not None
+        next_tok = int(np.argmax(_last_step_logits(last_logits)))
+        generated: List[int] = []
+
+        if max_tokens <= 0:
+            return {"tokens": generated, "logits": last_logits}
+
+        # 2. Autoregressive greedy decode loop
+        while True:
+            if eos_id is not None and next_tok == int(eos_id):
+                break
+            generated.append(next_tok)
+            if len(generated) >= max_tokens:
+                break
+
+            tok_arr = _format_token_array(next_tok, step_tok_spec)
+            step_in = _filter_inputs_for(step_fn, {**extra_inputs, **states, token_input: tok_arr})
+            step_out = self.call(step_fn, step_in)
+            for in_name, out_name in state_pairs:
+                if out_name in step_out:
+                    states[in_name] = step_out[out_name]
+            last_logits = step_out[logits_output]
+            next_tok = int(np.argmax(_last_step_logits(last_logits)))
+
+        return {"tokens": generated, "logits": last_logits}
+
+    def run_pipeline(
+        self,
+        inputs: Union[Mapping[str, Any], Sequence[Mapping[str, Any]]],
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Execute the bundle's configured dynamic pipeline driver."""
+        cfg = dict(self._doc["pipeline"])
+        cfg.update(kwargs)
+        pipe_type = str(cfg.get("type", "single")).lower()
+
+        if pipe_type == "single":
+            if not isinstance(inputs, Mapping):
+                raise TypeError("single pipeline expects a dict of inputs")
+            fn_name = str(cfg.get("function") or self.default_function)
+            return self.call(fn_name, inputs)
+
+        if pipe_type == "autoregressive":
+            if not isinstance(inputs, Mapping):
+                raise TypeError("autoregressive pipeline expects a dict of inputs")
+            return self._run_autoregressive(inputs, cfg)
+
+        if pipe_type in ("tdt_greedy", "rnnt_greedy"):
+            if not isinstance(inputs, Mapping):
+                raise TypeError(f"{pipe_type} pipeline expects a dict of inputs")
+            enc_fn = str(cfg.get("encoder_function", "encoder"))
+            enc_out_key = str(cfg.get("encoder_output", "enc_proj"))
+            enc_out = self.call(enc_fn, inputs)
+            enc_frames = enc_out[enc_out_key]
+            state = self.init_tdt_state(cfg)
+            dec = self.tdt_decode_frames(enc_frames, state, config=cfg)
+            return {
+                "tokens": dec["tokens"],
+                "timestamps": dec["timestamps"],
+                "encoder_outputs": enc_out,
+            }
+
+        if pipe_type == "streaming_cached":
+            do_reset = bool(cfg.get("reset", True))
+            if do_reset:
+                self.reset_state()
+            chunks: List[Mapping[str, Any]]
+            if isinstance(inputs, Mapping):
+                if "chunks" in inputs and isinstance(inputs["chunks"], (list, tuple)):
+                    chunks = list(inputs["chunks"])
+                else:
+                    chunks = [inputs]
+            else:
+                chunks = list(inputs)
+
+            has_decoder = isinstance(cfg.get("decoder"), Mapping)
+            chunk_outputs: List[Dict[str, np.ndarray]] = []
+            all_tokens: List[int] = []
+            all_timestamps: List[int] = []
+            for ch in chunks:
+                res = self.step_chunk(ch, reset=False, config=cfg)
+                chunk_outputs.append(res["outputs"])
+                if has_decoder:
+                    all_tokens.extend(res["tokens"])
+                    all_timestamps.extend(res["timestamps"])
+
+            if has_decoder:
+                return {
+                    "tokens": all_tokens,
+                    "timestamps": all_timestamps,
+                    "chunk_outputs": chunk_outputs,
+                }
+            return {
+                "chunk_outputs": chunk_outputs,
+                "outputs": chunk_outputs[-1] if chunk_outputs else {},
+            }
+
+        raise ValueError(
+            f"Unsupported pipeline type {pipe_type!r}; expected one of "
+            "'single', 'autoregressive', 'tdt_greedy', 'rnnt_greedy', 'streaming_cached'"
+        )
+
+    # ------------------------------------------------------------------
+    # Lifecycle Management
+    # ------------------------------------------------------------------
+
+    def close(self) -> None:
+        """Close all function NativeSessions before releasing the shared mmap."""
+        for sess in self._sessions.values():
+            sess.close()
+        self._sessions.clear()
+        self._pinned_weights = None
+        if self._mmap is not None:
+            self._mmap.close()
+            self._mmap = None
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+    def __enter__(self) -> "BundleSession":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+__all__ = ["BundleSession"]

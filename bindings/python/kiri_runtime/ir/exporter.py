@@ -38,12 +38,210 @@ from kiri_runtime.layers.compiled import (
     LICMCachedLinear,
     SharedBasisLinear,
 )
-from kiri_runtime.layers.lrq import LRQLinear
+from kiri_runtime.layers.lrq import LRQConv1d, LRQLinear
 from kiri_runtime.layers.ops import ISTFT, STFT, KVCacheUpdate, LengthRegulate, RelShift
-from kiri_runtime.layers.quant import QuantizedEmbedding, QuantizedLinear
+from kiri_runtime.layers.quant import QuantizedConv1d, QuantizedEmbedding, QuantizedLinear
 from kiri_runtime.layers.rope import RoPE
-from kiri_runtime.layers.seed_vq import SeedVQLinear, _get_fwht_signs_i8
-from kiri_runtime.layers.structural import ResidualBypassBlock, SubBlockBypass
+from kiri_runtime.layers.seed_vq import SeedVQConv1d, SeedVQLinear, _get_fwht_signs_i8
+from kiri_runtime.layers.structural import FactorizedLinear, ResidualBypassBlock, SubBlockBypass
+
+# ---------------------------------------------------------------------------
+# Duck-Typed Custom Layer Predicates (supports external packages seamlessly)
+# ---------------------------------------------------------------------------
+
+def _is_seed_vq_linear(mod: nn.Module) -> bool:
+    if isinstance(mod, SeedVQLinear):
+        return True
+    return (
+        mod.__class__.__name__ in ("SeedVQLinear", "E8VQLinear")
+        and hasattr(mod, "codes")
+        and hasattr(mod, "spec")
+        and not hasattr(mod, "kernel_size")
+    )
+
+
+def _is_seed_vq_conv1d(mod: nn.Module) -> bool:
+    if isinstance(mod, SeedVQConv1d):
+        return True
+    return (
+        mod.__class__.__name__ == "SeedVQConv1d"
+        and hasattr(mod, "codes")
+        and hasattr(mod, "spec")
+    )
+
+
+def _is_quantized_linear(mod: nn.Module) -> bool:
+    if isinstance(mod, QuantizedLinear):
+        return True
+    return (
+        mod.__class__.__name__ == "QuantizedLinear"
+        and hasattr(mod, "spec")
+        and hasattr(mod, "in_features")
+        and not hasattr(mod, "kernel_size")
+    )
+
+
+def _is_quantized_conv1d(mod: nn.Module) -> bool:
+    if isinstance(mod, QuantizedConv1d):
+        return True
+    return (
+        mod.__class__.__name__ == "QuantizedConv1d"
+        and hasattr(mod, "spec")
+        and hasattr(mod, "in_channels")
+    )
+
+
+def _is_quantized_embedding(mod: nn.Module) -> bool:
+    if isinstance(mod, QuantizedEmbedding):
+        return True
+    return (
+        mod.__class__.__name__ == "QuantizedEmbedding"
+        and hasattr(mod, "qweight")
+        and hasattr(mod, "scales")
+    )
+
+
+def _is_lrq_linear(mod: nn.Module) -> bool:
+    if isinstance(mod, LRQLinear):
+        return True
+    return (
+        mod.__class__.__name__ == "LRQLinear"
+        and hasattr(mod, "base")
+        and hasattr(mod, "lrq_v")
+        and hasattr(mod, "lrq_u")
+        and not hasattr(mod, "kernel_size")
+    )
+
+
+def _is_lrq_conv1d(mod: nn.Module) -> bool:
+    if isinstance(mod, LRQConv1d):
+        return True
+    return (
+        mod.__class__.__name__ == "LRQConv1d"
+        and hasattr(mod, "base")
+        and hasattr(mod, "lrq_v")
+        and hasattr(mod, "lrq_u")
+    )
+
+
+def _is_shared_basis_linear(mod: nn.Module) -> bool:
+    if isinstance(mod, SharedBasisLinear):
+        return True
+    return (
+        mod.__class__.__name__ == "SharedBasisLinear"
+        and hasattr(mod, "basis_table")
+        and hasattr(mod, "core")
+    )
+
+
+def _is_affine_bypass_ffn(mod: nn.Module) -> bool:
+    if isinstance(mod, AffineBypassFFN):
+        return True
+    return (
+        mod.__class__.__name__ == "AffineBypassFFN"
+        and hasattr(mod, "bypass_a")
+        and hasattr(mod, "bypass_b")
+    )
+
+
+def _is_licm_cached_linear(mod: nn.Module) -> bool:
+    if isinstance(mod, LICMCachedLinear):
+        return True
+    return mod.__class__.__name__ == "LICMCachedLinear" and hasattr(mod, "weight")
+
+
+def _is_factorized_linear(mod: nn.Module) -> bool:
+    if isinstance(mod, FactorizedLinear):
+        return True
+    return (
+        mod.__class__.__name__ == "FactorizedLinear"
+        and hasattr(mod, "proj_a")
+        and hasattr(mod, "proj_b")
+    )
+
+
+def _is_sub_block_bypass(mod: nn.Module) -> bool:
+    if isinstance(mod, SubBlockBypass):
+        return True
+    return mod.__class__.__name__ == "SubBlockBypass" and hasattr(mod, "mode")
+
+
+def _is_residual_bypass_block(mod: nn.Module) -> bool:
+    if isinstance(mod, ResidualBypassBlock):
+        return True
+    return mod.__class__.__name__ == "ResidualBypassBlock" and hasattr(mod, "mode")
+
+
+def _is_rope(mod: nn.Module) -> bool:
+    if isinstance(mod, RoPE):
+        return True
+    return (
+        mod.__class__.__name__ == "RoPE"
+        and hasattr(mod, "head_dim")
+        and hasattr(mod, "base")
+    )
+
+
+def _is_rel_shift(mod: nn.Module) -> bool:
+    if isinstance(mod, RelShift):
+        return True
+    return mod.__class__.__name__ == "RelShift" and hasattr(mod, "out_len")
+
+
+def _is_stft(mod: nn.Module) -> bool:
+    if isinstance(mod, STFT):
+        return True
+    return (
+        mod.__class__.__name__ == "STFT"
+        and hasattr(mod, "n_fft")
+        and hasattr(mod, "hop_length")
+        and hasattr(mod, "mode")
+    )
+
+
+def _is_istft(mod: nn.Module) -> bool:
+    if isinstance(mod, ISTFT):
+        return True
+    return (
+        mod.__class__.__name__ == "ISTFT"
+        and hasattr(mod, "n_fft")
+        and hasattr(mod, "hop_length")
+        and not hasattr(mod, "mode")
+    )
+
+
+def _is_length_regulate(mod: nn.Module) -> bool:
+    if isinstance(mod, LengthRegulate):
+        return True
+    return mod.__class__.__name__ == "LengthRegulate" and hasattr(mod, "max_len")
+
+
+def _is_kv_cache_update(mod: nn.Module) -> bool:
+    if isinstance(mod, KVCacheUpdate):
+        return True
+    return (
+        mod.__class__.__name__ == "KVCacheUpdate"
+        and hasattr(mod, "max_len")
+        and hasattr(mod, "axis")
+        and hasattr(mod, "ring")
+    )
+
+
+def _is_pointwise_1x1_conv(mod: nn.Module) -> bool:
+    ks = getattr(mod, "kernel_size", None)
+    if isinstance(ks, tuple):
+        ks = ks[0]
+    st = getattr(mod, "stride", 1)
+    pd = getattr(mod, "padding", 0)
+    dl = getattr(mod, "dilation", 1)
+    gr = int(getattr(mod, "groups", 1))
+    return (
+        ks == 1
+        and gr == 1
+        and st in (1, (1,))
+        and pd in (0, (0,), "valid")
+        and dl in (1, (1,))
+    )
 
 _TORCH_TO_IR_DTYPE: Dict[torch.dtype, str] = {
     torch.float32: "f32",
@@ -193,12 +391,19 @@ class _GraphBuilder:
         *,
         activation_dtype: str = "f32",
         max_dims: Optional[Dict[str, int]] = None,
+        weight_prefix: str = "",
+        shared_weights: Optional[Dict[str, torch.Tensor]] = None,
+        shared_weight_dedup: Optional[Dict[Tuple[int, str, Tuple[int, ...]], str]] = None,
+        shared_fwht_sign_keys: Optional[Dict[Tuple[int, int], str]] = None,
+        shared_dedup_refs: Optional[List[torch.Tensor]] = None,
     ) -> None:
         if activation_dtype not in ("f32", "f16"):
             raise ValueError(f"Unsupported activation_dtype={activation_dtype!r}; expected 'f32' or 'f16'")
         self.name = str(name)
         self.activation_dtype = str(activation_dtype)
         self.max_dims: Dict[str, int] = {str(k): int(v) for k, v in (max_dims or {}).items()}
+        self._weight_prefix: str = str(weight_prefix)
+        self._is_shared_weights: bool = shared_weights is not None
         self.tensors: List[Dict[str, Any]] = []
         # Per-tensor symbolic arithmetic expressions (used to evaluate exact max_shape)
         self._sym_exprs: List[List[SymDim]] = []
@@ -208,9 +413,16 @@ class _GraphBuilder:
         self.ops: List[Dict[str, Any]] = []
         self.inputs: List[int] = []
         self.outputs: List[int] = []
-        self.weights: Dict[str, torch.Tensor] = {}
-        self._weight_dedup: Dict[Tuple[int, str, Tuple[int, ...]], str] = {}
-        self._fwht_sign_keys: Dict[Tuple[int, int], str] = {}
+        self.weights: Dict[str, torch.Tensor] = shared_weights if shared_weights is not None else {}
+        self._weight_dedup: Dict[Tuple[int, str, Tuple[int, ...]], str] = (
+            shared_weight_dedup if shared_weight_dedup is not None else {}
+        )
+        self._fwht_sign_keys: Dict[Tuple[int, int], str] = (
+            shared_fwht_sign_keys if shared_fwht_sign_keys is not None else {}
+        )
+        self._dedup_refs: List[torch.Tensor] = (
+            shared_dedup_refs if shared_dedup_refs is not None else []
+        )
         self._pause_depth: int = 0
 
     @property
@@ -278,12 +490,18 @@ class _GraphBuilder:
     def wrap(self, t: torch.Tensor, tid: int) -> "_TracedTensor":
         return _TracedTensor(t.detach(), tid, self)
 
+    def _prefixed_key(self, key: str) -> str:
+        if self._weight_prefix and not key.startswith(self._weight_prefix):
+            return f"{self._weight_prefix}{key}"
+        return key
+
     def add_unique_weight(self, key: str, tensor: torch.Tensor, *, force_f32: bool = False) -> str:
         t_exp = _to_export_weight(tensor, force_f32=force_f32)
-        final_key = key
+        base_key = self._prefixed_key(key)
+        final_key = base_key
         suffix = 1
         while final_key in self.weights:
-            final_key = f"{key}_{suffix}"
+            final_key = f"{base_key}_{suffix}"
             suffix += 1
         self.weights[final_key] = t_exp
         return final_key
@@ -293,10 +511,13 @@ class _GraphBuilder:
         dedup_k = (int(tensor.data_ptr()), str(t_exp.dtype), tuple(int(s) for s in t_exp.shape))
         if dedup_k in self._weight_dedup:
             return self._weight_dedup[dedup_k]
-        final_key = key
+        # Pin source tensor reference so its data_ptr cannot be recycled during export
+        self._dedup_refs.append(tensor)
+        base_key = self._prefixed_key(key)
+        final_key = base_key
         suffix = 1
         while final_key in self.weights:
-            final_key = f"{key}_{suffix}"
+            final_key = f"{base_key}_{suffix}"
             suffix += 1
         self.weights[final_key] = t_exp
         self._weight_dedup[dedup_k] = final_key
@@ -427,16 +648,18 @@ class _GraphBuilder:
         prefix: str,
         out_raw: torch.Tensor,
     ) -> "_TracedTensor":
-        if isinstance(mod, SeedVQLinear):
+        if _is_seed_vq_linear(mod):
             return self._emit_seed_vq_linear(mod, x_traced, prefix, out_raw)
-        if isinstance(mod, QuantizedLinear):
+        if _is_quantized_linear(mod):
             return self._emit_quantized_linear(mod, x_traced, prefix, out_raw)
-        if isinstance(mod, LRQLinear):
+        if _is_lrq_linear(mod):
             return self._emit_lrq_linear(mod, x_traced, prefix, out_raw)
-        if isinstance(mod, SharedBasisLinear):
+        if _is_shared_basis_linear(mod):
             return self._emit_shared_basis_linear(mod, x_traced, prefix, out_raw)
-        if isinstance(mod, LICMCachedLinear):
+        if _is_licm_cached_linear(mod):
             return self._emit_licm_linear(mod, x_traced, prefix, out_raw)
+        if _is_factorized_linear(mod):
+            return self._emit_factorized_linear(mod, x_traced, prefix, out_raw)
         if isinstance(mod, nn.Linear):
             out_sym = self.get_sym_exprs(x_traced.kiri_tid)[:-1] + [int(out_raw.shape[-1])]
             w_map = {"weight": self.add_weight(f"{prefix}.weight", mod.weight, force_f32=True)}
@@ -446,6 +669,255 @@ class _GraphBuilder:
                 "linear", [x_traced.kiri_tid], out_raw, weights=w_map, out_name=f"{prefix}.out", sym_exprs=out_sym
             )
         raise TypeError(f"Unsupported linear-like module in Graph IR export: {type(mod).__name__}")
+
+    def _emit_factorized_linear(
+        self,
+        mod: Any,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        with torch.no_grad():
+            h_raw = mod.proj_a(x_traced._raw)
+        h_t = self._emit_linear_like(mod.proj_a, x_traced, f"{prefix}.proj_a", h_raw)
+        return self._emit_linear_like(mod.proj_b, h_t, f"{prefix}.proj_b", out_raw)
+
+    def _emit_conv1d_like(
+        self,
+        mod: nn.Module,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        if _is_seed_vq_conv1d(mod):
+            return self._emit_seed_vq_conv1d(mod, x_traced, prefix, out_raw)
+        if _is_quantized_conv1d(mod):
+            return self._emit_quantized_conv1d(mod, x_traced, prefix, out_raw)
+        if _is_lrq_conv1d(mod):
+            return self._emit_lrq_conv1d(mod, x_traced, prefix, out_raw)
+        if isinstance(mod, nn.Conv1d):
+            in_sym = self.get_sym_exprs(x_traced.kiri_tid)
+            w_map = {"weight": self.add_weight(f"{prefix}.weight", mod.weight, force_f32=True)}
+            if mod.bias is not None:
+                w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
+            st = int(mod.stride[0]) if isinstance(mod.stride, tuple) else int(mod.stride)
+            pd = int(mod.padding[0]) if isinstance(mod.padding, tuple) else int(mod.padding)
+            dl = int(mod.dilation[0]) if isinstance(mod.dilation, tuple) else int(mod.dilation)
+            kw = int(mod.weight.shape[2])
+            if len(in_sym) == 3:
+                out_sym: List[SymDim] = [in_sym[0], int(mod.out_channels), _conv_out_expr(in_sym[2], kw, st, pd, dl)]
+            else:
+                out_sym = [int(mod.out_channels), _conv_out_expr(in_sym[1], kw, st, pd, dl)]
+            return self.emit_op(
+                "conv1d",
+                [x_traced.kiri_tid],
+                out_raw,
+                weights=w_map,
+                attrs={"stride": st, "padding": pd, "dilation": dl, "groups": int(mod.groups)},
+                out_name=f"{prefix}.out",
+                sym_exprs=out_sym,
+            )
+        raise TypeError(f"Unsupported conv1d-like module in Graph IR export: {type(mod).__name__}")
+
+    def _emit_dense_conv1d_from_dequant(
+        self,
+        mod: Any,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        in_sym = self.get_sym_exprs(x_traced.kiri_tid)
+        w_dense = mod.dequantize_weight(dtype=torch.float32)
+        w_map = {"weight": self.add_weight(f"{prefix}.weight", w_dense, force_f32=True)}
+        bias = getattr(mod, "bias", None)
+        if bias is not None:
+            w_map["bias"] = self.add_weight(f"{prefix}.bias", bias, force_f32=True)
+        st = int(mod.stride[0]) if isinstance(mod.stride, tuple) else int(getattr(mod, "stride", 1))
+        pd = int(mod.padding[0]) if isinstance(mod.padding, tuple) else int(getattr(mod, "padding", 0))
+        dl = int(mod.dilation[0]) if isinstance(mod.dilation, tuple) else int(getattr(mod, "dilation", 1))
+        gr = int(getattr(mod, "groups", 1))
+        kw = int(w_dense.shape[2])
+        out_c = int(w_dense.shape[0])
+        if len(in_sym) == 3:
+            out_sym: List[SymDim] = [in_sym[0], out_c, _conv_out_expr(in_sym[2], kw, st, pd, dl)]
+        else:
+            out_sym = [out_c, _conv_out_expr(in_sym[1], kw, st, pd, dl)]
+        return self.emit_op(
+            "conv1d",
+            [x_traced.kiri_tid],
+            out_raw,
+            weights=w_map,
+            attrs={"stride": st, "padding": pd, "dilation": dl, "groups": gr},
+            out_name=f"{prefix}.out",
+            sym_exprs=out_sym,
+        )
+
+    def _emit_seed_vq_conv1d(
+        self,
+        mod: Any,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        if _is_pointwise_1x1_conv(mod) and getattr(mod.spec, "is_e8", False) and x_traced._raw.ndim == 3:
+            in_ch = int(mod.in_channels)
+            use_fwht = bool(getattr(mod.spec, "use_fwht", False))
+            eff_bs = int(mod.spec.fwht_block_size) if int(mod.spec.fwht_block_size) > 0 else in_ch
+            fwht_ok = (not use_fwht) or (
+                eff_bs in (16, 32, 64, 128, 256, 512, 1024) and in_ch % eff_bs == 0
+            )
+            if fwht_ok:
+                in_sym = self.get_sym_exprs(x_traced.kiri_tid)
+                x_t_raw = x_traced._raw.transpose(1, 2)
+                x_t = self.emit_op(
+                    "transpose",
+                    [x_traced.kiri_tid],
+                    x_t_raw,
+                    attrs={"perm": [0, 2, 1]},
+                    sym_exprs=[in_sym[0], in_sym[2], in_sym[1]],
+                )
+                scales = mod._effective_scales() if hasattr(mod, "_effective_scales") else mod.scales
+                w_map: Dict[str, str] = {
+                    "codes": self.add_weight(f"{prefix}.codes", mod.codes),
+                    "scales": self.add_weight(f"{prefix}.scales", scales),
+                }
+                attrs: Dict[str, Any] = {
+                    "k_level": int(mod.spec.e8_k),
+                    "group_blocks": int(mod.group_blocks),
+                    "pre_rotated": False,
+                }
+                if use_fwht:
+                    w_map["fwht_signs"] = self.add_fwht_signs(in_ch, mod.spec.fwht_seed)
+                    attrs["fwht_block_size"] = eff_bs
+                if getattr(mod, "bias", None) is not None:
+                    w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
+                y_t_raw = out_raw.transpose(1, 2)
+                y_t = self.emit_op(
+                    "e8_linear",
+                    [x_t.kiri_tid],
+                    y_t_raw,
+                    weights=w_map,
+                    attrs=attrs,
+                    out_name=f"{prefix}.proj",
+                    sym_exprs=[in_sym[0], in_sym[2], int(mod.out_channels)],
+                )
+                return self.emit_op(
+                    "transpose",
+                    [y_t.kiri_tid],
+                    out_raw,
+                    attrs={"perm": [0, 2, 1]},
+                    out_name=f"{prefix}.out",
+                    sym_exprs=[in_sym[0], int(mod.out_channels), in_sym[2]],
+                )
+        return self._emit_dense_conv1d_from_dequant(mod, x_traced, prefix, out_raw)
+
+    def _emit_quantized_conv1d(
+        self,
+        mod: Any,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        if (
+            _is_pointwise_1x1_conv(mod)
+            and not getattr(mod.spec, "use_fwht", False)
+            and x_traced._raw.ndim == 3
+            and (mod.spec.bits == 4 or (mod.spec.bits == 8 and mod.spec.symmetric))
+        ):
+            in_ch = int(mod.in_channels)
+            in_sym = self.get_sym_exprs(x_traced.kiri_tid)
+            x_t_raw = x_traced._raw.transpose(1, 2)
+            x_t = self.emit_op(
+                "transpose",
+                [x_traced.kiri_tid],
+                x_t_raw,
+                attrs={"perm": [0, 2, 1]},
+                sym_exprs=[in_sym[0], in_sym[2], in_sym[1]],
+            )
+            gs = int(mod.spec.group_size)
+            eff_gs = in_ch if (gs <= 0 or gs >= in_ch) else gs
+            y_t_raw = out_raw.transpose(1, 2)
+            if mod.spec.bits == 4:
+                w_map: Dict[str, str] = {
+                    "qweight": self.add_weight(f"{prefix}.qweight_packed", mod.qweight_packed),
+                    "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+                }
+                if not mod.spec.symmetric and hasattr(mod, "zeros") and mod.zeros is not None:
+                    w_map["zeros"] = self.add_weight(f"{prefix}.zeros", mod.zeros)
+                if getattr(mod, "bias", None) is not None:
+                    w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
+                y_t = self.emit_op(
+                    "w4_linear",
+                    [x_t.kiri_tid],
+                    y_t_raw,
+                    weights=w_map,
+                    attrs={"group_size": eff_gs, "symmetric": bool(mod.spec.symmetric)},
+                    out_name=f"{prefix}.proj",
+                    sym_exprs=[in_sym[0], in_sym[2], int(mod.out_channels)],
+                )
+            else:
+                w_map = {
+                    "qweight": self.add_weight(f"{prefix}.qweight", mod.qweight),
+                    "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+                }
+                if getattr(mod, "bias", None) is not None:
+                    w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
+                y_t = self.emit_op(
+                    "w8_linear",
+                    [x_t.kiri_tid],
+                    y_t_raw,
+                    weights=w_map,
+                    attrs={"group_size": eff_gs},
+                    out_name=f"{prefix}.proj",
+                    sym_exprs=[in_sym[0], in_sym[2], int(mod.out_channels)],
+                )
+            return self.emit_op(
+                "transpose",
+                [y_t.kiri_tid],
+                out_raw,
+                attrs={"perm": [0, 2, 1]},
+                out_name=f"{prefix}.out",
+                sym_exprs=[in_sym[0], int(mod.out_channels), in_sym[2]],
+            )
+        return self._emit_dense_conv1d_from_dequant(mod, x_traced, prefix, out_raw)
+
+    def _emit_lrq_conv1d(
+        self,
+        mod: Any,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        x_raw = x_traced._raw
+        with torch.no_grad():
+            base_raw = mod.base(x_raw)
+            x_t_raw = x_raw.transpose(1, 2)
+            h_raw = mod.lrq_v(x_t_raw)
+            res_t_raw = mod.lrq_u(h_raw)
+            res_raw = res_t_raw.transpose(1, 2)
+        base_t = self._emit_conv1d_like(mod.base, x_traced, f"{prefix}.base", base_raw)
+        in_sym = self.get_sym_exprs(x_traced.kiri_tid)
+        x_trans = self.emit_op(
+            "transpose",
+            [x_traced.kiri_tid],
+            x_t_raw,
+            attrs={"perm": [0, 2, 1]},
+            sym_exprs=[in_sym[0], in_sym[2], in_sym[1]],
+        )
+        h_t = self._emit_linear_like(mod.lrq_v, x_trans, f"{prefix}.lrq_v", h_raw)
+        res_t = self._emit_linear_like(mod.lrq_u, h_t, f"{prefix}.lrq_u", res_t_raw)
+        res_t_sym = self.get_sym_exprs(res_t.kiri_tid)
+        res_c = self.emit_op(
+            "transpose",
+            [res_t.kiri_tid],
+            res_raw,
+            attrs={"perm": [0, 2, 1]},
+            sym_exprs=[res_t_sym[0], res_t_sym[2], res_t_sym[1]],
+        )
+        out_sym = _broadcast_sym(self.get_sym_exprs(base_t.kiri_tid), self.get_sym_exprs(res_c.kiri_tid))
+        return self.emit_op(
+            "add", [base_t.kiri_tid, res_c.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=out_sym
+        )
 
     def _emit_seed_vq_linear(
         self,
@@ -464,7 +936,7 @@ class _GraphBuilder:
                 "linear", [x_traced.kiri_tid], out_raw, weights=w_map, out_name=f"{prefix}.out", sym_exprs=out_sym
             )
 
-        scales = mod._effective_scales()
+        scales = mod._effective_scales() if hasattr(mod, "_effective_scales") else mod.scales
         w_map: Dict[str, str] = {
             "codes": self.add_weight(f"{prefix}.codes", mod.codes),
             "scales": self.add_weight(f"{prefix}.scales", scales),
@@ -720,13 +1192,24 @@ class _GraphBuilder:
         x_t: _TracedTensor = args[0]
         in_sym = self.get_sym_exprs(x_t.kiri_tid)
 
-        if isinstance(mod, (SeedVQLinear, QuantizedLinear, LRQLinear, SharedBasisLinear, LICMCachedLinear, nn.Linear)):
+        if (
+            _is_seed_vq_linear(mod)
+            or _is_quantized_linear(mod)
+            or _is_lrq_linear(mod)
+            or _is_shared_basis_linear(mod)
+            or _is_licm_cached_linear(mod)
+            or _is_factorized_linear(mod)
+            or isinstance(mod, nn.Linear)
+        ):
             return self._emit_linear_like(mod, x_t, prefix, out_raw)
 
-        if isinstance(mod, AffineBypassFFN):
+        if _is_seed_vq_conv1d(mod) or _is_quantized_conv1d(mod) or _is_lrq_conv1d(mod):
+            return self._emit_conv1d_like(mod, x_t, prefix, out_raw)
+
+        if _is_affine_bypass_ffn(mod):
             return self._emit_affine_bypass_ffn(mod, x_t, prefix, out_raw)
 
-        if isinstance(mod, RoPE):
+        if _is_rope(mod):
             nd = x_t._raw.ndim
             sd = mod.seq_dim if mod.seq_dim >= 0 else (nd + mod.seq_dim)
             layout = "bthd" if (nd == 4 and sd == 1) else "bhtd"
@@ -835,7 +1318,7 @@ class _GraphBuilder:
                 "embedding", [x_t.kiri_tid], out_raw, weights=w_map, out_name=f"{prefix}.out", sym_exprs=out_sym
             )
 
-        if isinstance(mod, QuantizedEmbedding):
+        if _is_quantized_embedding(mod):
             w_map = {
                 "weight": self.add_weight(f"{prefix}.qweight", mod.qweight),
                 "scales": self.add_weight(f"{prefix}.scales", mod.scales),
@@ -1076,7 +1559,7 @@ class _GraphBuilder:
                 sym_exprs=in_sym,
             )
 
-        if isinstance(mod, RelShift):
+        if _is_rel_shift(mod):
             out_sym = list(in_sym[:-1]) + ([int(mod.out_len)] if mod.out_len is not None else [in_sym[-2]])
             attrs_rs: Optional[Dict[str, Any]] = {"out_len": int(mod.out_len)} if mod.out_len is not None else None
             return self.emit_op(
@@ -1088,7 +1571,7 @@ class _GraphBuilder:
                 sym_exprs=out_sym,
             )
 
-        if isinstance(mod, STFT):
+        if _is_stft(mod):
             w_map = {}
             if mod.window is not None:
                 w_map["window"] = self.add_weight(f"{prefix}.window", mod.window, force_f32=True)
@@ -1117,7 +1600,7 @@ class _GraphBuilder:
                 sym_exprs=out_sym,
             )
 
-        if isinstance(mod, ISTFT):
+        if _is_istft(mod):
             w_map = {}
             if mod.window is not None:
                 w_map["window"] = self.add_weight(f"{prefix}.window", mod.window, force_f32=True)
@@ -1153,7 +1636,7 @@ class _GraphBuilder:
                 sym_exprs=out_sym,
             )
 
-        if isinstance(mod, LengthRegulate):
+        if _is_length_regulate(mod):
             dur_arg = kwargs.get("durations", args[1] if len(args) > 1 else None)
             if not isinstance(dur_arg, _TracedTensor):
                 return out_raw
@@ -1176,7 +1659,7 @@ class _GraphBuilder:
                 shape_override=max_sh,
             )
 
-        if isinstance(mod, KVCacheUpdate):
+        if _is_kv_cache_update(mod):
             ax_norm = mod.axis % x_t._raw.ndim
             max_sh = [int(d) for d in out_raw.shape]
             max_sh[ax_norm] = max(int(mod.max_len), max_sh[ax_norm])
@@ -1210,12 +1693,12 @@ class _GraphBuilder:
         if isinstance(mod, (nn.Identity, nn.Dropout, nn.Dropout1d, nn.Dropout2d)):
             return x_t
 
-        if isinstance(mod, SubBlockBypass) and mod.mode == "zero":
+        if _is_sub_block_bypass(mod) and getattr(mod, "mode", None) == "zero":
             return self.emit_op(
                 "scale", [x_t.kiri_tid], out_raw, attrs={"alpha": 0.0}, out_name=f"{prefix}.out", sym_exprs=in_sym
             )
 
-        if isinstance(mod, ResidualBypassBlock) and mod.mode == "identity":
+        if _is_residual_bypass_block(mod) and getattr(mod, "mode", None) == "identity":
             return x_t
 
         return out_raw
@@ -1245,15 +1728,17 @@ def _try_extract_simple_ffn(
 
 _LEAF_MODULE_TYPES = (
     SeedVQLinear,
+    SeedVQConv1d,
     QuantizedLinear,
+    QuantizedConv1d,
     LRQLinear,
+    LRQConv1d,
     SharedBasisLinear,
     AffineBypassFFN,
     LICMCachedLinear,
+    FactorizedLinear,
     QuantizedEmbedding,
     RoPE,
-    SubBlockBypass,
-    ResidualBypassBlock,
     RelShift,
     STFT,
     ISTFT,
@@ -1289,6 +1774,30 @@ _LEAF_MODULE_TYPES = (
 
 def _is_leaf_module(mod: nn.Module) -> bool:
     if isinstance(mod, _LEAF_MODULE_TYPES):
+        return True
+    if _is_sub_block_bypass(mod) and getattr(mod, "mode", None) == "zero":
+        return True
+    if _is_residual_bypass_block(mod) and getattr(mod, "mode", None) == "identity":
+        return True
+    if (
+        _is_seed_vq_linear(mod)
+        or _is_seed_vq_conv1d(mod)
+        or _is_quantized_linear(mod)
+        or _is_quantized_conv1d(mod)
+        or _is_quantized_embedding(mod)
+        or _is_lrq_linear(mod)
+        or _is_lrq_conv1d(mod)
+        or _is_shared_basis_linear(mod)
+        or _is_affine_bypass_ffn(mod)
+        or _is_licm_cached_linear(mod)
+        or _is_factorized_linear(mod)
+        or _is_rope(mod)
+        or _is_rel_shift(mod)
+        or _is_stft(mod)
+        or _is_istft(mod)
+        or _is_length_regulate(mod)
+        or _is_kv_cache_update(mod)
+    ):
         return True
     if "rmsnorm" in mod.__class__.__name__.lower() and hasattr(mod, "weight"):
         return True
@@ -2137,8 +2646,9 @@ def _fold_conv_batch_norm(builder: _GraphBuilder) -> int:
         op["inputs"] = [old_to_new[int(t)] for t in op.get("inputs", ())]
         op["outputs"] = [old_to_new[int(t)] for t in op.get("outputs", ())]
 
-    referenced = {wkey for op in builder.ops for wkey in (op.get("weights") or {}).values()}
-    builder.weights = {k: v for k, v in builder.weights.items() if k in referenced}
+    if not builder._is_shared_weights:
+        referenced = {wkey for op in builder.ops for wkey in (op.get("weights") or {}).values()}
+        builder.weights = {k: v for k, v in builder.weights.items() if k in referenced}
     return folded_count
 
 
@@ -2231,16 +2741,16 @@ def _fuse_shared_fwht(builder: _GraphBuilder) -> int:
             new_ops.append(op)
         builder.ops = new_ops
 
-        referenced = {wkey for op in builder.ops for wkey in (op.get("weights") or {}).values()}
-        builder.weights = {k: v for k, v in builder.weights.items() if k in referenced}
+        if not builder._is_shared_weights:
+            referenced = {wkey for op in builder.ops for wkey in (op.get("weights") or {}).values()}
+            builder.weights = {k: v for k, v in builder.weights.items() if k in referenced}
 
     return fused_count
 
 
-def export_kiri_graph(
+def _build_function_graph(
     model: nn.Module,
     example_inputs: Union[torch.Tensor, Sequence[torch.Tensor]],
-    out_dir: str | Path,
     *,
     name: str = "model",
     input_names: Optional[Sequence[str]] = None,
@@ -2250,35 +2760,21 @@ def export_kiri_graph(
     activation_dtype: str = "f32",
     fold_bn: bool = True,
     align: int = 64,
-) -> Dict[str, Any]:
-    """Export a PyTorch `nn.Module` to KIRI Graph IR v1 (`kiri_graph.json` + `model.safetensors`).
-
-    Args:
-      model: PyTorch module in inference mode.
-      example_inputs: Single input tensor or sequence of input tensors.
-      out_dir: Target directory for `kiri_graph.json` and `model.safetensors`.
-      name: Graph model name.
-      input_names: Optional explicit input names (defaults to `input_0`, ... or keys from `dynamic_axes`).
-      output_names: Optional explicit output names (defaults to `output_0`, ...).
-      dynamic_axes: Optional mapping `{input_name: {axis_idx: "T", ...}}` declaring dynamic input dims.
-      max_dims: Optional mapping `{"T": 64, ...}` sizing static arena buffers for maximum dynamic dims.
-      activation_dtype: Intermediate activation dtype (`"f32"` or `"f16"`). When `"f16"`, inserts
-        `cast` ops at FP32 I/O boundaries and halves intermediate static arena memory.
-      fold_bn: When `True` (default), algebraically folds `Conv1d/Conv2d + BatchNorm1d/BatchNorm2d`
-        pairs into the convolution weight and bias tensors and eliminates the `batch_norm` op.
-      align: Arena byte alignment (default 64).
-
-    Returns:
-      Summary dict with `graph_path`, `weights_path`, `arena_bytes`, `naive_bytes`,
-      `num_slots`, `num_ops`, `num_tensors`, `bn_fusions`, `shared_fwht_fusions`,
-      `activation_dtype`, `max_dims`, and `graph`.
-    """
+    preferred_backend: Optional[str] = None,
+    weight_prefix: str = "",
+    shared_weights: Optional[Dict[str, torch.Tensor]] = None,
+    shared_weight_dedup: Optional[Dict[Tuple[int, str, Tuple[int, ...]], str]] = None,
+    shared_fwht_sign_keys: Optional[Dict[Tuple[int, int], str]] = None,
+    shared_dedup_refs: Optional[List[torch.Tensor]] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, torch.Tensor]]:
+    """Trace, optimize, and static-arena plan a single PyTorch function into KIRI Graph IR v1."""
     act_dt = str(activation_dtype).lower()
     if act_dt not in ("f32", "f16"):
         raise ValueError(f"Unsupported activation_dtype={activation_dtype!r}; expected 'f32' or 'f16'")
-
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    if preferred_backend is not None and preferred_backend not in ("auto", "webgpu", "cpu"):
+        raise ValueError(
+            f"Unsupported preferred_backend={preferred_backend!r}; expected 'auto', 'webgpu', or 'cpu'"
+        )
 
     was_training = model.training
     model.eval()
@@ -2288,7 +2784,6 @@ def export_kiri_graph(
     else:
         in_tensors = list(example_inputs)
 
-    # Resolve input names: explicit `input_names`, else infer from single-input `dynamic_axes` key, else `input_{i}`
     resolved_in_names: List[str] = []
     dyn_map: Dict[str, Dict[int, str]] = {}
     if dynamic_axes:
@@ -2303,7 +2798,6 @@ def export_kiri_graph(
         else:
             resolved_in_names.append(f"input_{idx}")
 
-    # Resolve max_dims from explicit `max_dims` and dynamic input tensor shapes
     resolved_max_dims: Dict[str, int] = {str(k): int(v) for k, v in (max_dims or {}).items()}
     for idx, t in enumerate(in_tensors):
         in_name = resolved_in_names[idx]
@@ -2316,7 +2810,16 @@ def export_kiri_graph(
             elif cur_d > resolved_max_dims[sym]:
                 resolved_max_dims[sym] = cur_d
 
-    builder = _GraphBuilder(name=name, activation_dtype=act_dt, max_dims=resolved_max_dims)
+    builder = _GraphBuilder(
+        name=name,
+        activation_dtype=act_dt,
+        max_dims=resolved_max_dims,
+        weight_prefix=weight_prefix,
+        shared_weights=shared_weights,
+        shared_weight_dedup=shared_weight_dedup,
+        shared_fwht_sign_keys=shared_fwht_sign_keys,
+        shared_dedup_refs=shared_dedup_refs,
+    )
     traced_inputs: List[_TracedTensor] = []
     for idx, t in enumerate(in_tensors):
         in_name = resolved_in_names[idx]
@@ -2345,12 +2848,12 @@ def export_kiri_graph(
         else:
             traced_inputs.append(builder.wrap(t_det, tid))
 
-    saved_kv_states: List[Tuple[KVCacheUpdate, Optional[torch.Tensor], int]] = []
+    saved_kv_states: List[Tuple[Any, Optional[torch.Tensor], int]] = []
     for mod in model.modules():
-        if isinstance(mod, KVCacheUpdate):
-            saved_kv_states.append(
-                (mod, mod._cache.clone() if mod._cache is not None else None, int(mod._pos))
-            )
+        if _is_kv_cache_update(mod):
+            prev_c = getattr(mod, "_cache", None)
+            prev_p = int(getattr(mod, "_pos", 0))
+            saved_kv_states.append((mod, prev_c.clone() if prev_c is not None else None, prev_p))
 
     patched: List[Tuple[nn.Module, Callable[..., Any]]] = []
     for mod_name, mod in model.named_modules():
@@ -2415,6 +2918,17 @@ def export_kiri_graph(
                 sym_exprs=builder.get_sym_exprs(out_tid),
             )
             out_tid = cast_out.kiri_tid
+        elif out_tid in builder.inputs or out_tid in builder.outputs:
+            copied = builder.emit_op(
+                "scale",
+                [out_tid],
+                o._raw,
+                attrs={"alpha": 1.0},
+                out_name=out_name,
+                dtype_override=builder.tensors[out_tid]["dtype"],
+                sym_exprs=builder.get_sym_exprs(out_tid),
+            )
+            out_tid = copied.kiri_tid
         else:
             builder.tensors[out_tid]["name"] = out_name
         builder.outputs.append(out_tid)
@@ -2437,12 +2951,18 @@ def export_kiri_graph(
     graph_doc: Dict[str, Any] = {
         "format": "kiri_graph_ir",
         "version": 1,
-        "name": builder.name,
-        "activation_dtype": act_dt,
-        "arena_bytes": int(plan["arena_bytes"]),
-        "naive_bytes": int(plan["naive_bytes"]),
-        "num_slots": int(plan["num_slots"]),
     }
+    if preferred_backend is not None:
+        graph_doc["preferred_backend"] = str(preferred_backend)
+    graph_doc.update(
+        {
+            "name": builder.name,
+            "activation_dtype": act_dt,
+            "arena_bytes": int(plan["arena_bytes"]),
+            "naive_bytes": int(plan["naive_bytes"]),
+            "num_slots": int(plan["num_slots"]),
+        }
+    )
     if resolved_max_dims:
         graph_doc["max_dims"] = dict(resolved_max_dims)
     graph_doc["inputs"] = list(builder.inputs)
@@ -2450,15 +2970,7 @@ def export_kiri_graph(
     graph_doc["tensors"] = builder.tensors
     graph_doc["ops"] = builder.ops
 
-    graph_path = out_path / "kiri_graph.json"
-    weights_path = out_path / "model.safetensors"
-
-    graph_path.write_text(json.dumps(graph_doc, indent=2) + "\n", encoding="utf-8")
-    save_file(builder.weights, str(weights_path))
-
-    return {
-        "graph_path": graph_path,
-        "weights_path": weights_path,
+    stats: Dict[str, Any] = {
         "arena_bytes": int(plan["arena_bytes"]),
         "naive_bytes": int(plan["naive_bytes"]),
         "num_slots": int(plan["num_slots"]),
@@ -2468,8 +2980,226 @@ def export_kiri_graph(
         "shared_fwht_fusions": int(n_fusions),
         "activation_dtype": act_dt,
         "max_dims": dict(resolved_max_dims),
+    }
+    if preferred_backend is not None:
+        stats["preferred_backend"] = str(preferred_backend)
+
+    return graph_doc, stats, builder.weights
+
+
+def export_kiri_graph(
+    model: nn.Module,
+    example_inputs: Union[torch.Tensor, Sequence[torch.Tensor]],
+    out_dir: str | Path,
+    *,
+    name: str = "model",
+    input_names: Optional[Sequence[str]] = None,
+    output_names: Optional[Sequence[str]] = None,
+    dynamic_axes: Optional[Mapping[str, Mapping[int, str]]] = None,
+    max_dims: Optional[Mapping[str, int]] = None,
+    activation_dtype: str = "f32",
+    fold_bn: bool = True,
+    align: int = 64,
+) -> Dict[str, Any]:
+    """Export a PyTorch `nn.Module` to KIRI Graph IR v1 (`kiri_graph.json` + `model.safetensors`).
+
+    Args:
+      model: PyTorch module in inference mode.
+      example_inputs: Single input tensor or sequence of input tensors.
+      out_dir: Target directory for `kiri_graph.json` and `model.safetensors`.
+      name: Graph model name.
+      input_names: Optional explicit input names (defaults to `input_0`, ... or keys from `dynamic_axes`).
+      output_names: Optional explicit output names (defaults to `output_0`, ...).
+      dynamic_axes: Optional mapping `{input_name: {axis_idx: "T", ...}}` declaring dynamic input dims.
+      max_dims: Optional mapping `{"T": 64, ...}` sizing static arena buffers for maximum dynamic dims.
+      activation_dtype: Intermediate activation dtype (`"f32"` or `"f16"`). When `"f16"`, inserts
+        `cast` ops at FP32 I/O boundaries and halves intermediate static arena memory.
+      fold_bn: When `True` (default), algebraically folds `Conv1d/Conv2d + BatchNorm1d/BatchNorm2d`
+        pairs into the convolution weight and bias tensors and eliminates the `batch_norm` op.
+      align: Arena byte alignment (default 64).
+
+    Returns:
+      Summary dict with `graph_path`, `weights_path`, `arena_bytes`, `naive_bytes`,
+      `num_slots`, `num_ops`, `num_tensors`, `bn_fusions`, `shared_fwht_fusions`,
+      `activation_dtype`, `max_dims`, and `graph`.
+    """
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    graph_doc, stats, weights = _build_function_graph(
+        model,
+        example_inputs,
+        name=name,
+        input_names=input_names,
+        output_names=output_names,
+        dynamic_axes=dynamic_axes,
+        max_dims=max_dims,
+        activation_dtype=activation_dtype,
+        fold_bn=fold_bn,
+        align=align,
+    )
+
+    graph_path = out_path / "kiri_graph.json"
+    weights_path = out_path / "model.safetensors"
+
+    graph_path.write_text(json.dumps(graph_doc, indent=2) + "\n", encoding="utf-8")
+    save_file(weights, str(weights_path))
+
+    return {
+        "graph_path": graph_path,
+        "weights_path": weights_path,
+        **stats,
         "graph": graph_doc,
     }
 
 
-__all__ = ["export_kiri_graph"]
+def export_kiri_bundle(
+    functions: Mapping[str, Mapping[str, Any]],
+    out_dir: Union[str, Path],
+    *,
+    name: str = "bundle",
+    default_function: Optional[str] = None,
+    pipeline: Optional[Mapping[str, Any]] = None,
+    metadata: Optional[Mapping[str, Any]] = None,
+    extra_files: Optional[Mapping[str, Union[bytes, str]]] = None,
+) -> Dict[str, Any]:
+    """Export multiple PyTorch functions into a single KIRI Graph IR v2 bundle.
+
+    Produces ONE `out_dir/kiri_graph.json` (`version: 2`) containing all static-arena
+    function subgraphs and declarative pipeline metadata, plus ONE deduplicated
+    `out_dir/model.safetensors` storing shared weight tensors exactly once across
+    functions.
+
+    Args:
+      functions: Mapping `fn_name -> spec`, where each `spec` dict requires:
+        - `model`: `nn.Module`
+        - `example_inputs`: `torch.Tensor` or sequence of tensors
+        and optionally accepts `input_names`, `output_names`, `dynamic_axes`,
+        `max_dims`, `activation_dtype` (`"f32"`), `fold_bn` (`True`),
+        `align` (`64`), and `preferred_backend` (`"auto" | "webgpu" | "cpu"`).
+      out_dir: Destination directory for `kiri_graph.json`, `model.safetensors`,
+        and any `extra_files`.
+      name: Bundle name.
+      default_function: Primary entry function (defaults to first key in `functions`).
+      pipeline: Optional declarative pipeline config dict (`single`, `autoregressive`,
+        `tdt_greedy`, `rnnt_greedy`, `streaming_cached`).
+      metadata: Optional free-form JSON metadata dict.
+      extra_files: Optional mapping `relative_path -> bytes | str` written alongside
+        the bundle (e.g. tokenizer vocabulary JSON).
+
+    Returns:
+      Summary dict with `graph_path`, `weights_path`, `functions` (per-function stats),
+      `total_arena_bytes`, `weight_bytes`, `num_weights`, `default_function`, and `graph`.
+    """
+    if not functions:
+        raise ValueError("export_kiri_bundle requires at least one function entry")
+
+    fn_names = [str(k) for k in functions.keys()]
+    resolved_default = str(default_function) if default_function is not None else fn_names[0]
+    if resolved_default not in functions:
+        raise ValueError(
+            f"default_function={resolved_default!r} not found in functions {fn_names}"
+        )
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    shared_weights: Dict[str, torch.Tensor] = {}
+    shared_weight_dedup: Dict[Tuple[int, str, Tuple[int, ...]], str] = {}
+    shared_fwht_sign_keys: Dict[Tuple[int, int], str] = {}
+    shared_dedup_refs: List[torch.Tensor] = []
+
+    fn_docs: Dict[str, Dict[str, Any]] = {}
+    fn_stats: Dict[str, Dict[str, Any]] = {}
+    total_arena_bytes = 0
+
+    for fn_name, spec in functions.items():
+        fn_key = str(fn_name)
+        if "model" not in spec or "example_inputs" not in spec:
+            raise ValueError(
+                f"Function spec for {fn_key!r} must include 'model' and 'example_inputs'"
+            )
+        pref_backend = str(spec.get("preferred_backend", "auto")).lower()
+        graph_doc, stats, _ = _build_function_graph(
+            spec["model"],
+            spec["example_inputs"],
+            name=fn_key,
+            input_names=spec.get("input_names"),
+            output_names=spec.get("output_names"),
+            dynamic_axes=spec.get("dynamic_axes"),
+            max_dims=spec.get("max_dims"),
+            activation_dtype=str(spec.get("activation_dtype", "f32")),
+            fold_bn=bool(spec.get("fold_bn", True)),
+            align=int(spec.get("align", 64)),
+            preferred_backend=pref_backend,
+            weight_prefix=f"{fn_key}.",
+            shared_weights=shared_weights,
+            shared_weight_dedup=shared_weight_dedup,
+            shared_fwht_sign_keys=shared_fwht_sign_keys,
+            shared_dedup_refs=shared_dedup_refs,
+        )
+        fn_docs[fn_key] = graph_doc
+        fn_stats[fn_key] = stats
+        total_arena_bytes += int(stats["arena_bytes"])
+
+    # Prune any weights dropped by Conv-BN folding or Shared-FWHT fusion across all functions.
+    referenced_keys = {
+        wkey
+        for fn_doc in fn_docs.values()
+        for op in fn_doc.get("ops", ())
+        for wkey in (op.get("weights") or {}).values()
+    }
+    final_weights = {k: v for k, v in shared_weights.items() if k in referenced_keys}
+
+    resolved_pipeline = (
+        dict(pipeline)
+        if pipeline is not None
+        else {"type": "single", "function": resolved_default}
+    )
+
+    bundle_doc: Dict[str, Any] = {
+        "format": "kiri_graph_ir",
+        "version": 2,
+        "name": str(name),
+        "default_function": resolved_default,
+        "functions": fn_docs,
+        "pipeline": resolved_pipeline,
+        "metadata": dict(metadata) if metadata is not None else {},
+    }
+
+    graph_path = out_path / "kiri_graph.json"
+    weights_path = out_path / "model.safetensors"
+
+    graph_path.write_text(json.dumps(bundle_doc, indent=2) + "\n", encoding="utf-8")
+    save_file(final_weights, str(weights_path))
+
+    written_extra: Dict[str, Path] = {}
+    if extra_files:
+        root_resolved = out_path.resolve()
+        for rel_name, content in extra_files.items():
+            target = (out_path / str(rel_name)).resolve()
+            if not str(target).startswith(str(root_resolved)):
+                raise ValueError(f"extra_files path escapes out_dir: {rel_name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, (bytes, bytearray, memoryview)):
+                target.write_bytes(bytes(content))
+            else:
+                target.write_text(str(content), encoding="utf-8")
+            written_extra[str(rel_name)] = target
+
+    result: Dict[str, Any] = {
+        "graph_path": graph_path,
+        "weights_path": weights_path,
+        "functions": fn_stats,
+        "total_arena_bytes": int(total_arena_bytes),
+        "weight_bytes": int(weights_path.stat().st_size),
+        "num_weights": len(final_weights),
+        "default_function": resolved_default,
+        "graph": bundle_doc,
+    }
+    if written_extra:
+        result["extra_files"] = written_extra
+    return result
+
+
+__all__ = ["export_kiri_graph", "export_kiri_bundle"]

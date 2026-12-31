@@ -248,32 +248,53 @@ class NativeSession:
         return cls(lib, handle, input_dtypes=in_dtypes, output_dtypes=out_dtypes)
 
     @classmethod
+    def from_memory(
+        cls,
+        graph_json_bytes: Union[bytes, bytearray, memoryview, str],
+        weights_buf: Union[bytes, bytearray, memoryview, np.ndarray, Any],
+        *,
+        copy_weights: bool = False,
+        lib_path: Optional[Union[str, Path]] = None,
+    ) -> "NativeSession":
+        """Load a KIRI Graph IR session zero-copy from in-memory buffers (including `mmap.mmap`)."""
+        lib = _load_native_lib(lib_path)
+        gb = graph_json_bytes.encode("utf-8") if isinstance(graph_json_bytes, str) else bytes(graph_json_bytes)
+        g_arr = np.frombuffer(gb, dtype=np.uint8)
+        if isinstance(weights_buf, np.ndarray):
+            w_arr = np.ascontiguousarray(weights_buf).view(np.uint8).reshape(-1)
+        else:
+            w_arr = np.frombuffer(weights_buf, dtype=np.uint8)
+        handle = lib.kiri_session_load_memory(
+            ctypes.c_void_p(int(g_arr.ctypes.data)) if g_arr.nbytes > 0 else None,
+            int(g_arr.nbytes),
+            ctypes.c_void_p(int(w_arr.ctypes.data)) if w_arr.nbytes > 0 else None,
+            int(w_arr.nbytes),
+            1 if copy_weights else 0,
+        )
+        if not handle:
+            del w_arr
+            del g_arr
+            raise RuntimeError("kiri_session_load_memory failed")
+        pinned: List[Any] = [] if copy_weights else [w_arr, weights_buf]
+        in_dtypes, out_dtypes = _extract_io_dtypes(gb)
+        return cls(lib, handle, pinned_buffers=pinned, input_dtypes=in_dtypes, output_dtypes=out_dtypes)
+
+    @classmethod
     def load_memory(
         cls,
-        graph_json_bytes: bytes | bytearray,
-        weights_bytes: bytes | bytearray,
+        graph_json_bytes: Union[bytes, bytearray, memoryview, str],
+        weights_bytes: Union[bytes, bytearray, memoryview, np.ndarray, Any],
         *,
         copy_weights: bool = True,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
         """Load a KIRI Graph IR session directly from in-memory buffers."""
-        lib = _load_native_lib(lib_path)
-        gb = bytes(graph_json_bytes)
-        wb = bytes(weights_bytes)
-        g_buf = ctypes.create_string_buffer(gb, len(gb))
-        w_buf = ctypes.create_string_buffer(wb, len(wb))
-        handle = lib.kiri_session_load_memory(
-            ctypes.cast(g_buf, ctypes.c_void_p),
-            len(gb),
-            ctypes.cast(w_buf, ctypes.c_void_p),
-            len(wb),
-            1 if copy_weights else 0,
+        return cls.from_memory(
+            graph_json_bytes,
+            weights_bytes,
+            copy_weights=copy_weights,
+            lib_path=lib_path,
         )
-        if not handle:
-            raise RuntimeError("kiri_session_load_memory failed")
-        pinned = [] if copy_weights else [w_buf]
-        in_dtypes, out_dtypes = _extract_io_dtypes(gb)
-        return cls(lib, handle, pinned_buffers=pinned, input_dtypes=in_dtypes, output_dtypes=out_dtypes)
 
     def _require_handle(self) -> int:
         if not self._handle:

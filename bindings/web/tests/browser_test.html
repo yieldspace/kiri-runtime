@@ -18,6 +18,7 @@
   <script type="module">
     import {
       KIRI_DT,
+      KiriBundleSession,
       KiriWebSession,
       loadKiriWasmRuntime,
       loadKiriWebGpuRuntime,
@@ -273,27 +274,25 @@
         assert(wasmRt.imports().length === 0, "WASM binary must have 0 imports");
 
         // ------------------------------------------------------------------
-        // Test 1: C++20 WASM 30-op Graph Executor + Auto Fallback
+        // Test 1: Full Multi-Op Pipeline (WASM vs WebGPU auto-selection & parity)
         // ------------------------------------------------------------------
         {
           const { graph, stBuf, T, D } = makeAllOpsWasmGraphAndWeights();
-          // Use backend: "auto" to also verify automatic fallback from WebGPU -> C++20 WASM
-          const sess = await KiriWebSession.load(graph, stBuf, {
-            backend: "auto",
+          const wasmPipe = await KiriWebSession.load(graph, stBuf, {
+            backend: "wasm",
             wasmRuntime: wasmRt,
-            wgslUrl: WGSL_URL,
           });
-          assert(sess.backend === "wasm", `Expected auto fallback to wasm, got ${sess.backend}`);
+          assert(wasmPipe.backend === "wasm", `Expected wasm, got ${wasmPipe.backend}`);
 
           const ids = BigInt64Array.from([1n, 5n, 3n, 11n, 0n, 15n]);
-          sess.setInput("ids", ids, [1, T]);
-          sess.run();
-          const st1 = sess.arenaStats();
+          wasmPipe.setInput("ids", ids, [1, T]);
+          wasmPipe.run();
+          const st1 = wasmPipe.arenaStats();
           assert(st1.arena_bytes < st1.naive_bytes, "Test 1 arena_bytes must be < naive_bytes");
           assert(st1.run_alloc_count === 0, `Test 1 run_alloc_count must be 0, got ${st1.run_alloc_count}`);
 
-          const out1 = sess.getOutput("probs");
-          const outShape = sess.getShape("probs");
+          const out1 = wasmPipe.getOutput("probs");
+          const outShape = wasmPipe.getShape("probs");
           assert(outShape.length === 3 && outShape[0] === 1 && outShape[1] === T && outShape[2] === D / 2, `Unexpected output shape: ${outShape}`);
 
           // Verify softmax probabilities are finite, non-negative, and sum to 1.0 per row
@@ -309,18 +308,34 @@
           }
 
           // Second run exercises LICM cache hit & verifies bit-exact determinism and 0 allocs
-          sess.run();
-          const st2 = sess.arenaStats();
+          wasmPipe.run();
+          const st2 = wasmPipe.arenaStats();
           assert(st2.run_alloc_count === 0, `Test 1 repeat run_alloc_count must be 0, got ${st2.run_alloc_count}`);
-          const out2 = sess.getOutput("probs");
+          const out2 = wasmPipe.getOutput("probs");
           assert(maxAbsDiff(out1, out2) === 0, "LICM repeat run must be bit-exact");
 
+          // Now verify backend: "auto" selects WebGPU for this full pipeline and matches WASM < 1e-4
+          const gpuPipe = await KiriWebSession.load(graph, stBuf, {
+            backend: "auto",
+            wasmRuntime: wasmRt,
+            wgslUrl: WGSL_URL,
+          });
+          assert(gpuPipe.backend === "webgpu", `Expected auto to pick webgpu, got ${gpuPipe.backend}`);
+          gpuPipe.setInput("ids", ids, [1, T]);
+          await gpuPipe.run();
+          const gst1 = gpuPipe.arenaStats();
+          assert(gst1.run_alloc_count === 0, `Test 1 WebGPU run_alloc_count=${gst1.run_alloc_count}`);
+          const gpuOut1 = gpuPipe.getOutput("probs");
+          const err1 = maxAbsDiff(gpuOut1, out1);
+          assert(err1 < 1e-4, `Test 1 WebGPU vs WASM max_err=${err1}`);
+
           log(
-            `[Test 1: C++20 WASM 30-op Pipeline] PASS (backend=${sess.backend}, ops=${st1.num_ops}, ` +
-            `arena=${st1.arena_bytes}B < naive=${st1.naive_bytes}B, saved ${(st1.savings_ratio * 100).toFixed(1)}%, ` +
-            `run_alloc_count=${st1.run_alloc_count}, softmax_rows=${T} OK)`
+            `[Test 1: Multi-Op Pipeline (WASM vs WebGPU)] PASS (auto=${gpuPipe.backend}, ops=${st1.num_ops}, ` +
+            `arena=${st1.arena_bytes}B < naive=${st1.naive_bytes}B, max_err=${err1.toExponential(2)}, ` +
+            `run_alloc_count=0)`
           );
-          sess.destroy();
+          gpuPipe.destroy();
+          wasmPipe.destroy();
         }
 
         // ------------------------------------------------------------------
@@ -457,7 +472,8 @@
                 { op: "istft", inputs: [1], outputs: [2], attrs: { n_fft: nFft, hop_length: hop, win_length: nFft, center: true, length: L } },
               ],
             };
-            const s = await KiriWebSession.load(gStft, dummySt, { backend: "wasm", wasmRuntime: wasmRt });
+            const s = await KiriWebSession.load(gStft, dummySt, { backend: "auto", wasmRuntime: wasmRt, wgslUrl: WGSL_URL });
+            assert(s.backend === "wasm", `Expected auto fallback to wasm for stft/istft, got ${s.backend}`);
             s.setInput("wav", wav, [1, L]);
             s.run();
             const st = s.arenaStats();
@@ -600,6 +616,537 @@
             log(`[Test 4d: WASM 3-step KV-Cache -> SDPA -> Argmax + resetState()] PASS (bit-exact replay, run_alloc_count=0)`);
             s.destroy();
           }
+        }
+
+        // ------------------------------------------------------------------
+        // Test 5: Conformer Encoder Block on Browser WebGPU vs C++20 WASM
+        //         (layer_norm + shared_fwht + e8_linear[W8 LRQ & F32 LRQ] +
+        //          licm_linear + rel_shift + softmax + matmul + glu + conv1d +
+        //          batch_norm + affine_bypass_ffn[SwiGLU] + residual_add)
+        // ------------------------------------------------------------------
+        {
+          const r5 = mulberry32(5050);
+          const T = 8, D = 32, P = 2 * T - 1, R_lrq = 8, R_byp = 8, R_ffn = 16;
+          const randF32 = (n, scale = 0.25) => {
+            const a = new Float32Array(n);
+            for (let i = 0; i < n; i++) a[i] = (r5() * 2 - 1) * scale;
+            return a;
+          };
+          const randU8 = (n) => {
+            const a = new Uint8Array(n);
+            for (let i = 0; i < n; i++) a[i] = Math.floor(r5() * 256);
+            return a;
+          };
+          const randI8 = (n) => {
+            const a = new Int8Array(n);
+            for (let i = 0; i < n; i++) a[i] = Math.floor(r5() * 201) - 100;
+            return a;
+          };
+          const randSigns = (n) => {
+            const a = new Int8Array(n);
+            for (let i = 0; i < n; i++) a[i] = r5() < 0.5 ? -1 : 1;
+            return a;
+          };
+
+          const weights5 = {
+            "ln1.w": { dtype: "F32", shape: [D], data: Float32Array.from({ length: D }, () => 1.0) },
+            "ln1.b": { dtype: "F32", shape: [D], data: randF32(D, 0.05) },
+            "fwht.s": { dtype: "I8", shape: [D], data: randSigns(D) },
+            // E8 k=4 + W8 LRQ
+            "e8.codes": { dtype: "U8", shape: [D, (D / 8) * 2], data: randU8(D * (D / 8) * 2) },
+            "e8.scales": { dtype: "F32", shape: [D, 1], data: Float32Array.from({ length: D }, () => 0.04) },
+            "e8.bias": { dtype: "F32", shape: [D], data: randF32(D, 0.05) },
+            "e8.lrq_u": { dtype: "I8", shape: [D, R_lrq], data: randI8(D * R_lrq) },
+            "e8.lrq_u_s": { dtype: "F32", shape: [D, 1], data: Float32Array.from({ length: D }, () => 0.005) },
+            "e8.lrq_v": { dtype: "I8", shape: [R_lrq, D], data: randI8(R_lrq * D) },
+            "e8.lrq_v_s": { dtype: "F32", shape: [R_lrq, 1], data: Float32Array.from({ length: R_lrq }, () => 0.005) },
+            // LICM projection to relative positions
+            "licm.w": { dtype: "F32", shape: [P, D], data: randF32(P * D, 0.2) },
+            "licm.b": { dtype: "F32", shape: [P], data: randF32(P, 0.05) },
+            // E8 k=2 + dense F32 LRQ (32 -> 64 for GLU)
+            "pw.codes": { dtype: "U8", shape: [2 * D, D / 8], data: randU8(2 * D * (D / 8)) },
+            "pw.scales": { dtype: "F32", shape: [2 * D, 1], data: Float32Array.from({ length: 2 * D }, () => 0.04) },
+            "pw.lrq_u": { dtype: "F32", shape: [2 * D, R_lrq], data: randF32(2 * D * R_lrq, 0.15) },
+            "pw.lrq_v": { dtype: "F32", shape: [R_lrq, D], data: randF32(R_lrq * D, 0.15) },
+            // Depthwise conv1d + batch_norm
+            "conv.w": { dtype: "F32", shape: [D, 1, 3], data: randF32(D * 3, 0.2) },
+            "conv.b": { dtype: "F32", shape: [D], data: randF32(D, 0.05) },
+            "bn.mean": { dtype: "F32", shape: [D], data: randF32(D, 0.1) },
+            "bn.var": { dtype: "F32", shape: [D], data: Float32Array.from({ length: D }, () => 0.5 + r5()) },
+            "bn.w": { dtype: "F32", shape: [D], data: Float32Array.from({ length: D }, () => 0.8 + 0.4 * r5()) },
+            "bn.b": { dtype: "F32", shape: [D], data: randF32(D, 0.05) },
+            // affine_bypass_ffn with SwiGLU gate + residual
+            "ffn.ba": { dtype: "F32", shape: [R_byp, D], data: randF32(R_byp * D, 0.2) },
+            "ffn.bb": { dtype: "F32", shape: [D, R_byp], data: randF32(D * R_byp, 0.2) },
+            "ffn.bias": { dtype: "F32", shape: [D], data: randF32(D, 0.05) },
+            "ffn.w1": { dtype: "F32", shape: [R_ffn, D], data: randF32(R_ffn * D, 0.2) },
+            "ffn.b1": { dtype: "F32", shape: [R_ffn], data: randF32(R_ffn, 0.05) },
+            "ffn.wg": { dtype: "F32", shape: [R_ffn, D], data: randF32(R_ffn * D, 0.2) },
+            "ffn.w2": { dtype: "F32", shape: [D, R_ffn], data: randF32(D * R_ffn, 0.2) },
+            "ffn.b2": { dtype: "F32", shape: [D], data: randF32(D, 0.05) },
+          };
+
+          const graph5 = {
+            format: "kiri_graph_ir",
+            version: 1,
+            name: "webgpu_conformer_encoder_block",
+            inputs: [{ id: 0, name: "x", dtype: "f32", shape: [1, T, D] }],
+            outputs: [{ id: 16, name: "y", dtype: "f32", shape: [1, T, D] }],
+            tensors: [
+              { id: 0,  name: "x",         dtype: "f32", shape: [1, T, D] },
+              { id: 1,  name: "ln1",       dtype: "f32", shape: [1, T, D] },
+              { id: 2,  name: "rot",       dtype: "f32", shape: [1, T, D] },
+              { id: 3,  name: "e8_out",    dtype: "f32", shape: [1, T, D] },
+              { id: 4,  name: "rel_raw",   dtype: "f32", shape: [1, T, P] },
+              { id: 5,  name: "rel_sh",    dtype: "f32", shape: [1, T, T] },
+              { id: 6,  name: "attn_w",    dtype: "f32", shape: [1, T, T] },
+              { id: 7,  name: "attn_ctx",  dtype: "f32", shape: [1, T, D] },
+              { id: 8,  name: "res1",      dtype: "f32", shape: [1, T, D] },
+              { id: 9,  name: "pw1",       dtype: "f32", shape: [1, T, 2 * D] },
+              { id: 10, name: "glu_out",   dtype: "f32", shape: [1, T, D] },
+              { id: 11, name: "c_in",      dtype: "f32", shape: [1, D, T] },
+              { id: 12, name: "c_out",     dtype: "f32", shape: [1, D, T] },
+              { id: 13, name: "bn_out",    dtype: "f32", shape: [1, D, T] },
+              { id: 14, name: "conv_t",    dtype: "f32", shape: [1, T, D] },
+              { id: 15, name: "res2",      dtype: "f32", shape: [1, T, D] },
+              { id: 16, name: "y",         dtype: "f32", shape: [1, T, D] },
+            ],
+            ops: [
+              { op: "layer_norm", inputs: [0], outputs: [1], weights: { weight: "ln1.w", bias: "ln1.b" }, attrs: { eps: 1e-5 } },
+              { op: "shared_fwht", inputs: [1], outputs: [2], weights: { signs: "fwht.s" }, attrs: { block_size: D } },
+              {
+                op: "e8_linear",
+                inputs: [2],
+                outputs: [3],
+                weights: {
+                  codes: "e8.codes",
+                  scales: "e8.scales",
+                  bias: "e8.bias",
+                  lrq_u: "e8.lrq_u",
+                  lrq_u_scales: "e8.lrq_u_s",
+                  lrq_v: "e8.lrq_v",
+                  lrq_v_scales: "e8.lrq_v_s",
+                },
+                attrs: { in_features: D, out_features: D, k_level: 4, group_blocks: 4, pre_rotated: true },
+              },
+              { op: "licm_linear", inputs: [3], outputs: [4], weights: { weight: "licm.w", bias: "licm.b" }, attrs: {} },
+              { op: "rel_shift", inputs: [4], outputs: [5], attrs: {} },
+              { op: "softmax", inputs: [5], outputs: [6], attrs: { axis: -1 } },
+              { op: "matmul", inputs: [6, 3], outputs: [7], attrs: {} },
+              { op: "residual_add", inputs: [0, 7], outputs: [8], attrs: { alpha: 1.0 } },
+              {
+                op: "e8_linear",
+                inputs: [8],
+                outputs: [9],
+                weights: { codes: "pw.codes", scales: "pw.scales", lrq_u: "pw.lrq_u", lrq_v: "pw.lrq_v" },
+                attrs: { in_features: D, out_features: 2 * D, k_level: 2, group_blocks: 4, pre_rotated: true },
+              },
+              { op: "glu", inputs: [9], outputs: [10], attrs: {} },
+              { op: "transpose", inputs: [10], outputs: [11], attrs: { perm: [0, 2, 1] } },
+              { op: "conv1d", inputs: [11], outputs: [12], weights: { weight: "conv.w", bias: "conv.b" }, attrs: { stride: 1, padding: 1, groups: D } },
+              { op: "batch_norm", inputs: [12], outputs: [13], weights: { running_mean: "bn.mean", running_var: "bn.var", weight: "bn.w", bias: "bn.b" }, attrs: { eps: 1e-5 } },
+              { op: "transpose", inputs: [13], outputs: [14], attrs: { perm: [0, 2, 1] } },
+              { op: "residual_add", inputs: [8, 14], outputs: [15], attrs: { alpha: 0.5 } },
+              {
+                op: "affine_bypass_ffn",
+                inputs: [15],
+                outputs: [16],
+                weights: {
+                  bypass_a: "ffn.ba",
+                  bypass_b: "ffn.bb",
+                  bypass_bias: "ffn.bias",
+                  w1: "ffn.w1",
+                  b1: "ffn.b1",
+                  w_gate: "ffn.wg",
+                  w2: "ffn.w2",
+                  b2: "ffn.b2",
+                },
+                attrs: { residual: true, activation: "silu" },
+              },
+            ],
+          };
+
+          const st5 = buildSafetensors(weights5);
+          const x5 = randF32(T * D, 0.5);
+
+          const w5 = await KiriWebSession.load(graph5, st5, { backend: "wasm", wasmRuntime: wasmRt });
+          w5.setInput("x", x5, [1, T, D]);
+          w5.run();
+          const outW5 = w5.getOutput("y");
+          assert(w5.arenaStats().run_alloc_count === 0, "Test 5 WASM run_alloc_count != 0");
+
+          const g5 = await KiriWebSession.load(graph5, st5, { backend: "auto", wasmRuntime: wasmRt, wgslUrl: WGSL_URL });
+          assert(g5.backend === "webgpu", `Test 5 expected webgpu, got ${g5.backend}`);
+          g5.setInput("x", x5, [1, T, D]);
+          await g5.run();
+          const outG5 = g5.getOutput("y");
+          assert(g5.arenaStats().run_alloc_count === 0, "Test 5 WebGPU run_alloc_count != 0");
+
+          const err5 = maxAbsDiff(outG5, outW5);
+          assert(err5 < 1e-3, `Test 5 Conformer WebGPU vs WASM max_err=${err5}`);
+          log(
+            `[Test 5: Conformer Block + E8 LRQ (W8 & F32) WebGPU vs WASM] PASS ` +
+            `(backend=${g5.backend}, ops=${g5.arenaStats().num_ops}, max_err=${err5.toExponential(2)}, run_alloc_count=0)`
+          );
+          g5.destroy();
+          w5.destroy();
+        }
+
+        // ------------------------------------------------------------------
+        // Test 6: Streaming / Stateful KV-Cache + Embedding + Slice + Concat +
+        //         Gather + SDPA + Argmax + resetState() on WebGPU vs WASM
+        // ------------------------------------------------------------------
+        {
+          const r6 = mulberry32(6060);
+          const V = 16, H = 2, Dh = 8, D = H * Dh, maxLen = 8;
+          const randF32 = (n, scale = 0.3) => {
+            const a = new Float32Array(n);
+            for (let i = 0; i < n; i++) a[i] = (r6() * 2 - 1) * scale;
+            return a;
+          };
+          const randI8 = (n) => {
+            const a = new Int8Array(n);
+            for (let i = 0; i < n; i++) a[i] = Math.floor(r6() * 201) - 100;
+            return a;
+          };
+
+          const weights6 = {
+            "emb.w": { dtype: "I8", shape: [V, D], data: randI8(V * D) },
+            "emb.s": { dtype: "F32", shape: [V, 1], data: Float32Array.from({ length: V }, () => 0.015) },
+            "q.w": { dtype: "F32", shape: [D, D], data: randF32(D * D, 0.25) },
+            "k.w": { dtype: "F32", shape: [D, D], data: randF32(D * D, 0.25) },
+            "v.w": { dtype: "F32", shape: [D, D], data: randF32(D * D, 0.25) },
+          };
+
+          const graph6 = {
+            format: "kiri_graph_ir",
+            version: 1,
+            name: "webgpu_streaming_kv_llm",
+            inputs: [0, 1],
+            outputs: [17, 18],
+            tensors: [
+              { id: 0,  name: "tok_id", dtype: "i64", shape: [1, 1] },
+              { id: 1,  name: "g_idx",  dtype: "i64", shape: [1] },
+              { id: 2,  name: "emb",    dtype: "f32", shape: [1, 1, D] },
+              { id: 3,  name: "s0",     dtype: "f32", shape: [1, 1, D / 2] },
+              { id: 4,  name: "s1",     dtype: "f32", shape: [1, 1, D / 2] },
+              { id: 5,  name: "swp",    dtype: "f32", shape: [1, 1, D] },
+              { id: 6,  name: "pair",   dtype: "f32", shape: [1, 2, D] },
+              { id: 7,  name: "picked", dtype: "f32", shape: [1, 1, D] },
+              { id: 8,  name: "qf",     dtype: "f32", shape: [1, 1, D] },
+              { id: 9,  name: "kf",     dtype: "f32", shape: [1, 1, D] },
+              { id: 10, name: "vf",     dtype: "f32", shape: [1, 1, D] },
+              { id: 11, name: "q4",     dtype: "f32", shape: [1, 1, H, Dh] },
+              { id: 12, name: "k4",     dtype: "f32", shape: [1, 1, H, Dh] },
+              { id: 13, name: "v4",     dtype: "f32", shape: [1, 1, H, Dh] },
+              { id: 14, name: "qh",     dtype: "f32", shape: [1, H, 1, Dh] },
+              { id: 15, name: "kh",     dtype: "f32", shape: [1, H, 1, Dh] },
+              { id: 16, name: "vh",     dtype: "f32", shape: [1, H, 1, Dh] },
+              { id: 19, name: "kc",     dtype: "f32", shape: [1, H, maxLen, Dh] },
+              { id: 20, name: "vc",     dtype: "f32", shape: [1, H, maxLen, Dh] },
+              { id: 17, name: "attn",   dtype: "f32", shape: [1, H, 1, Dh] },
+              { id: 18, name: "top",    dtype: "i64", shape: [1, H, 1] },
+            ],
+            ops: [
+              { op: "embedding", inputs: [0], outputs: [2], weights: { weight: "emb.w", scales: "emb.s" }, attrs: {} },
+              { op: "slice", inputs: [2], outputs: [3], attrs: { axis: -1, start: 0, end: D / 2 } },
+              { op: "slice", inputs: [2], outputs: [4], attrs: { axis: -1, start: D / 2, end: D } },
+              { op: "concat", inputs: [4, 3], outputs: [5], attrs: { axis: -1 } },
+              { op: "concat", inputs: [2, 5], outputs: [6], attrs: { axis: 1 } },
+              { op: "gather", inputs: [6, 1], outputs: [7], attrs: { axis: 1 } },
+              { op: "linear", inputs: [7], outputs: [8], weights: { weight: "q.w" }, attrs: {} },
+              { op: "linear", inputs: [7], outputs: [9], weights: { weight: "k.w" }, attrs: {} },
+              { op: "linear", inputs: [7], outputs: [10], weights: { weight: "v.w" }, attrs: {} },
+              { op: "reshape", inputs: [8], outputs: [11], attrs: { shape: [1, 1, H, Dh] } },
+              { op: "reshape", inputs: [9], outputs: [12], attrs: { shape: [1, 1, H, Dh] } },
+              { op: "reshape", inputs: [10], outputs: [13], attrs: { shape: [1, 1, H, Dh] } },
+              { op: "transpose", inputs: [11], outputs: [14], attrs: { perm: [0, 2, 1, 3] } },
+              { op: "transpose", inputs: [12], outputs: [15], attrs: { perm: [0, 2, 1, 3] } },
+              { op: "transpose", inputs: [13], outputs: [16], attrs: { perm: [0, 2, 1, 3] } },
+              { op: "kv_cache_update", inputs: [15], outputs: [19], attrs: { slot: "k0", axis: 2, max_len: maxLen } },
+              { op: "kv_cache_update", inputs: [16], outputs: [20], attrs: { slot: "v0", axis: 2, max_len: maxLen } },
+              { op: "sdpa", inputs: [14, 19, 20], outputs: [17], attrs: { causal: true } },
+              { op: "argmax", inputs: [17], outputs: [18], attrs: { axis: -1 } },
+            ],
+          };
+
+          const st6 = buildSafetensors(weights6);
+          const w6 = await KiriWebSession.load(graph6, st6, { backend: "wasm", wasmRuntime: wasmRt });
+          const g6 = await KiriWebSession.load(graph6, st6, { backend: "auto", wasmRuntime: wasmRt, wgslUrl: WGSL_URL });
+          assert(g6.backend === "webgpu", `Test 6 expected webgpu, got ${g6.backend}`);
+
+          const toks = [BigInt64Array.from([2n]), BigInt64Array.from([7n]), BigInt64Array.from([13n])];
+          const gidx = BigInt64Array.from([1n]);
+          let step0GpuAttn = null;
+          let step0GpuTop = null;
+          let worstErr6 = 0;
+
+          for (let step = 0; step < 3; step++) {
+            w6.setInput("tok_id", toks[step], [1, 1]);
+            w6.setInput("g_idx", gidx, [1]);
+            w6.run();
+            const wAttn = w6.getOutput("attn");
+            const wTop = w6.getOutputI64("top");
+
+            g6.setInput("tok_id", toks[step], [1, 1]);
+            g6.setInput("g_idx", gidx, [1]);
+            await g6.run();
+            assert(g6.arenaStats().run_alloc_count === 0, `Test 6 step ${step} WebGPU allocated!`);
+            const gAttn = g6.getOutput("attn");
+            const gTop = g6.getOutputI64("top");
+
+            const err = maxAbsDiff(gAttn, wAttn);
+            if (err > worstErr6) worstErr6 = err;
+            assert(err < 1e-4, `Test 6 step ${step} attn WebGPU vs WASM max_err=${err}`);
+            assert(gTop instanceof BigInt64Array && gTop.length === H, "Test 6 WebGPU getOutputI64 failed");
+            for (let h = 0; h < H; h++) {
+              assert(gTop[h] === wTop[h], `Test 6 step ${step} argmax mismatch head ${h}: ${gTop[h]} vs ${wTop[h]}`);
+            }
+            if (step === 0) {
+              step0GpuAttn = gAttn.slice();
+              step0GpuTop = gTop.slice();
+            }
+          }
+
+          // resetState() + repeat step 0 must match step 0 bit-exactly
+          w6.resetState();
+          g6.resetState();
+          w6.setInput("tok_id", toks[0], [1, 1]);
+          w6.setInput("g_idx", gidx, [1]);
+          w6.run();
+          g6.setInput("tok_id", toks[0], [1, 1]);
+          g6.setInput("g_idx", gidx, [1]);
+          await g6.run();
+          assert(g6.arenaStats().run_alloc_count === 0, "Test 6 replay WebGPU allocated!");
+          assert(maxAbsDiff(g6.getOutput("attn"), step0GpuAttn) === 0, "Test 6 WebGPU resetState() replay mismatch");
+          const replayTop6 = g6.getOutputI64("top");
+          for (let h = 0; h < H; h++) {
+            assert(replayTop6[h] === step0GpuTop[h], `Test 6 WebGPU replay argmax mismatch head ${h}`);
+          }
+
+          log(
+            `[Test 6: Streaming KV-Cache + Embedding + Gather + Concat + Slice + Argmax + resetState()] PASS ` +
+            `(backend=${g6.backend}, 3 steps + exact replay, max_err=${worstErr6.toExponential(2)}, run_alloc_count=0)`
+          );
+          g6.destroy();
+          w6.destroy();
+        }
+
+        // ------------------------------------------------------------------
+        // Test 7: Math / Elementwise / 4D Broadcast / GroupNorm / ConvTranspose1d /
+        //         Pool1d / Where / LogSoftmax / ReduceMean on WebGPU vs WASM
+        // ------------------------------------------------------------------
+        {
+          const r7 = mulberry32(7070);
+          const C = 4, L = 8;
+          const randF32 = (n, scale = 0.5) => {
+            const a = new Float32Array(n);
+            for (let i = 0; i < n; i++) a[i] = (r7() * 2 - 1) * scale;
+            return a;
+          };
+
+          const weights7 = {
+            "gn.w": { dtype: "F32", shape: [C], data: Float32Array.from({ length: C }, () => 0.8 + 0.4 * r7()) },
+            "gn.b": { dtype: "F32", shape: [C], data: randF32(C, 0.1) },
+            "ct.w": { dtype: "F32", shape: [C, C, 3], data: randF32(C * C * 3, 0.2) },
+            "ct.b": { dtype: "F32", shape: [C], data: randF32(C, 0.05) },
+          };
+
+          const graph7 = {
+            format: "kiri_graph_ir",
+            version: 1,
+            name: "webgpu_math_norm_vocoder_ops",
+            inputs: [0, 1, 2, 3],
+            outputs: [17, 18],
+            tensors: [
+              { id: 0,  name: "x",    dtype: "f32", shape: [1, C, L] },
+              { id: 1,  name: "b",    dtype: "f32", shape: [1, C, 1] },
+              { id: 2,  name: "cond", dtype: "f32", shape: [1, C, 1] },
+              { id: 3,  name: "eb",   dtype: "f32", shape: [1, 1, L] },
+              { id: 4,  name: "t1",   dtype: "f32", shape: [1, C, L] },
+              { id: 5,  name: "t2",   dtype: "f32", shape: [1, C, L] },
+              { id: 6,  name: "t3",   dtype: "f32", shape: [1, C, L] },
+              { id: 7,  name: "t4",   dtype: "f32", shape: [1, C, L] },
+              { id: 8,  name: "t5",   dtype: "f32", shape: [1, C, L] },
+              { id: 9,  name: "t6",   dtype: "f32", shape: [1, C, L] },
+              { id: 10, name: "t7",   dtype: "f32", shape: [1, C, L] },
+              { id: 11, name: "t8",   dtype: "f32", shape: [1, C, L] },
+              { id: 12, name: "t9",   dtype: "f32", shape: [1, C, L] },
+              { id: 13, name: "t10",  dtype: "f32", shape: [1, C, L] },
+              { id: 14, name: "t11",  dtype: "f32", shape: [1, C, L] },
+              { id: 15, name: "t12",  dtype: "f32", shape: [1, C, L] },
+              { id: 16, name: "t13",  dtype: "f32", shape: [1, C, 2 * L] },
+              { id: 19, name: "t14",  dtype: "f32", shape: [1, C, L] },
+              { id: 17, name: "lsm",  dtype: "f32", shape: [1, C, L] },
+              { id: 18, name: "mean", dtype: "f32", shape: [1, C] },
+            ],
+            ops: [
+              { op: "sub", inputs: [0, 1], outputs: [4], attrs: {} },
+              { op: "sigmoid", inputs: [4], outputs: [5], attrs: {} },
+              { op: "exp", inputs: [5], outputs: [6], attrs: {} },
+              { op: "log", inputs: [6], outputs: [7], attrs: {} },
+              { op: "sqrt", inputs: [6], outputs: [8], attrs: {} },
+              { op: "div", inputs: [7, 8], outputs: [9], attrs: {} },
+              { op: "neg", inputs: [9], outputs: [10], attrs: {} },
+              { op: "tanh", inputs: [10], outputs: [11], attrs: {} },
+              { op: "pow", inputs: [11], outputs: [12], attrs: { exponent: 2.0 } },
+              { op: "pow", inputs: [6, 3], outputs: [13], attrs: {} },
+              { op: "where", inputs: [2, 12, 13], outputs: [14], attrs: {} },
+              { op: "group_norm", inputs: [14], outputs: [15], weights: { weight: "gn.w", bias: "gn.b" }, attrs: { num_groups: 2, eps: 1e-5 } },
+              { op: "conv_transpose1d", inputs: [15], outputs: [16], weights: { weight: "ct.w", bias: "ct.b" }, attrs: { stride: 2, padding: 1, output_padding: 1 } },
+              { op: "avg_pool1d", inputs: [16], outputs: [19], attrs: { kernel_size: 2, stride: 2 } },
+              { op: "log_softmax", inputs: [19], outputs: [17], attrs: { axis: -1 } },
+              { op: "reduce_mean", inputs: [17], outputs: [18], attrs: { axis: -1, keepdim: false } },
+            ],
+          };
+
+          const st7 = buildSafetensors(weights7);
+          const x7 = randF32(C * L, 0.8);
+          const b7 = randF32(C, 0.3);
+          const cond7 = Float32Array.from([1.0, 0.0, 1.0, 0.0]);
+          const eb7 = Float32Array.from({ length: L }, (_, i) => 0.5 + 0.1 * i);
+
+          const w7 = await KiriWebSession.load(graph7, st7, { backend: "wasm", wasmRuntime: wasmRt });
+          w7.setInput("x", x7, [1, C, L]);
+          w7.setInput("b", b7, [1, C, 1]);
+          w7.setInput("cond", cond7, [1, C, 1]);
+          w7.setInput("eb", eb7, [1, 1, L]);
+          w7.run();
+          const wLsm = w7.getOutput("lsm");
+          const wMean = w7.getOutput("mean");
+
+          const g7 = await KiriWebSession.load(graph7, st7, { backend: "auto", wasmRuntime: wasmRt, wgslUrl: WGSL_URL });
+          assert(g7.backend === "webgpu", `Test 7 expected webgpu, got ${g7.backend}`);
+          g7.setInput("x", x7, [1, C, L]);
+          g7.setInput("b", b7, [1, C, 1]);
+          g7.setInput("cond", cond7, [1, C, 1]);
+          g7.setInput("eb", eb7, [1, 1, L]);
+          await g7.run();
+          assert(g7.arenaStats().run_alloc_count === 0, "Test 7 WebGPU run_alloc_count != 0");
+          const gLsm = g7.getOutput("lsm");
+          const gMean = g7.getOutput("mean");
+
+          const err7a = maxAbsDiff(gLsm, wLsm);
+          const err7b = maxAbsDiff(gMean, wMean);
+          const err7 = Math.max(err7a, err7b);
+          assert(err7 < 1e-4, `Test 7 Math/Norm/Vocoder WebGPU vs WASM max_err=${err7}`);
+          log(
+            `[Test 7: Math/Elementwise/GroupNorm/ConvTranspose1d/Where/Reduce WebGPU vs WASM] PASS ` +
+            `(backend=${g7.backend}, ops=${g7.arenaStats().num_ops}, max_err=${err7.toExponential(2)}, run_alloc_count=0)`
+          );
+          g7.destroy();
+          w7.destroy();
+        }
+
+        // ------------------------------------------------------------------
+        // Test 8: Multi-Function Graph IR v2 (KiriBundleSession) — Hybrid
+        //         WebGPU Encoder + WASM PredNet/Joint TDT Greedy Pipeline
+        // ------------------------------------------------------------------
+        {
+          const r8 = mulberry32(8080);
+          const T = 6, D = 8, J = 8, V = 5, blankId = 4, nDur = 3;
+          const randF32 = (n, scale = 0.4) => {
+            const a = new Float32Array(n);
+            for (let i = 0; i < n; i++) a[i] = (r8() * 2 - 1) * scale;
+            return a;
+          };
+          const weights8 = {
+            "enc.w": { dtype: "F32", shape: [J, D], data: randF32(J * D, 0.35) },
+            "pred.emb": { dtype: "F32", shape: [V, J], data: randF32(V * J, 0.35) },
+            "pred.w": { dtype: "F32", shape: [J, J], data: randF32(J * J, 0.35) },
+            "joint.w": { dtype: "F32", shape: [V + nDur, J], data: randF32((V + nDur) * J, 0.45) },
+          };
+          const st8 = buildSafetensors(weights8);
+          const bundleDoc = {
+            format: "kiri_graph_ir",
+            version: 2,
+            name: "hybrid_tdt_v2",
+            default_function: "encoder",
+            functions: {
+              encoder: {
+                format: "kiri_graph_ir",
+                version: 1,
+                preferred_backend: "webgpu",
+                inputs: [0],
+                outputs: [1],
+                tensors: [
+                  { id: 0, name: "x", dtype: "f32", shape: [1, T, D] },
+                  { id: 1, name: "enc_proj", dtype: "f32", shape: [1, T, J] },
+                ],
+                ops: [
+                  { op: "linear", inputs: [0], outputs: [1], weights: { weight: "enc.w" }, attrs: {} },
+                ],
+              },
+              prednet_step: {
+                format: "kiri_graph_ir",
+                version: 1,
+                preferred_backend: "cpu",
+                inputs: [0, 1],
+                outputs: [4, 3],
+                tensors: [
+                  { id: 0, name: "token", dtype: "i64", shape: [1] },
+                  { id: 1, name: "h_in", dtype: "f32", shape: [1, J] },
+                  { id: 2, name: "emb", dtype: "f32", shape: [1, J] },
+                  { id: 3, name: "h_out", dtype: "f32", shape: [1, J] },
+                  { id: 4, name: "pred_proj", dtype: "f32", shape: [1, J] },
+                ],
+                ops: [
+                  { op: "embedding", inputs: [0], outputs: [2], weights: { weight: "pred.emb" }, attrs: {} },
+                  { op: "add", inputs: [2, 1], outputs: [3], attrs: {} },
+                  { op: "linear", inputs: [3], outputs: [4], weights: { weight: "pred.w" }, attrs: {} },
+                ],
+              },
+              joint_step: {
+                format: "kiri_graph_ir",
+                version: 1,
+                preferred_backend: "cpu",
+                inputs: [0, 1],
+                outputs: [4],
+                tensors: [
+                  { id: 0, name: "enc_proj", dtype: "f32", shape: [1, J] },
+                  { id: 1, name: "pred_proj", dtype: "f32", shape: [1, J] },
+                  { id: 2, name: "sum", dtype: "f32", shape: [1, J] },
+                  { id: 3, name: "act", dtype: "f32", shape: [1, J] },
+                  { id: 4, name: "logits", dtype: "f32", shape: [1, V + nDur] },
+                ],
+                ops: [
+                  { op: "add", inputs: [0, 1], outputs: [2], attrs: {} },
+                  { op: "relu", inputs: [2], outputs: [3], attrs: {} },
+                  { op: "linear", inputs: [3], outputs: [4], weights: { weight: "joint.w" }, attrs: {} },
+                ],
+              },
+            },
+            pipeline: {
+              type: "tdt_greedy",
+              encoder_function: "encoder",
+              prednet_function: "prednet_step",
+              joint_function: "joint_step",
+              blank_id: blankId,
+              durations: [0, 1, 2],
+              max_symbols: 4,
+              pred_state_pairs: [["h_in", "h_out"]],
+            },
+          };
+
+          const x8 = randF32(T * D, 0.7);
+          const bHybrid = await KiriBundleSession.load(bundleDoc, st8, { wasmRuntime: wasmRt, wgslUrl: WGSL_URL });
+          assert(bHybrid.getSession("encoder").backend === "webgpu", `Test 8 encoder expected webgpu, got ${bHybrid.getSession("encoder").backend}`);
+          assert(bHybrid.getSession("prednet_step").backend === "wasm", `Test 8 prednet expected wasm`);
+          assert(bHybrid.getSession("joint_step").backend === "wasm", `Test 8 joint expected wasm`);
+
+          const bWasm = await KiriBundleSession.load(bundleDoc, st8, { backend: "wasm", wasmRuntime: wasmRt });
+          const resHybrid = await bHybrid.runPipeline({ x: { data: x8, shape: [1, T, D] } });
+          const resWasm = await bWasm.runPipeline({ x: { data: x8, shape: [1, T, D] } });
+          assert(JSON.stringify(resHybrid.tokens) === JSON.stringify(resWasm.tokens), `Test 8 tokens mismatch: ${resHybrid.tokens} vs ${resWasm.tokens}`);
+          assert(JSON.stringify(resHybrid.timestamps) === JSON.stringify(resWasm.timestamps), `Test 8 timestamps mismatch`);
+          assert(bHybrid.arenaStats().total_run_alloc_count === 0, "Test 8 hybrid bundle allocated during run!");
+          log(
+            `[Test 8: Multi-Function v2 KiriBundleSession (WebGPU Encoder + WASM PredNet/Joint TDT)] PASS ` +
+            `(enc=${bHybrid.getSession("encoder").backend}, pred=${bHybrid.getSession("prednet_step").backend}, ` +
+            `tokens=[${resHybrid.tokens.join(",")}], total_run_alloc_count=0)`
+          );
+          bHybrid.destroy();
+          bWasm.destroy();
         }
 
         gpuSess.destroy();

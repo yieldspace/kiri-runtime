@@ -27,3 +27,5 @@ export {
   f16BitsToF32,
   f32ToF16Bits,
 } from "./graph_session.mjs";
+
+export { KiriBundleSession } from "./bundle_session.mjs";
