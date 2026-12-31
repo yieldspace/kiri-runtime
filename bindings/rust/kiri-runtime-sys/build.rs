@@ -1,0 +1,365 @@
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::SystemTime;
+
+const WATCHED_CORE_FILES: &[&str] = &[
+    "include/kiri_runtime.h",
+    "core/kiri_common.hpp",
+    "core/kiri_cpu_kernels.cpp",
+    "core/kiri_graph_ir.hpp",
+    "core/kiri_safetensors.hpp",
+    "core/kiri_graph_executor.cpp",
+];
+
+#[derive(Debug, Default)]
+struct LinuxOpenBlas {
+    found: bool,
+    include_dirs: Vec<PathBuf>,
+    lib_dirs: Vec<PathBuf>,
+    libs: Vec<String>,
+    use_openblas_subdir_header: bool,
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    // bindings/rust/kiri-runtime-sys -> repo root is ../../../
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("Failed to locate kiri-runtime repository root")
+        .to_path_buf();
+
+    let include_dir = repo_root.join("include");
+    let core_dir = repo_root.join("core");
+    let build_dir = repo_root.join("build");
+
+    // Watch C/C++ headers and sources for rebuild triggers
+    let mut latest_src_mtime: Option<SystemTime> = None;
+    for rel in WATCHED_CORE_FILES {
+        let p = repo_root.join(rel);
+        println!("cargo:rerun-if-changed={}", p.display());
+        if let Ok(meta) = std::fs::metadata(&p) {
+            if let Ok(mt) = meta.modified() {
+                latest_src_mtime = Some(match latest_src_mtime {
+                    Some(prev) => prev.max(mt),
+                    None => mt,
+                });
+            }
+        }
+    }
+    println!("cargo:rerun-if-env-changed=KIRI_RUNTIME_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=KIRI_FORCE_BUILD_FROM_SOURCE");
+    println!("cargo:rerun-if-env-changed=CXX");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let force_source = env::var("KIRI_FORCE_BUILD_FROM_SOURCE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let linux_openblas = if target_os == "linux" {
+        detect_linux_openblas()
+    } else {
+        LinuxOpenBlas::default()
+    };
+
+    // 1. Check explicit env override or up-to-date prebuilt ../../../build/libkiri_runtime.a
+    let prebuilt_dir = if force_source {
+        None
+    } else {
+        env::var("KIRI_RUNTIME_LIB_DIR")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|d| d.join("libkiri_runtime.a").is_file())
+            .or_else(|| {
+                let archive = build_dir.join("libkiri_runtime.a");
+                if archive.is_file() && is_archive_fresh(&archive, latest_src_mtime) {
+                    Some(build_dir.clone())
+                } else {
+                    None
+                }
+            })
+    };
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_archive = out_dir.join("libkiri_runtime.a");
+
+    let lib_dir = if let Some(dir) = prebuilt_dir {
+        // Copy libkiri_runtime.a into OUT_DIR so the linker strictly links the static archive
+        // even when build/ also contains libkiri_runtime.dylib / libkiri_runtime.so.
+        let src_archive = dir.join("libkiri_runtime.a");
+        println!("cargo:rerun-if-changed={}", src_archive.display());
+        std::fs::copy(&src_archive, &out_archive).unwrap_or_else(|e| {
+            panic!(
+                "Failed to copy {} to {}: {e}",
+                src_archive.display(),
+                out_archive.display()
+            )
+        });
+        out_dir
+    } else {
+        // 2. Compile C++20 sources directly into OUT_DIR/libkiri_runtime.a
+        compile_static_lib(
+            &include_dir,
+            &core_dir,
+            &out_dir,
+            &target_os,
+            &target_arch,
+            &linux_openblas,
+        );
+        out_dir
+    };
+
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=static=kiri_runtime");
+
+    // Link C++ standard library, threading libs, and platform BLAS-3 (Accelerate / OpenBLAS)
+    match target_os.as_str() {
+        "macos" | "ios" => {
+            println!("cargo:rustc-link-lib=framework=Accelerate");
+            println!("cargo:rustc-link-lib=dylib=c++");
+        }
+        "linux" | "android" => {
+            if linux_openblas.found {
+                for dir in &linux_openblas.lib_dirs {
+                    println!("cargo:rustc-link-search=native={}", dir.display());
+                }
+                for lib in &linux_openblas.libs {
+                    println!("cargo:rustc-link-lib=dylib={lib}");
+                }
+            }
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+            println!("cargo:rustc-link-lib=dylib=pthread");
+            println!("cargo:rustc-link-lib=dylib=m");
+        }
+        "freebsd" => {
+            println!("cargo:rustc-link-lib=dylib=c++");
+            println!("cargo:rustc-link-lib=dylib=pthread");
+        }
+        _ => {}
+    }
+}
+
+fn is_archive_fresh(archive: &Path, latest_src: Option<SystemTime>) -> bool {
+    let Some(src_mt) = latest_src else {
+        return true;
+    };
+    let Ok(meta) = std::fs::metadata(archive) else {
+        return false;
+    };
+    let Ok(arch_mt) = meta.modified() else {
+        return false;
+    };
+    arch_mt >= src_mt
+}
+
+fn detect_linux_openblas() -> LinuxOpenBlas {
+    let mut cfg = LinuxOpenBlas::default();
+
+    // 1. Try pkg-config first
+    let pc_cflags = Command::new("pkg-config")
+        .args(["--cflags", "openblas"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    let pc_libs = Command::new("pkg-config")
+        .args(["--libs", "openblas"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+
+    if let (Some(cf), Some(lb)) = (pc_cflags, pc_libs) {
+        for tok in String::from_utf8_lossy(&cf.stdout).split_whitespace() {
+            if let Some(inc) = tok.strip_prefix("-I") {
+                cfg.include_dirs.push(PathBuf::from(inc));
+            }
+        }
+        for tok in String::from_utf8_lossy(&lb.stdout).split_whitespace() {
+            if let Some(dir) = tok.strip_prefix("-L") {
+                cfg.lib_dirs.push(PathBuf::from(dir));
+            } else if let Some(lib) = tok.strip_prefix("-l") {
+                cfg.libs.push(lib.to_string());
+            }
+        }
+        if cfg.libs.is_empty() {
+            cfg.libs.push("openblas".to_string());
+        }
+        // Verify cblas.h is reachable in pkg-config include dirs or system include dirs
+        let mut search_incs = cfg.include_dirs.clone();
+        search_incs.extend([
+            PathBuf::from("/usr/include"),
+            PathBuf::from("/usr/local/include"),
+            PathBuf::from("/usr/include/x86_64-linux-gnu"),
+            PathBuf::from("/usr/include/aarch64-linux-gnu"),
+        ]);
+        for dir in &search_incs {
+            if dir.join("cblas.h").is_file() {
+                cfg.found = true;
+                cfg.use_openblas_subdir_header = false;
+                return cfg;
+            }
+            if dir.join("openblas/cblas.h").is_file() {
+                cfg.found = true;
+                cfg.use_openblas_subdir_header = true;
+                return cfg;
+            }
+        }
+    }
+
+    // 2. Fallback: probe standard Linux include & library paths for OpenBLAS
+    let inc_candidates = [
+        "/usr/include",
+        "/usr/local/include",
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include/aarch64-linux-gnu",
+        "/usr/include/openblas",
+    ];
+    let lib_candidates = [
+        "/usr/lib",
+        "/usr/local/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ];
+
+    let mut found_inc: Option<(PathBuf, bool)> = None;
+    for dir in inc_candidates {
+        let p = PathBuf::from(dir);
+        if p.join("cblas.h").is_file() {
+            found_inc = Some((p, false));
+            break;
+        }
+        if p.join("openblas/cblas.h").is_file() {
+            found_inc = Some((p, true));
+            break;
+        }
+    }
+
+    let mut found_lib_dir: Option<PathBuf> = None;
+    for dir in lib_candidates {
+        let p = PathBuf::from(dir);
+        if p.join("libopenblas.so").is_file()
+            || p.join("libopenblas.so.0").is_file()
+            || p.join("libopenblas.a").is_file()
+        {
+            found_lib_dir = Some(p);
+            break;
+        }
+    }
+
+    if let (Some((inc, subdir)), Some(ldir)) = (found_inc, found_lib_dir) {
+        cfg.found = true;
+        cfg.include_dirs.push(inc);
+        cfg.lib_dirs.push(ldir);
+        cfg.libs.push("openblas".to_string());
+        cfg.use_openblas_subdir_header = subdir;
+    }
+
+    cfg
+}
+
+fn find_cxx() -> String {
+    if let Ok(cxx) = env::var("CXX") {
+        if !cxx.is_empty() {
+            return cxx;
+        }
+    }
+    for cand in ["clang++", "c++", "g++"] {
+        if Command::new(cand)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return cand.to_string();
+        }
+    }
+    panic!("No C++20 compiler found (tried $CXX, clang++, c++, g++)");
+}
+
+fn compile_static_lib(
+    include_dir: &Path,
+    core_dir: &Path,
+    out_dir: &Path,
+    target_os: &str,
+    target_arch: &str,
+    linux_openblas: &LinuxOpenBlas,
+) {
+    let sources = [
+        core_dir.join("kiri_cpu_kernels.cpp"),
+        core_dir.join("kiri_graph_executor.cpp"),
+    ];
+    for src in &sources {
+        assert!(
+            src.is_file(),
+            "Missing required KIRI C++ core source: {}",
+            src.display()
+        );
+    }
+
+    let cxx = find_cxx();
+    let mut objs = Vec::with_capacity(sources.len());
+
+    for src in &sources {
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let obj = out_dir.join(format!("{stem}.o"));
+
+        let mut cmd = Command::new(&cxx);
+        cmd.arg("-std=c++20")
+            .arg("-O3")
+            .arg("-fno-math-errno")
+            .arg("-fPIC")
+            .arg(format!("-I{}", include_dir.display()))
+            .arg(format!("-I{}", core_dir.display()));
+
+        if target_arch == "x86_64" {
+            cmd.arg("-mavx2").arg("-mfma").arg("-mf16c");
+        }
+        if target_os == "macos" || target_os == "ios" {
+            cmd.arg("-DKIRI_USE_ACCELERATE=1")
+                .arg("-DACCELERATE_NEW_LAPACK=1");
+        }
+        if target_os == "linux" {
+            cmd.arg("-pthread");
+            if linux_openblas.found {
+                cmd.arg("-DKIRI_USE_CBLAS=1");
+                if linux_openblas.use_openblas_subdir_header {
+                    cmd.arg("-DKIRI_CBLAS_OPENBLAS_HEADER=1");
+                }
+                for inc in &linux_openblas.include_dirs {
+                    cmd.arg(format!("-I{}", inc.display()));
+                }
+            }
+        }
+
+        cmd.arg("-c").arg(src).arg("-o").arg(&obj);
+
+        let status = cmd
+            .status()
+            .unwrap_or_else(|e| panic!("Failed to spawn {}: {e}", cxx));
+        assert!(
+            status.success(),
+            "C++ compilation failed for {} with status {}",
+            src.display(),
+            status
+        );
+        objs.push(obj);
+    }
+
+    let archive = out_dir.join("libkiri_runtime.a");
+    let _ = std::fs::remove_file(&archive);
+    let mut ar = Command::new("ar");
+    ar.arg("rcs").arg(&archive);
+    for obj in &objs {
+        ar.arg(obj);
+    }
+    let status = ar.status().expect("Failed to invoke `ar`");
+    assert!(
+        status.success(),
+        "Failed to archive {} (status {})",
+        archive.display(),
+        status
+    );
+}

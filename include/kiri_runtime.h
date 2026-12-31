@@ -1,0 +1,264 @@
+/*
+ * kiri_runtime.h — Stable C11/C++20 ABI for kiri-runtime (v1).
+ *
+ * Provides:
+ *   1. Fused quantized linear and transform kernels (E8 lattice, W4, W8, FWHT, LRQ).
+ *   2. Static-arena graph execution session with zero-copy mmap safetensors loading
+ *      and zero heap allocations during inference.
+ *
+ * Compatible with C11, C++20, Rust FFI, Python ctypes, Swift, and Zig.
+ */
+
+#ifndef KIRI_RUNTIME_H
+#define KIRI_RUNTIME_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+  #if defined(KIRI_RUNTIME_BUILD_SHARED)
+    #define KIRI_RT_API __declspec(dllexport)
+  #elif defined(KIRI_RUNTIME_USE_SHARED)
+    #define KIRI_RT_API __declspec(dllimport)
+  #else
+    #define KIRI_RT_API
+  #endif
+#elif defined(__GNUC__) || defined(__clang__)
+  #define KIRI_RT_API __attribute__((visibility("default")))
+#else
+  #define KIRI_RT_API
+#endif
+
+#define KIRI_RUNTIME_ABI_VERSION 1
+#define KIRI_MAX_RANK 8
+
+/* Scalar data types matching kiri_common.hpp */
+typedef enum KiriDType {
+    KIRI_DTYPE_F32  = 0,
+    KIRI_DTYPE_F16  = 1,
+    KIRI_DTYPE_BF16 = 2,
+    KIRI_DTYPE_I8   = 3,
+    KIRI_DTYPE_U8   = 4,
+    KIRI_DTYPE_I32  = 5,
+    KIRI_DTYPE_I64  = 6
+} KiriDType;
+
+/* Status codes */
+typedef enum KiriStatus {
+    KIRI_OK               = 0,
+    KIRI_ERR_INVALID_ARG  = -1,
+    KIRI_ERR_UNSUPPORTED  = -2,
+    KIRI_ERR_IO           = -3,
+    KIRI_ERR_PARSE        = -4,
+    KIRI_ERR_SHAPE        = -5,
+    KIRI_ERR_OOM          = -6,
+    KIRI_ERR_NOT_FOUND    = -7
+} KiriStatus;
+
+/* =========================================================================
+ * 1. Runtime Initialization & Thread Control
+ * ========================================================================= */
+
+KIRI_RT_API int  kiri_runtime_abi_version(void);
+KIRI_RT_API void kiri_cpu_init(void);
+KIRI_RT_API int  kiri_cpu_num_threads(void);
+KIRI_RT_API void kiri_cpu_set_num_threads(int n);
+
+/* =========================================================================
+ * 2. Direct Fused Kernel C ABI (NEON / AVX2 / WASM-SIMD128 / Scalar)
+ * ========================================================================= */
+
+KIRI_RT_API int kiri_cpu_w4_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const uint8_t* qweight_packed,
+    const void* scales, int s_dtype,
+    const void* zeros, int z_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int group_size, int symmetric
+);
+
+KIRI_RT_API int kiri_cpu_w8_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const int8_t* qweight,
+    const void* scales, int s_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int group_size
+);
+
+KIRI_RT_API int kiri_cpu_e8_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int k_level, int group_blocks
+);
+
+KIRI_RT_API int kiri_cpu_e8_dequant_rows(
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int k_level, int group_blocks
+);
+
+KIRI_RT_API int kiri_cpu_fwht_block(
+    const void* x, const int8_t* signs, void* y,
+    int M, int stride_in, int stride_out, int n_head,
+    int block_size, int inverse, int x_dtype
+);
+
+KIRI_RT_API int kiri_cpu_lrq_u_add(
+    int M, int N, int r,
+    const void* h, int h_dtype,
+    const void* u_q, int u_is_int8,
+    const void* u_scales, int us_dtype,
+    void* out, int out_dtype,
+    int group_size
+);
+
+KIRI_RT_API int kiri_cpu_fwht_e8_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const int8_t* fwht_signs, int fwht_block_size,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int k_level, int group_blocks
+);
+
+/* =========================================================================
+ * 3. KIRI Graph IR Session & Static Arena Executor
+ * ========================================================================= */
+
+typedef struct KiriSession KiriSession;
+
+typedef struct KiriArenaStats {
+    size_t   arena_bytes;        /* Single static activation arena size (zero malloc during run) */
+    size_t   naive_bytes;        /* Sum of all intermediate tensor bytes without reuse */
+    size_t   weight_mmap_bytes;  /* Zero-copy safetensors weight blob size */
+    uint32_t num_ops;            /* Number of ops in the compiled graph */
+    uint32_t num_tensors;        /* Number of activation tensors in the graph */
+    uint32_t num_slots;          /* Number of arena memory slots after interval coloring */
+    uint64_t run_alloc_count;    /* Heap allocations performed during last kiri_session_run (must be 0) */
+} KiriArenaStats;
+
+/**
+ * Load a KIRI Graph IR model from disk (`kiri_graph.json` + zero-copy mmap `model.safetensors`).
+ * Returns NULL on error (check stderr or use kiri_session_load_memory).
+ */
+KIRI_RT_API KiriSession* kiri_session_load(
+    const char* graph_json_path,
+    const char* weights_safetensors_path
+);
+
+/**
+ * Load a KIRI Graph IR model directly from in-memory buffers (ideal for WASM / embedded / tests).
+ * Note: `weights_buf` must remain valid for the lifetime of the session if `copy_weights == 0`.
+ */
+KIRI_RT_API KiriSession* kiri_session_load_memory(
+    const uint8_t* graph_json,
+    size_t graph_json_len,
+    const uint8_t* weights_buf,
+    size_t weights_len,
+    int copy_weights
+);
+
+KIRI_RT_API void kiri_session_free(KiriSession* sess);
+
+KIRI_RT_API int kiri_session_arena_stats(
+    const KiriSession* sess,
+    KiriArenaStats* out_stats
+);
+
+KIRI_RT_API int kiri_session_num_inputs(const KiriSession* sess);
+KIRI_RT_API int kiri_session_num_outputs(const KiriSession* sess);
+KIRI_RT_API const char* kiri_session_input_name(const KiriSession* sess, int idx);
+KIRI_RT_API const char* kiri_session_output_name(const KiriSession* sess, int idx);
+
+/**
+ * Copy caller input data into the pre-allocated static arena input slot.
+ * `shape` may be NULL to use the static shape recorded in kiri_graph.json.
+ * For graphs with symbolic dimensions (`sym_shape`), `shape` binds runtime
+ * dimensions (every dim must be <= the static max shape).
+ */
+KIRI_RT_API int kiri_session_set_input_f32(
+    KiriSession* sess,
+    const char* name,
+    const float* data,
+    const int64_t* shape,
+    int ndim
+);
+
+KIRI_RT_API int kiri_session_set_input_f16(
+    KiriSession* sess,
+    const char* name,
+    const uint16_t* data,
+    const int64_t* shape,
+    int ndim
+);
+
+KIRI_RT_API int kiri_session_set_input_i64(
+    KiriSession* sess,
+    const char* name,
+    const int64_t* data,
+    const int64_t* shape,
+    int ndim
+);
+
+/**
+ * Execute the full KIRI Graph IR inside the static activation arena (ZERO mallocs!).
+ */
+KIRI_RT_API int kiri_session_run(KiriSession* sess);
+
+/**
+ * Reset all persistent stateful cache positions (KV-cache / streaming conv cache / LICM)
+ * to 0 in O(1) without reallocating memory.
+ */
+KIRI_RT_API int kiri_session_reset_state(KiriSession* sess);
+
+/**
+ * Obtain a zero-copy read-only pointer into the static arena output slot.
+ * Pointer stays valid until the next `kiri_session_run()` or `kiri_session_free()`.
+ */
+KIRI_RT_API int kiri_session_get_output_f32(
+    const KiriSession* sess,
+    const char* name,
+    const float** out_ptr,
+    int64_t* out_shape,
+    int* out_ndim
+);
+
+KIRI_RT_API int kiri_session_get_output_f16(
+    const KiriSession* sess,
+    const char* name,
+    const uint16_t** out_ptr,
+    int64_t* out_shape,
+    int* out_ndim
+);
+
+KIRI_RT_API int kiri_session_get_output_i64(
+    const KiriSession* sess,
+    const char* name,
+    const int64_t** out_ptr,
+    int64_t* out_shape,
+    int* out_ndim
+);
+
+KIRI_RT_API const char* kiri_session_last_error(const KiriSession* sess);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* KIRI_RUNTIME_H */

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpp-and-rust:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenBLAS (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
+      - name: Build & test C++20 core
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+  python:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build C++20 shared library
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+      - name: Test lightweight Python runtime (no PyTorch)
+        run: |
+          python -m pip install --upgrade pip numpy
+          PYTHONPATH=bindings/python python bindings/python/tests/test_no_torch.py
+      - name: Test full Python + PyTorch runtime
+        run: |
+          python -m pip install torch safetensors --index-url https://download.pytorch.org/whl/cpu
+          PYTHONPATH=bindings/python python bindings/python/tests/test_python_runtime.py

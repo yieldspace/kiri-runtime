@@ -1,0 +1,10 @@
+[package]
+name = "kiri-runtime"
+description = "Safe Rust bindings for kiri-runtime: fused quantized SIMD kernels and static-arena graph execution."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kiri-runtime-sys = { path = "../kiri-runtime-sys" }

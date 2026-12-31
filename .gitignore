@@ -1,0 +1,30 @@
+# Build outputs
+/build/
+/dist/
+*.egg-info/
+.eggs/
+bindings/python/kiri_runtime/_lib/
+bindings/python/kiri_runtime/_native/
+bindings/python/build/
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.dll
+*.a
+*.o
+*.wasm
+!bindings/web/dist/kiri_runtime.wasm
+
+# Rust
+target/
+bindings/rust/target/
+
+# Node / Web
+node_modules/
+
+# Caches & local data
+.pytest_cache/
+.DS_Store
+*.safetensors
+*.bin

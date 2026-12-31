@@ -1,0 +1,45 @@
+{
+  "name": "@yieldspace/kiri-runtime",
+  "version": "0.1.0",
+  "description": "Browser-first WebAssembly (SIMD128) and WebGPU inference runtime with fused quantized kernels and a 30-op static-arena Graph IR executor.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./graph": {
+      "types": "./src/index.d.ts",
+      "import": "./src/graph_session.mjs"
+    },
+    "./wasm": {
+      "types": "./src/wasm_runtime.d.ts",
+      "import": "./src/wasm_runtime.mjs"
+    },
+    "./webgpu": {
+      "types": "./src/webgpu_runtime.d.ts",
+      "import": "./src/webgpu_runtime.mjs"
+    },
+    "./kiri_runtime.wasm": "./dist/kiri_runtime.wasm",
+    "./kernels.wgsl": "./src/kernels.wgsl"
+  },
+  "files": [
+    "src/index.mjs",
+    "src/index.d.ts",
+    "src/graph_session.mjs",
+    "src/wasm_runtime.mjs",
+    "src/wasm_runtime.d.ts",
+    "src/webgpu_runtime.mjs",
+    "src/webgpu_runtime.d.ts",
+    "src/web_runtime.mjs",
+    "src/kernels.wgsl",
+    "dist/kiri_runtime.wasm"
+  ],
+  "scripts": {
+    "build:wasm": "python3 scripts/build_wasm.py"
+  }
+}

@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = [
+    "bindings/rust/kiri-runtime-sys",
+    "bindings/rust/kiri-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/yieldspace/kiri-runtime"

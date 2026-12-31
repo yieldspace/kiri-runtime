@@ -1,0 +1,11 @@
+[package]
+name = "kiri-runtime-sys"
+description = "Low-level C FFI bindings to libkiri_runtime."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "kiri_runtime"
+build = "build.rs"
+
+[dependencies]

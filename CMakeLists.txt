@@ -1,0 +1,171 @@
+cmake_minimum_required(VERSION 3.18)
+project(kiri_runtime VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(KIRI_BUILD_SHARED "Build shared library libkiri_runtime" ON)
+option(KIRI_BUILD_STATIC "Build static library libkiri_runtime_static" ON)
+option(KIRI_BUILD_TESTS "Build C/C++ unit tests and benchmarks" ON)
+option(KIRI_ENABLE_CUDA "Build CUDA kernels into libkiri_runtime_cuda" OFF)
+option(KIRI_ENABLE_METAL "Compile Metal kernel shader library on macOS when xcrun metal is available" ON)
+
+find_package(Threads REQUIRED)
+
+# ---------------------------------------------------------------------------
+# CPU BLAS-3 Detection (macOS Accelerate / Linux OpenBLAS / CBLAS)
+# ---------------------------------------------------------------------------
+set(KIRI_BLAS_LIBS "")
+set(KIRI_BLAS_DEFS "")
+set(KIRI_BLAS_INCLUDES "")
+
+if(APPLE)
+    find_library(ACCELERATE_FRAMEWORK Accelerate REQUIRED)
+    list(APPEND KIRI_BLAS_LIBS ${ACCELERATE_FRAMEWORK})
+    list(APPEND KIRI_BLAS_DEFS KIRI_USE_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
+    message(STATUS "kiri-runtime: Enabling Apple Accelerate BLAS-3 (KIRI_USE_ACCELERATE=1)")
+elseif(NOT EMSCRIPTEN)
+    include(CheckIncludeFile)
+    find_package(BLAS QUIET)
+    if(BLAS_FOUND)
+        find_path(KIRI_CBLAS_INCLUDE_DIR
+            NAMES cblas.h openblas/cblas.h
+            PATHS /usr/include /usr/local/include /usr/include/x86_64-linux-gnu /usr/include/aarch64-linux-gnu
+        )
+        if(KIRI_CBLAS_INCLUDE_DIR)
+            list(APPEND KIRI_BLAS_LIBS ${BLAS_LIBRARIES})
+            list(APPEND KIRI_BLAS_DEFS KIRI_USE_CBLAS=1)
+            list(APPEND KIRI_BLAS_INCLUDES ${KIRI_CBLAS_INCLUDE_DIR})
+            if(EXISTS "${KIRI_CBLAS_INCLUDE_DIR}/openblas/cblas.h" AND NOT EXISTS "${KIRI_CBLAS_INCLUDE_DIR}/cblas.h")
+                list(APPEND KIRI_BLAS_DEFS KIRI_CBLAS_OPENBLAS_HEADER=1)
+            endif()
+            message(STATUS "kiri-runtime: Enabling CBLAS/OpenBLAS BLAS-3 (${BLAS_LIBRARIES})")
+        else()
+            message(STATUS "kiri-runtime: BLAS found but cblas.h not located; using SIMD fallback")
+        endif()
+    else()
+        message(STATUS "kiri-runtime: No system BLAS found; using SIMD fallback")
+    endif()
+endif()
+
+set(KIRI_CORE_SOURCES
+    core/kiri_cpu_kernels.cpp
+    core/kiri_graph_executor.cpp
+)
+
+set(KIRI_COMPILE_OPTS -O3 -fno-math-errno)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    list(APPEND KIRI_COMPILE_OPTS -mavx2 -mfma -mf16c)
+endif()
+
+function(kiri_configure_core_target target_name)
+    target_include_directories(${target_name}
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/core
+            ${KIRI_BLAS_INCLUDES}
+    )
+    target_compile_options(${target_name} PRIVATE ${KIRI_COMPILE_OPTS})
+    target_compile_definitions(${target_name} PRIVATE ${KIRI_BLAS_DEFS})
+    target_link_libraries(${target_name} PUBLIC Threads::Threads ${KIRI_BLAS_LIBS})
+endfunction()
+
+if(KIRI_BUILD_STATIC)
+    add_library(kiri_runtime_static STATIC ${KIRI_CORE_SOURCES})
+    kiri_configure_core_target(kiri_runtime_static)
+    set_target_properties(kiri_runtime_static PROPERTIES OUTPUT_NAME kiri_runtime)
+endif()
+
+if(KIRI_BUILD_SHARED)
+    add_library(kiri_runtime SHARED ${KIRI_CORE_SOURCES})
+    target_compile_definitions(kiri_runtime PRIVATE KIRI_RUNTIME_BUILD_SHARED=1)
+    kiri_configure_core_target(kiri_runtime)
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional CUDA Backend (`libkiri_runtime_cuda`)
+# ---------------------------------------------------------------------------
+if(KIRI_ENABLE_CUDA)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    add_library(kiri_runtime_cuda SHARED core/cuda/kiri_cuda_kernels.cu)
+    target_include_directories(kiri_runtime_cuda
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/core
+    )
+    target_compile_definitions(kiri_runtime_cuda PRIVATE KIRI_WITH_CUDA=1)
+    set_target_properties(kiri_runtime_cuda PROPERTIES
+        CUDA_SEPARABLE_COMPILATION OFF
+        OUTPUT_NAME kiri_runtime_cuda
+    )
+    message(STATUS "kiri-runtime: CUDA backend target 'kiri_runtime_cuda' enabled")
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Apple Metal Shader Compilation (`kiri_metal_kernels.metallib`)
+# ---------------------------------------------------------------------------
+if(APPLE AND KIRI_ENABLE_METAL)
+    find_program(XCRUN_EXECUTABLE xcrun)
+    if(XCRUN_EXECUTABLE)
+        execute_process(
+            COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal --version
+            RESULT_VARIABLE KIRI_METAL_CHECK_RC
+            OUTPUT_QUIET
+            ERROR_QUIET
+        )
+        if(KIRI_METAL_CHECK_RC EQUAL 0)
+            set(KIRI_METAL_SRC "${CMAKE_CURRENT_SOURCE_DIR}/core/metal/kiri_metal_kernels.metal")
+            set(KIRI_METAL_AIR "${CMAKE_CURRENT_BINARY_DIR}/kiri_metal_kernels.air")
+            set(KIRI_METAL_LIB "${CMAKE_CURRENT_BINARY_DIR}/kiri_metal_kernels.metallib")
+            add_custom_command(
+                OUTPUT "${KIRI_METAL_AIR}"
+                COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metal -O3 -c "${KIRI_METAL_SRC}" -o "${KIRI_METAL_AIR}"
+                DEPENDS "${KIRI_METAL_SRC}"
+                COMMENT "Compiling Metal kernels to AIR"
+                VERBATIM
+            )
+            add_custom_command(
+                OUTPUT "${KIRI_METAL_LIB}"
+                COMMAND ${XCRUN_EXECUTABLE} -sdk macosx metallib "${KIRI_METAL_AIR}" -o "${KIRI_METAL_LIB}"
+                DEPENDS "${KIRI_METAL_AIR}"
+                COMMENT "Linking Metal shader library kiri_metal_kernels.metallib"
+                VERBATIM
+            )
+            add_custom_target(kiri_metal_kernels ALL DEPENDS "${KIRI_METAL_LIB}")
+            message(STATUS "kiri-runtime: Metal shader compilation enabled -> ${KIRI_METAL_LIB}")
+        else()
+            message(STATUS "kiri-runtime: xcrun metal toolchain not installed; skipping Metal shader compilation")
+        endif()
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Unit Tests & Native Benchmarks
+# ---------------------------------------------------------------------------
+if(KIRI_BUILD_TESTS)
+    enable_testing()
+    if(TARGET kiri_runtime_static)
+        set(KIRI_TEST_LIB kiri_runtime_static)
+    else()
+        set(KIRI_TEST_LIB kiri_runtime)
+    endif()
+
+    add_executable(test_kiri_c_api tests/test_c_api.cpp)
+    target_link_libraries(test_kiri_c_api PRIVATE ${KIRI_TEST_LIB})
+    target_include_directories(test_kiri_c_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/core)
+    target_compile_options(test_kiri_c_api PRIVATE -O2)
+    add_test(NAME kiri_c_api COMMAND test_kiri_c_api)
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/bench_native.cpp")
+        add_executable(bench_native benchmarks/bench_native.cpp)
+        target_link_libraries(bench_native PRIVATE ${KIRI_TEST_LIB})
+        target_include_directories(bench_native PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/core)
+        target_compile_options(bench_native PRIVATE ${KIRI_COMPILE_OPTS})
+    endif()
+endif()
