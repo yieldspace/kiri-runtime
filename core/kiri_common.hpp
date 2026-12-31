@@ -145,6 +145,22 @@ KIRI_EXPORT int kiri_cpu_e8_dequant_rows(
     int n_start, int chunk_n, int N, int K,
     int k_level, int group_blocks);
 
+KIRI_EXPORT int kiri_cpu_w4_dequant_rows(
+    const uint8_t* qweight_packed,
+    const void* scales, int s_dtype,
+    const void* zeros, int z_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int group_size, int symmetric);
+
+KIRI_EXPORT int kiri_cpu_w8_dequant_rows(
+    const int8_t* qweight,
+    const void* scales, int s_dtype,
+    const void* zeros, int z_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int group_size, int symmetric);
+
 KIRI_EXPORT int kiri_cpu_fwht_block(
     const void* x, const int8_t* signs, void* y,
     int M, int stride_in, int stride_out, int n_head,

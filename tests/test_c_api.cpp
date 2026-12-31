@@ -2189,6 +2189,144 @@ static void test_pad_op_dynamic_and_modes() {
     std::printf("  PASS Test I!\n");
 }
 
+static void test_v2_hal_fusion_blas3_and_generate() {
+    std::printf("[Test J] Runtime v2 HAL, Fusion (Res+RMS, SwiGLU, Horiz W4), BLAS-3 W4/W8...\n");
+    CHECK((kiri_available_backends() & (1u << KIRI_BACKEND_CPU)) != 0u, "J.0 CPU backend must be available");
+
+    // J.1: W4 & W8 dequant_rows + M>=16 BLAS-3 hybrid numerical parity
+    {
+        const int M = 24, N = 64, K = 64, gs = 32, ng = K / gs;
+        const int Kp = K / 2;
+        std::vector<float> x(static_cast<size_t>(M * K));
+        std::vector<uint8_t> w4(static_cast<size_t>(N * Kp));
+        std::vector<int8_t> w8(static_cast<size_t>(N * K));
+        std::vector<float> sc(static_cast<size_t>(N * ng));
+        std::vector<float> bias(static_cast<size_t>(N));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.13f);
+        for (size_t i = 0; i < w4.size(); ++i) w4[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        for (size_t i = 0; i < w8.size(); ++i) w8[i] = static_cast<int8_t>((static_cast<int>((i * 29u) % 127u)) - 63);
+        for (size_t i = 0; i < sc.size(); ++i) sc[i] = 0.02f + 0.01f * static_cast<float>(i % 7);
+        for (size_t i = 0; i < bias.size(); ++i) bias[i] = 0.05f * std::cos(static_cast<float>(i));
+
+        std::vector<float> y4(static_cast<size_t>(M * N), 0.f), y4_ref(static_cast<size_t>(M * N), 0.f);
+        std::vector<float> y8(static_cast<size_t>(M * N), 0.f), y8_ref(static_cast<size_t>(M * N), 0.f);
+        CHECK(kiri_cpu_w4_linear(M, N, K, x.data(), KIRI_DTYPE_F32, w4.data(), sc.data(), KIRI_DTYPE_F32,
+                                 nullptr, -1, bias.data(), KIRI_DTYPE_F32, y4.data(), gs, 1) == 0, "J.1 w4_linear M=24");
+        CHECK(kiri_cpu_w8_linear(M, N, K, x.data(), KIRI_DTYPE_F32, w8.data(), sc.data(), KIRI_DTYPE_F32,
+                                 bias.data(), KIRI_DTYPE_F32, y8.data(), gs) == 0, "J.1 w8_linear M=24");
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double a4 = bias[n], a8 = bias[n];
+                for (int k = 0; k < K; ++k) {
+                    const int gi = k / gs;
+                    const float s = sc[static_cast<size_t>(n * ng + gi)];
+                    const uint8_t byte = w4[static_cast<size_t>(n * Kp + (k >> 1))];
+                    const int q4 = static_cast<int>((k & 1) ? (byte >> 4) : (byte & 0x0Fu)) - 8;
+                    a4 += static_cast<double>(x[static_cast<size_t>(m * K + k)]) * (static_cast<double>(q4) * s);
+                    a8 += static_cast<double>(x[static_cast<size_t>(m * K + k)]) * (static_cast<double>(w8[static_cast<size_t>(n * K + k)]) * s);
+                }
+                y4_ref[static_cast<size_t>(m * N + n)] = static_cast<float>(a4);
+                y8_ref[static_cast<size_t>(m * N + n)] = static_cast<float>(a8);
+            }
+        }
+        CHECK(max_abs_diff(y4.data(), y4_ref.data(), y4.size()) < 1e-4f, "J.1 W4 BLAS-3 mismatch");
+        CHECK(max_abs_diff(y8.data(), y8_ref.data(), y8.size()) < 1e-4f, "J.1 W8 BLAS-3 mismatch");
+    }
+
+    // J.2: Load-time Fusion (Add+RMSNorm, Gate+Up horiz W4, SiLU*Mul) parity fused vs unfused
+    {
+        const int K = 32, N1 = 16, N2 = 24, gs = 32;
+        const int Kp = K / 2;
+        std::vector<uint8_t> wg(static_cast<size_t>(N1 * Kp)), wu(static_cast<size_t>(N2 * Kp));
+        std::vector<float> sg(static_cast<size_t>(N1), 0.05f), su(static_cast<size_t>(N2), 0.04f);
+        std::vector<float> rms_w(static_cast<size_t>(K), 1.0f);
+        for (size_t i = 0; i < wg.size(); ++i) wg[i] = static_cast<uint8_t>((i * 19u + 3u) & 0xFFu);
+        for (size_t i = 0; i < wu.size(); ++i) wu[i] = static_cast<uint8_t>((i * 23u + 7u) & 0xFFu);
+        for (int i = 0; i < K; ++i) rms_w[static_cast<size_t>(i)] = 0.8f + 0.02f * static_cast<float>(i);
+
+        auto st = serialize_safetensors({
+            make_st_entry("rms.w", "F32", {K}, rms_w),
+            make_st_entry("wg", "U8", {N1, Kp}, wg),
+            make_st_entry("sg", "F32", {N1, 1}, sg),
+            make_st_entry("wu", "U8", {N2, Kp}, wu),
+            make_st_entry("su", "F32", {N2, 1}, su),
+        });
+        const char* ir = R"json({
+          "format": "kiri_graph_ir",
+          "version": 1,
+          "name": "v2_fusion_test",
+          "inputs": [0, 1],
+          "outputs": [2, 8],
+          "tensors": [
+            {"id": 0, "name": "a", "dtype": "f32", "shape": [1, 1, 32]},
+            {"id": 1, "name": "b", "dtype": "f32", "shape": [1, 1, 32]},
+            {"id": 2, "name": "sum", "dtype": "f32", "shape": [1, 1, 32]},
+            {"id": 3, "name": "norm", "dtype": "f32", "shape": [1, 1, 32]},
+            {"id": 4, "name": "g", "dtype": "f32", "shape": [1, 1, 16]},
+            {"id": 5, "name": "gs", "dtype": "f32", "shape": [1, 1, 16]},
+            {"id": 6, "name": "u", "dtype": "f32", "shape": [1, 1, 16]},
+            {"id": 7, "name": "sw", "dtype": "f32", "shape": [1, 1, 16]},
+            {"id": 8, "name": "u2", "dtype": "f32", "shape": [1, 1, 24]}
+          ],
+          "ops": [
+            {"op": "add", "inputs": [0, 1], "outputs": [2], "weights": {}},
+            {"op": "rms_norm", "inputs": [2], "outputs": [3], "weights": {"weight": "rms.w"}, "attrs": {"eps": 1e-6}},
+            {"op": "w4_linear", "inputs": [3], "outputs": [4], "weights": {"qweight": "wg", "scales": "sg"}, "attrs": {"group_size": 32, "symmetric": true}},
+            {"op": "silu", "inputs": [4], "outputs": [5], "weights": {}},
+            {"op": "w4_linear", "inputs": [3], "outputs": [8], "weights": {"qweight": "wu", "scales": "su"}, "attrs": {"group_size": 32, "symmetric": true}},
+            {"op": "slice", "inputs": [8], "outputs": [6], "weights": {}, "attrs": {"axis": -1, "start": 0, "end": 16}},
+            {"op": "mul", "inputs": [5, 6], "outputs": [7], "weights": {}}
+          ]
+        })json";
+
+        KiriSessionOptions opts_off{}, opts_on{};
+        kiri_session_options_default(&opts_off);
+        opts_off.enable_fusion = 0;
+        kiri_session_options_default(&opts_on);
+        opts_on.enable_fusion = 1;
+        opts_on.enable_repack = 1;
+
+        KiriSession* s_off = kiri_session_load_memory_ex(
+            reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &opts_off);
+        KiriSession* s_on = kiri_session_load_memory_ex(
+            reinterpret_cast<const uint8_t*>(ir), std::strlen(ir), st.data(), st.size(), 1, &opts_on);
+        CHECK(s_off != nullptr && s_on != nullptr, "J.2 session load_ex failed");
+
+        KiriFusionStats fst{};
+        CHECK(kiri_session_fusion_stats(s_on, &fst) == KIRI_OK, "J.2 fusion_stats");
+        CHECK(fst.fused_residual_rms == 1 && fst.fused_horiz_linears == 1, "J.2 expected Res+RMS and horiz W4 fusion");
+        CHECK(fst.ops_after < fst.ops_before, "J.2 expected fewer active ops after fusion");
+
+        std::vector<float> a(static_cast<size_t>(K)), b(static_cast<size_t>(K));
+        for (int i = 0; i < K; ++i) { a[static_cast<size_t>(i)] = std::sin(i * 0.3f); b[static_cast<size_t>(i)] = std::cos(i * 0.2f); }
+        int64_t sh[3] = {1, 1, K};
+        CHECK(kiri_session_set_input_f32(s_off, "a", a.data(), sh, 3) == KIRI_OK, "J.2 off a");
+        CHECK(kiri_session_set_input_f32(s_off, "b", b.data(), sh, 3) == KIRI_OK, "J.2 off b");
+        CHECK(kiri_session_set_input_f32(s_on, "a", a.data(), sh, 3) == KIRI_OK, "J.2 on a");
+        CHECK(kiri_session_set_input_f32(s_on, "b", b.data(), sh, 3) == KIRI_OK, "J.2 on b");
+
+        CHECK(kiri_session_run(s_off) == KIRI_OK, "J.2 run off");
+        g_tracked_alloc_count = 0;
+        g_track_allocs = true;
+        int rc = kiri_session_run(s_on);
+        g_track_allocs = false;
+        CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "J.2 run on failed or allocated");
+
+        const float *sum0 = nullptr, *sum1 = nullptr, *u0 = nullptr, *u1 = nullptr;
+        CHECK(kiri_session_get_output_f32(s_off, "sum", &sum0, nullptr, nullptr) == KIRI_OK, "J.2 sum0");
+        CHECK(kiri_session_get_output_f32(s_on, "sum", &sum1, nullptr, nullptr) == KIRI_OK, "J.2 sum1");
+        CHECK(kiri_session_get_output_f32(s_off, "u2", &u0, nullptr, nullptr) == KIRI_OK, "J.2 u0");
+        CHECK(kiri_session_get_output_f32(s_on, "u2", &u1, nullptr, nullptr) == KIRI_OK, "J.2 u1");
+        CHECK(max_abs_diff(sum0, sum1, static_cast<size_t>(K)) < 1e-6f, "J.2 residual sum mismatch");
+        CHECK(max_abs_diff(u0, u1, static_cast<size_t>(N2)) < 1e-5f, "J.2 fused horiz linear mismatch");
+
+        kiri_session_free(s_off);
+        kiri_session_free(s_on);
+    }
+
+    std::printf("  PASS Test J!\n");
+}
+
 int main() {
     test_direct_c_abi_kernels();
     test_safetensors_loader();
@@ -2198,6 +2336,7 @@ int main() {
     test_transformer_conformer_dynamic_t_and_fp16();
     test_universal_speech_tts_vision_llm_ops();
     test_pad_op_dynamic_and_modes();
+    test_v2_hal_fusion_blas3_and_generate();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

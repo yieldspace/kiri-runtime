@@ -290,6 +290,10 @@ class BundleSession:
         graph_path: Union[str, Path],
         weights_path: Optional[Union[str, Path]] = None,
         *,
+        device: str = "auto",
+        enable_fusion: bool = True,
+        enable_repack: bool = True,
+        num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "BundleSession":
         """Load a v1 or v2 KIRI Graph IR bundle from disk with a single shared mmap."""
@@ -319,6 +323,10 @@ class BundleSession:
                     fn_json_bytes,
                     mmap_obj,
                     copy_weights=False,
+                    device=device,
+                    enable_fusion=enable_fusion,
+                    enable_repack=enable_repack,
+                    num_threads=num_threads,
                     lib_path=lib_path,
                 )
         except Exception:

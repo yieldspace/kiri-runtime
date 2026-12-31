@@ -24,6 +24,7 @@
 #include "kiri_graph_ir.hpp"
 #include "kiri_runtime.h"
 #include "kiri_safetensors.hpp"
+#include "hal/kiri_device.hpp"
 
 #include "kiri_wasm_compat.hpp"
 
@@ -695,6 +696,9 @@ enum class OpKind : uint8_t {
     Istft,
     LengthRegulate,
     KvCacheUpdate,
+    Nop,
+    FusedSwiglu,
+    FusedResidualRmsNorm,
 };
 
 struct LicmSlot {
@@ -1076,6 +1080,15 @@ struct CompiledOp {
     ActKind fused_act = ActKind::None;
     bool fused_residual = false;
     float fused_residual_alpha = 1.0f;
+
+    // Runtime Fusion v2 metadata (zero-copy reshape, dual-output residual+RMSNorm, horiz QKV/GateUp)
+    bool is_zero_copy_reshape = false;
+    uint8_t* aux_out_ptr = nullptr;
+    size_t   aux_out_tensor_idx = 0;
+    int      horiz_count = 0;
+    int      horiz_N[3] = {};
+    uint8_t* horiz_out_ptrs[3] = {};
+    size_t   horiz_out_tidx[3] = {};
 
     // Float attributes
     float f0 = 0.0f; // eps / alpha / scale / rope_theta / exponent
@@ -1520,6 +1533,10 @@ struct KiriSession {
     kiri::GraphIR graph;
     kiri::SafetensorsFile weights;
 
+    KiriSessionOptions options{};
+    KiriFusionStats fusion_stats{};
+    KiriBackendKind active_backend = KIRI_BACKEND_CPU;
+
     uint8_t* arena = nullptr;
     size_t   arena_bytes = 0;
 
@@ -1530,6 +1547,9 @@ struct KiriSession {
     // Pre-allocated chunk buffer for F16/BF16 dense weight conversion (256 * max_K)
     float*   w_chunk = nullptr;
     size_t   w_chunk_bytes = 0;
+
+    kiri::Vec<void*> owned_aligned_bufs;
+    kiri::Vec<kiri::TensorView> owned_tensor_views;
 
     kiri::Vec<kiri::CompiledOp> ops;
     kiri::Vec<kiri::LicmSlot>   licm_slots;
@@ -1557,6 +1577,9 @@ struct KiriSession {
     const char* exception_error = nullptr;
 
     ~KiriSession() {
+        for (size_t i = 0; i < owned_aligned_bufs.size(); ++i) {
+            kiri::free_aligned64(owned_aligned_bufs[i]);
+        }
         kiri::free_aligned64(arena);
         kiri::free_aligned64(scratch);
         kiri_cpu::free_scratch(kernel_scratch);
@@ -1566,6 +1589,30 @@ struct KiriSession {
 
 namespace kiri {
 namespace {
+
+inline void init_default_options(KiriSessionOptions& opts) noexcept {
+    opts.struct_size = static_cast<uint32_t>(sizeof(KiriSessionOptions));
+    opts.backend = KIRI_BACKEND_AUTO;
+    opts.device_id = 0;
+    opts.num_threads = 0;
+    opts.enable_fusion = 1;
+    opts.enable_repack = 1;
+    opts.enable_graph_capture = 1;
+    opts.kv_cache_dtype = -1;
+    opts.enable_l2_pin = 1;
+}
+
+inline KiriSessionOptions resolve_options(const KiriSessionOptions* opts) noexcept {
+    KiriSessionOptions out{};
+    init_default_options(out);
+    if (!opts) return out;
+    const size_t copy_n = opts->struct_size > 0
+        ? kiri::min_val<size_t>(opts->struct_size, sizeof(KiriSessionOptions))
+        : sizeof(KiriSessionOptions);
+    kiri::mem_copy(&out, opts, copy_n);
+    out.struct_size = static_cast<uint32_t>(sizeof(KiriSessionOptions));
+    return out;
+}
 
 // =========================================================================
 // Zero-Alloc Runtime Shape Propagation (Dynamic Symbolic Dimensions)
@@ -1609,6 +1656,7 @@ bool sdpa_mask_layout(KiriSession& sess, CompiledOp& op) {
 
 bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
     CompiledOp& cop = sess.ops[oi];
+    if (cop.kind == OpKind::Nop) return true;
     const RuntimeShape& s0 = sess.runtime_shapes[cop.in_tensor_idx[0]];
     const size_t out_idx = cop.out_tensor_idx;
     const TensorDesc& out_td = sess.graph.tensors[out_idx];
@@ -1619,6 +1667,20 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
     }
 
     switch (cop.kind) {
+        case OpKind::Nop:
+            return true;
+        case OpKind::FusedSwiglu: {
+            if (s0.ndim != sess.runtime_shapes[cop.in_tensor_idx[1]].ndim) return false;
+            sout = s0;
+            break;
+        }
+        case OpKind::FusedResidualRmsNorm: {
+            if (s0.ndim < 1 || s0.dims[s0.ndim - 1] != cop.K) return false;
+            sess.runtime_shapes[cop.aux_out_tensor_idx] = s0;
+            sout = s0;
+            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
+            break;
+        }
         case OpKind::Linear:
         case OpKind::E8Linear:
         case OpKind::W4Linear:
@@ -1627,9 +1689,24 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
         case OpKind::AffineBypassFfn:
         case OpKind::LicmLinear: {
             if (s0.ndim < 1 || s0.dims[s0.ndim - 1] != cop.K) return false;
+            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
+            if (cop.horiz_count > 0) {
+                for (int k = 0; k < cop.horiz_count; ++k) {
+                    const size_t htid = cop.horiz_out_tidx[k];
+                    RuntimeShape& hs = sess.runtime_shapes[htid];
+                    hs = s0;
+                    hs.dims[hs.ndim - 1] = cop.horiz_N[k];
+                    const TensorDesc& htd = sess.graph.tensors[htid];
+                    if (hs.numel() <= 0 || hs.numel() > htd.numel()) {
+                        error = "Horizontal fused linear output exceeds max shape";
+                        return false;
+                    }
+                }
+                cop.out_numel = static_cast<size_t>(cop.M) * static_cast<size_t>(cop.N);
+                return true;
+            }
             sout = s0;
             sout.dims[sout.ndim - 1] = cop.N;
-            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
             break;
         }
         case OpKind::SharedFwht:
@@ -2515,6 +2592,8 @@ bool parse_fused_epilogue(
     return true;
 }
 
+#include "graph/kiri_runtime_fusion.hpp"
+
 bool compile_session(KiriSession& sess, kiri::Str& err) {
     const GraphIR& g = sess.graph;
 
@@ -2831,6 +2910,9 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             }
             reserve_quant(cop.M, cop.N, cop.K, ng, w4 && gemv_split(cop.M), !cop.flag0,
                           cop.in_dtypes[0] != KIRI_DTYPE_F32, cop.w3 != nullptr);
+            if (cop.M >= 16) {
+                plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, cop.N)) * cop.K);
+            }
             if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "shared_fwht") {
@@ -4043,6 +4125,28 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
     }
 
+    if (sess.options.enable_fusion != 0) {
+        size_t fused_scratch = static_cast<size_t>(max_scratch_bytes);
+        if (!apply_runtime_fusion(sess, fused_scratch, err)) {
+            return false;
+        }
+        max_scratch_bytes = static_cast<uint64_t>(fused_scratch);
+        for (const auto& op : sess.ops) {
+            if ((op.kind == OpKind::W4Linear || op.kind == OpKind::W8Linear) && op.horiz_count > 0) {
+                if (op.M >= 16) {
+                    plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, op.N)) * op.K);
+                }
+                const int ng_h = group_count(op.K, op.group_size);
+                reserve_quant(op.M, op.N, op.K, ng_h, (op.kind == OpKind::W4Linear) && gemv_split(op.M),
+                              !op.flag0, op.in_dtypes[0] != KIRI_DTYPE_F32, op.w3 != nullptr);
+            }
+        }
+    } else {
+        sess.fusion_stats = {};
+        sess.fusion_stats.ops_before = static_cast<uint32_t>(sess.ops.size());
+        sess.fusion_stats.ops_after = static_cast<uint32_t>(sess.ops.size());
+    }
+
     if (sess.has_dynamic_dims) sess.shapes_dirty = true;
     if (max_scratch_bytes > max_buffer_bytes() - KIRI_ARENA_ALIGN ||
         max_dense_chunk_k > (max_buffer_bytes() - KIRI_ARENA_ALIGN) / sizeof(float) / KIRI_DENSE_CHUNK_N) {
@@ -4051,6 +4155,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
     sess.arena = static_cast<uint8_t*>(alloc_aligned64(sess.arena_bytes));
     if (!sess.arena) { err = "Failed to allocate static arena"; return false; }
     for (auto& op : sess.ops) {
+        if (op.kind == OpKind::Nop) continue;
         for (int i = 0; i < op.num_inputs; ++i) {
             const size_t idx = op.in_tensor_idx[i];
             op.in_ptrs[i] = sess.arena + static_cast<size_t>(g.tensors[idx].arena_offset);
@@ -4064,6 +4169,12 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             }
         }
         op.out_ptr = sess.arena + static_cast<size_t>(g.tensors[op.out_tensor_idx].arena_offset);
+        if (op.kind == OpKind::FusedResidualRmsNorm) {
+            op.aux_out_ptr = sess.arena + static_cast<size_t>(g.tensors[op.aux_out_tensor_idx].arena_offset);
+        }
+        for (int k = 0; k < op.horiz_count; ++k) {
+            op.horiz_out_ptrs[k] = sess.arena + static_cast<size_t>(g.tensors[op.horiz_out_tidx[k]].arena_offset);
+        }
     }
     for (auto& slot : sess.licm_slots) {
         slot.x_copy = static_cast<uint8_t*>(alloc_aligned64(slot.max_x_bytes));
@@ -4074,6 +4185,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         slot.data = static_cast<uint8_t*>(alloc_aligned64(slot.capacity_bytes));
         if (!slot.data) { err = "Failed to allocate KV cache"; return false; }
     }
+
     sess.scratch_bytes = align_up(static_cast<size_t>(max_scratch_bytes));
     if (sess.scratch_bytes > 0) {
         sess.scratch = static_cast<float*>(alloc_aligned64(sess.scratch_bytes));
@@ -4308,11 +4420,117 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
             return KIRI_OK;
         }
 
+        case OpKind::Nop:
+            return KIRI_OK;
+
+        case OpKind::FusedSwiglu: {
+            const size_t n = op.out_numel;
+            const KiriDType dt = op.out_dtype;
+            auto run = [&](int s, int e) {
+                if (dt == KIRI_DTYPE_F32) {
+                    const float* g = reinterpret_cast<const float*>(op.in_ptrs[0]);
+                    const float* u = reinterpret_cast<const float*>(op.in_ptrs[1]);
+                    float* y = reinterpret_cast<float*>(op.out_ptr);
+                    for (int i = s; i < e; ++i) {
+                        const float gv = g[i];
+                        y[i] = (gv / (1.0f + kiri::math::exp(-gv))) * u[i];
+                    }
+                } else {
+                    for (int i = s; i < e; ++i) {
+                        const float gv = read_act_f32(op.in_ptrs[0], dt, static_cast<size_t>(i));
+                        const float uv = read_act_f32(op.in_ptrs[1], dt, static_cast<size_t>(i));
+                        write_act_f32(op.out_ptr, dt, static_cast<size_t>(i),
+                                      (gv / (1.0f + kiri::math::exp(-gv))) * uv);
+                    }
+                }
+            };
+            if (n >= 16384 && n <= static_cast<size_t>(kiri::max_int())) {
+                kiri_parallel_for(static_cast<int>(n), 4096, run);
+            } else {
+                run(0, static_cast<int>(n));
+            }
+            return KIRI_OK;
+        }
+
+        case OpKind::FusedResidualRmsNorm: {
+            const int D = op.K;
+            const double inv_d = 1.0 / static_cast<double>(D);
+            const float eps = op.f0;
+            const KiriDType dt = op.out_dtype;
+            auto run_rows = [&](int m0, int m1) {
+                if (dt == KIRI_DTYPE_F32) {
+                    const float* a = reinterpret_cast<const float*>(op.in_ptrs[0]);
+                    const float* b = reinterpret_cast<const float*>(op.in_ptrs[1]);
+                    float* sum_out = reinterpret_cast<float*>(op.aux_out_ptr);
+                    float* y = reinterpret_cast<float*>(op.out_ptr);
+                    for (int m = m0; m < m1; ++m) {
+                        const size_t off = static_cast<size_t>(m) * static_cast<size_t>(D);
+                        const float* am = a + off;
+                        const float* bm = b + off;
+                        float* sm = sum_out + off;
+                        float* ym = y + off;
+                        double sq = 0.0;
+                        for (int i = 0; i < D; ++i) {
+                            const float s = am[i] + bm[i];
+                            sm[i] = s;
+                            sq += static_cast<double>(s) * static_cast<double>(s);
+                        }
+                        const float inv_rms = 1.0f / kiri::math::sqrt(static_cast<float>(sq * inv_d) + eps);
+                        if (op.w0 && op.w0->dtype == KIRI_DTYPE_F32) {
+                            const float* w = reinterpret_cast<const float*>(op.w0->ptr);
+                            int i = 0;
+#if KIRI_EXEC_NEON
+                            const float32x4_t vir = vdupq_n_f32(inv_rms);
+                            for (; i + 4 <= D; i += 4) {
+                                vst1q_f32(ym + i, vmulq_f32(vmulq_f32(vld1q_f32(sm + i), vir), vld1q_f32(w + i)));
+                            }
+#elif KIRI_EXEC_AVX2
+                            const __m256 vir = _mm256_set1_ps(inv_rms);
+                            for (; i + 8 <= D; i += 8) {
+                                _mm256_storeu_ps(ym + i, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(sm + i), vir), _mm256_loadu_ps(w + i)));
+                            }
+#endif
+                            for (; i < D; ++i) ym[i] = sm[i] * inv_rms * w[i];
+                        } else {
+                            for (int i = 0; i < D; ++i) {
+                                float v = sm[i] * inv_rms;
+                                if (op.w0) v *= read_weight_f32(op.w0->ptr, op.w0->dtype, static_cast<size_t>(i));
+                                ym[i] = v;
+                            }
+                        }
+                    }
+                } else {
+                    for (int m = m0; m < m1; ++m) {
+                        const size_t base = static_cast<size_t>(m) * static_cast<size_t>(D);
+                        double sq = 0.0;
+                        for (int i = 0; i < D; ++i) {
+                            const float s = read_act_f32(op.in_ptrs[0], dt, base + i) + read_act_f32(op.in_ptrs[1], dt, base + i);
+                            write_act_f32(op.aux_out_ptr, dt, base + i, s);
+                            sq += static_cast<double>(s) * static_cast<double>(s);
+                        }
+                        const float inv_rms = 1.0f / kiri::math::sqrt(static_cast<float>(sq * inv_d) + eps);
+                        for (int i = 0; i < D; ++i) {
+                            float v = read_act_f32(op.aux_out_ptr, dt, base + i) * inv_rms;
+                            if (op.w0) v *= read_weight_f32(op.w0->ptr, op.w0->dtype, static_cast<size_t>(i));
+                            write_act_f32(op.out_ptr, dt, base + i, v);
+                        }
+                    }
+                }
+            };
+            if (op.M >= 8 && static_cast<size_t>(op.M) * D >= 4096) {
+                kiri_parallel_for(op.M, 4, run_rows);
+            } else {
+                run_rows(0, op.M);
+            }
+            return KIRI_OK;
+        }
+
         case OpKind::W4Linear: {
             const void* z_ptr = op.w2 ? op.w2->ptr : nullptr;
             int z_dtype = op.w2 ? static_cast<int>(op.w2->dtype) : KIRI_DT_NONE;
             const void* b_ptr = op.w3 ? op.w3->ptr : nullptr;
             int b_dtype = op.w3 ? static_cast<int>(op.w3->dtype) : KIRI_DT_NONE;
+            uint8_t* dst_ptr = (op.horiz_count > 0) ? reinterpret_cast<uint8_t*>(sess.scratch) : op.out_ptr;
             int rc = kiri_cpu_w4_linear(
                 op.M, op.N, op.K,
                 op.in_ptrs[0], static_cast<int>(op.in_dtypes[0]),
@@ -4320,15 +4538,37 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 op.w1->ptr, static_cast<int>(op.w1->dtype),
                 z_ptr, z_dtype,
                 b_ptr, b_dtype,
-                op.out_ptr,
+                dst_ptr,
                 op.group_size, op.flag0 ? 1 : 0
             );
             if (rc != 0) return rc;
+            if (op.horiz_count > 0) {
+                const size_t elem_sz = dtype_nbytes(op.out_dtype);
+                const size_t row_bytes = static_cast<size_t>(op.N) * elem_sz;
+                size_t col_off = 0;
+                for (int k = 0; k < op.horiz_count; ++k) {
+                    const size_t chunk = static_cast<size_t>(op.horiz_N[k]) * elem_sz;
+                    if (op.M == 1) {
+                        kiri::mem_copy(op.horiz_out_ptrs[k], dst_ptr + col_off, chunk);
+                    } else {
+                        for (int m = 0; m < op.M; ++m) {
+                            kiri::mem_copy(
+                                op.horiz_out_ptrs[k] + static_cast<size_t>(m) * chunk,
+                                dst_ptr + static_cast<size_t>(m) * row_bytes + col_off,
+                                chunk
+                            );
+                        }
+                    }
+                    col_off += chunk;
+                }
+                return KIRI_OK;
+            }
             apply_fused_epilogue(op);
             return KIRI_OK;
         }
 
         case OpKind::W8Linear: {
+            uint8_t* dst_ptr = (op.horiz_count > 0) ? reinterpret_cast<uint8_t*>(sess.scratch) : op.out_ptr;
             int rc = kiri_cpu_w8_linear_ex(
                 op.M, op.N, op.K,
                 op.in_ptrs[0], static_cast<int>(op.in_dtypes[0]),
@@ -4336,9 +4576,30 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 op.w1->ptr, static_cast<int>(op.w1->dtype),
                 op.w2 ? op.w2->ptr : nullptr, op.w2 ? static_cast<int>(op.w2->dtype) : KIRI_DT_NONE,
                 op.w3 ? op.w3->ptr : nullptr, op.w3 ? static_cast<int>(op.w3->dtype) : KIRI_DT_NONE,
-                op.out_ptr, op.group_size, op.flag0 ? 1 : 0
+                dst_ptr, op.group_size, op.flag0 ? 1 : 0
             );
             if (rc != 0) return rc;
+            if (op.horiz_count > 0) {
+                const size_t elem_sz = dtype_nbytes(op.out_dtype);
+                const size_t row_bytes = static_cast<size_t>(op.N) * elem_sz;
+                size_t col_off = 0;
+                for (int k = 0; k < op.horiz_count; ++k) {
+                    const size_t chunk = static_cast<size_t>(op.horiz_N[k]) * elem_sz;
+                    if (op.M == 1) {
+                        kiri::mem_copy(op.horiz_out_ptrs[k], dst_ptr + col_off, chunk);
+                    } else {
+                        for (int m = 0; m < op.M; ++m) {
+                            kiri::mem_copy(
+                                op.horiz_out_ptrs[k] + static_cast<size_t>(m) * chunk,
+                                dst_ptr + static_cast<size_t>(m) * row_bytes + col_off,
+                                chunk
+                            );
+                        }
+                    }
+                    col_off += chunk;
+                }
+                return KIRI_OK;
+            }
             apply_fused_epilogue(op);
             return KIRI_OK;
         }
@@ -5539,7 +5800,7 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
         }
 
         case OpKind::Reshape: {
-            if (op.out_ptr != op.in_ptrs[0]) {
+            if (!op.is_zero_copy_reshape && op.out_ptr != op.in_ptrs[0]) {
                 kiri::mem_copy(op.out_ptr, op.in_ptrs[0], op.out_numel * dtype_nbytes(op.out_dtype));
             }
             return KIRI_OK;
@@ -6866,11 +7127,39 @@ KIRI_RT_API int kiri_runtime_abi_version(void) {
 KIRI_RT_API KiriSession* kiri_session_load(
     const char* graph_json_path,
     const char* weights_safetensors_path
+) {
+    return kiri_session_load_ex(graph_json_path, weights_safetensors_path, nullptr);
+}
+
+KIRI_RT_API void kiri_session_options_default(KiriSessionOptions* opts) {
+    if (!opts) return;
+    kiri::init_default_options(*opts);
+}
+
+KIRI_RT_API uint32_t kiri_available_backends(void) {
+    return kiri::hal::available_backends_mask();
+}
+
+KIRI_RT_API KiriBackendKind kiri_session_backend(const KiriSession* sess) {
+    return sess ? sess->active_backend : KIRI_BACKEND_CPU;
+}
+
+KIRI_RT_API int kiri_session_fusion_stats(const KiriSession* sess, KiriFusionStats* out_stats) {
+    if (!sess || !out_stats) return KIRI_ERR_INVALID_ARG;
+    *out_stats = sess->fusion_stats;
+    return KIRI_OK;
+}
+
+KIRI_RT_API KiriSession* kiri_session_load_ex(
+    const char* graph_json_path,
+    const char* weights_safetensors_path,
+    const KiriSessionOptions* opts
 ) KIRI_ABI_TRY {
 #if defined(__wasm__)
     (void)graph_json_path;
     (void)weights_safetensors_path;
-    kiri::set_load_error("kiri_session_load: file I/O unavailable on WASM; use kiri_session_load_memory");
+    (void)opts;
+    kiri::set_load_error("kiri_session_load_ex: file I/O unavailable on WASM; use kiri_session_load_memory_ex");
     return nullptr;
 #else
     if (!graph_json_path || !weights_safetensors_path) {
@@ -6899,6 +7188,11 @@ KIRI_RT_API KiriSession* kiri_session_load(
     }
 
     kiri::SessionGuard sess(new KiriSession());
+    sess.ptr->options = kiri::resolve_options(opts);
+    sess.ptr->active_backend = kiri::hal::select_backend(sess.ptr->options.backend);
+    if (sess.ptr->options.num_threads > 0) {
+        kiri_cpu_set_num_threads(sess.ptr->options.num_threads);
+    }
     kiri::Str err;
     if (!kiri::parse_graph_ir(json_str, sess.ptr->graph, err)) {
         kiri::set_load_error(err.c_str());
@@ -6923,6 +7217,17 @@ KIRI_RT_API KiriSession* kiri_session_load_memory(
     const uint8_t* weights_buf,
     size_t weights_len,
     int copy_weights
+) {
+    return kiri_session_load_memory_ex(graph_json, graph_json_len, weights_buf, weights_len, copy_weights, nullptr);
+}
+
+KIRI_RT_API KiriSession* kiri_session_load_memory_ex(
+    const uint8_t* graph_json,
+    size_t graph_json_len,
+    const uint8_t* weights_buf,
+    size_t weights_len,
+    int copy_weights,
+    const KiriSessionOptions* opts
 ) KIRI_ABI_TRY {
     if (!graph_json || graph_json_len == 0 || !weights_buf || weights_len < 8) {
         kiri::set_load_error("kiri_session_load_memory: invalid buffer arguments");
@@ -6930,6 +7235,11 @@ KIRI_RT_API KiriSession* kiri_session_load_memory(
     }
 
     kiri::SessionGuard sess(new KiriSession());
+    sess.ptr->options = kiri::resolve_options(opts);
+    sess.ptr->active_backend = kiri::hal::select_backend(sess.ptr->options.backend);
+    if (sess.ptr->options.num_threads > 0) {
+        kiri_cpu_set_num_threads(sess.ptr->options.num_threads);
+    }
     kiri::Str err;
     kiri::StrView json_sv(reinterpret_cast<const char*>(graph_json), graph_json_len);
     if (!kiri::parse_graph_ir(json_sv, sess.ptr->graph, err)) {
@@ -7277,6 +7587,115 @@ KIRI_RT_API int kiri_session_get_output_u8(
     if (rc == KIRI_OK) *out_ptr = reinterpret_cast<const uint8_t*>(data);
     return rc;
 }
+
+KIRI_RT_API int kiri_session_generate_greedy(
+    KiriSession* sess,
+    const char* token_input,
+    const char* pos_input,
+    const char* logits_output,
+    const int64_t* prompt_ids,
+    int prompt_len,
+    const int64_t* stop_ids,
+    int num_stop_ids,
+    int max_new_tokens,
+    int64_t* out_tokens,
+    int* out_num_tokens
+) KIRI_ABI_TRY {
+    if (!sess || !token_input || !logits_output || !prompt_ids || prompt_len <= 0 ||
+        !out_tokens || !out_num_tokens || max_new_tokens < 0) {
+        return KIRI_ERR_INVALID_ARG;
+    }
+    *out_num_tokens = 0;
+    auto tit = sess->input_name_to_idx.find(token_input);
+    auto oit = sess->output_name_to_idx.find(logits_output);
+    if (tit == sess->input_name_to_idx.end() || oit == sess->output_name_to_idx.end()) {
+        return KIRI_ERR_NOT_FOUND;
+    }
+    const size_t tok_ndim = sess->graph.tensors[tit->second].max_shape.size();
+    int64_t tok_shape[KIRI_MAX_RANK] = {};
+    for (size_t d = 0; d < tok_ndim && d < KIRI_MAX_RANK; ++d) tok_shape[d] = 1;
+
+    int64_t pos_shape[KIRI_MAX_RANK] = {};
+    int pos_ndim = 0;
+    if (pos_input && pos_input[0] != '\0') {
+        auto pit = sess->input_name_to_idx.find(pos_input);
+        if (pit == sess->input_name_to_idx.end()) return KIRI_ERR_NOT_FOUND;
+        pos_ndim = static_cast<int>(sess->graph.tensors[pit->second].max_shape.size());
+        for (int d = 0; d < pos_ndim && d < KIRI_MAX_RANK; ++d) pos_shape[d] = 1;
+    }
+
+    const kiri::TensorDesc& out_td = sess->graph.tensors[oit->second];
+    const size_t vocab = out_td.max_shape.empty() ? 1 : static_cast<size_t>(out_td.max_shape.back());
+    const uint8_t* logits_ptr = sess->arena + static_cast<size_t>(out_td.arena_offset);
+
+    auto argmax_last = [&]() -> int64_t {
+        const size_t out_nel = static_cast<size_t>(sess->runtime_shapes[oit->second].numel());
+        const size_t base = (out_nel >= vocab) ? (out_nel - vocab) : 0;
+        int64_t best_i = 0;
+        float best_v = kiri::read_act_f32(logits_ptr, out_td.dtype, base);
+        if (out_td.dtype == KIRI_DTYPE_F32) {
+            const float* lp = reinterpret_cast<const float*>(logits_ptr) + base;
+            for (size_t i = 1; i < vocab; ++i) {
+                if (lp[i] > best_v) {
+                    best_v = lp[i];
+                    best_i = static_cast<int64_t>(i);
+                }
+            }
+        } else {
+            for (size_t i = 1; i < vocab; ++i) {
+                const float v = kiri::read_act_f32(logits_ptr, out_td.dtype, base + i);
+                if (v > best_v) {
+                    best_v = v;
+                    best_i = static_cast<int64_t>(i);
+                }
+            }
+        }
+        return best_i;
+    };
+
+    auto is_stop = [&](int64_t tok) -> bool {
+        for (int s = 0; s < num_stop_ids; ++s) {
+            if (stop_ids[s] == tok) return true;
+        }
+        return false;
+    };
+
+    // Prefill prompt tokens (1 token at a time using existing single-token decode graph)
+    int rc = KIRI_OK;
+    for (int i = 0; i < prompt_len; ++i) {
+        int64_t tid = prompt_ids[i];
+        rc = kiri_session_set_input_i64(sess, token_input, &tid, tok_shape, static_cast<int>(tok_ndim));
+        if (rc != KIRI_OK) return rc;
+        if (pos_input && pos_input[0] != '\0') {
+            int64_t pval = static_cast<int64_t>(i);
+            rc = kiri_session_set_input_i64(sess, pos_input, &pval, pos_shape, pos_ndim);
+            if (rc != KIRI_OK) return rc;
+        }
+        rc = kiri_session_run(sess);
+        if (rc != KIRI_OK) return rc;
+    }
+
+    int produced = 0;
+    int64_t cur_pos = static_cast<int64_t>(prompt_len);
+    for (int step = 0; step < max_new_tokens; ++step) {
+        int64_t next_tok = argmax_last();
+        out_tokens[produced++] = next_tok;
+        if (is_stop(next_tok)) break;
+        if (step + 1 >= max_new_tokens) break;
+
+        rc = kiri_session_set_input_i64(sess, token_input, &next_tok, tok_shape, static_cast<int>(tok_ndim));
+        if (rc != KIRI_OK) return rc;
+        if (pos_input && pos_input[0] != '\0') {
+            rc = kiri_session_set_input_i64(sess, pos_input, &cur_pos, pos_shape, pos_ndim);
+            if (rc != KIRI_OK) return rc;
+        }
+        rc = kiri_session_run(sess);
+        if (rc != KIRI_OK) return rc;
+        cur_pos++;
+    }
+    *out_num_tokens = produced;
+    return KIRI_OK;
+} KIRI_CATCH_SESSION
 
 KIRI_RT_API const char* kiri_session_last_error(const KiriSession* sess) {
     if (!sess) return kiri::g_last_load_error;

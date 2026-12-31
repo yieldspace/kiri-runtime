@@ -135,6 +135,24 @@ KIRI_RT_API int kiri_cpu_e8_dequant_rows(
     int k_level, int group_blocks
 );
 
+KIRI_RT_API int kiri_cpu_w4_dequant_rows(
+    const uint8_t* qweight_packed,
+    const void* scales, int s_dtype,
+    const void* zeros, int z_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int group_size, int symmetric
+);
+
+KIRI_RT_API int kiri_cpu_w8_dequant_rows(
+    const int8_t* qweight,
+    const void* scales, int s_dtype,
+    const void* zeros, int z_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int group_size, int symmetric
+);
+
 KIRI_RT_API int kiri_cpu_fwht_block(
     const void* x, const int8_t* signs, void* y,
     int M, int stride_in, int stride_out, int n_head,
@@ -343,6 +361,80 @@ KIRI_RT_API int kiri_session_get_output_u8(
 );
 
 KIRI_RT_API const char* kiri_session_last_error(const KiriSession* sess);
+
+/* =========================================================================
+ * 4. Runtime v2 Extensions: Unified Backend HAL, Options, Fusion & Generate
+ * ========================================================================= */
+
+typedef enum KiriBackendKind {
+    KIRI_BACKEND_AUTO   = 0,
+    KIRI_BACKEND_CPU    = 1,
+    KIRI_BACKEND_CUDA   = 2,
+    KIRI_BACKEND_METAL  = 3,
+    KIRI_BACKEND_WEBGPU = 4
+} KiriBackendKind;
+
+typedef struct KiriSessionOptions {
+    uint32_t        struct_size;
+    KiriBackendKind backend;
+    int32_t         device_id;
+    int32_t         num_threads;          /* 0 = auto */
+    int32_t         enable_fusion;        /* 1 = enable load-time graph fusion */
+    int32_t         enable_repack;        /* 1 = enable backend weight repacking */
+    int32_t         enable_graph_capture; /* 1 = CUDA Graph / single Metal cmdbuf */
+    int32_t         kv_cache_dtype;       /* -1 = preserve graph dtype */
+    int32_t         enable_l2_pin;        /* 1 = hint L2 residency on GPU */
+} KiriSessionOptions;
+
+typedef struct KiriFusionStats {
+    uint32_t ops_before;
+    uint32_t ops_after;
+    uint32_t zero_copy_reshapes;
+    uint32_t fused_residual_rms;
+    uint32_t fused_swiglu;
+    uint32_t fused_horiz_linears;
+    size_t   repacked_bytes;
+} KiriFusionStats;
+
+KIRI_RT_API void kiri_session_options_default(KiriSessionOptions* opts);
+/* Bitmask indexed by (1u << KiriBackendKind). */
+KIRI_RT_API uint32_t kiri_available_backends(void);
+KIRI_RT_API KiriBackendKind kiri_session_backend(const KiriSession* sess);
+
+KIRI_RT_API KiriSession* kiri_session_load_ex(
+    const char* graph_json_path,
+    const char* weights_safetensors_path,
+    const KiriSessionOptions* opts
+);
+
+KIRI_RT_API KiriSession* kiri_session_load_memory_ex(
+    const uint8_t* graph_json,
+    size_t graph_json_len,
+    const uint8_t* weights_buf,
+    size_t weights_len,
+    int copy_weights,
+    const KiriSessionOptions* opts
+);
+
+KIRI_RT_API int kiri_session_fusion_stats(
+    const KiriSession* sess,
+    KiriFusionStats* out_stats
+);
+
+/* Host-zero-copy greedy autoregressive loop using the precompiled session. */
+KIRI_RT_API int kiri_session_generate_greedy(
+    KiriSession* sess,
+    const char* token_input,
+    const char* pos_input,
+    const char* logits_output,
+    const int64_t* prompt_ids,
+    int prompt_len,
+    const int64_t* stop_ids,
+    int num_stop_ids,
+    int max_new_tokens,
+    int64_t* out_tokens,
+    int* out_num_tokens
+);
 
 #ifdef __cplusplus
 } /* extern "C" */

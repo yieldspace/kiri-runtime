@@ -16,6 +16,9 @@ from kiri_runtime.kernels._build import find_native_runtime_lib
 KIRI_MAX_RANK = 8
 KIRI_OK = 0
 
+_BACKEND_NAME_TO_ID = {"auto": 0, "cpu": 1, "cuda": 2, "metal": 3, "webgpu": 4}
+_BACKEND_ID_TO_NAME = {v: k for k, v in _BACKEND_NAME_TO_ID.items()}
+
 
 class _KiriArenaStats(ctypes.Structure):
     _fields_ = [
@@ -26,6 +29,32 @@ class _KiriArenaStats(ctypes.Structure):
         ("num_tensors", ctypes.c_uint32),
         ("num_slots", ctypes.c_uint32),
         ("run_alloc_count", ctypes.c_uint64),
+    ]
+
+
+class _KiriSessionOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("backend", ctypes.c_int),
+        ("device_id", ctypes.c_int32),
+        ("num_threads", ctypes.c_int32),
+        ("enable_fusion", ctypes.c_int32),
+        ("enable_repack", ctypes.c_int32),
+        ("enable_graph_capture", ctypes.c_int32),
+        ("kv_cache_dtype", ctypes.c_int32),
+        ("enable_l2_pin", ctypes.c_int32),
+    ]
+
+
+class _KiriFusionStats(ctypes.Structure):
+    _fields_ = [
+        ("ops_before", ctypes.c_uint32),
+        ("ops_after", ctypes.c_uint32),
+        ("zero_copy_reshapes", ctypes.c_uint32),
+        ("fused_residual_rms", ctypes.c_uint32),
+        ("fused_swiglu", ctypes.c_uint32),
+        ("fused_horiz_linears", ctypes.c_uint32),
+        ("repacked_bytes", ctypes.c_size_t),
     ]
 
 
@@ -118,8 +147,63 @@ def _load_native_lib(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL
     lib.kiri_session_last_error.argtypes = [ctypes.c_void_p]
     lib.kiri_session_last_error.restype = ctypes.c_char_p
 
+    # Runtime v2 extensions (optional for older prebuilt libraries)
+    if hasattr(lib, "kiri_session_options_default"):
+        lib.kiri_session_options_default.argtypes = [ctypes.POINTER(_KiriSessionOptions)]
+        lib.kiri_session_options_default.restype = None
+    if hasattr(lib, "kiri_available_backends"):
+        lib.kiri_available_backends.argtypes = []
+        lib.kiri_available_backends.restype = ctypes.c_uint32
+    if hasattr(lib, "kiri_session_backend"):
+        lib.kiri_session_backend.argtypes = [ctypes.c_void_p]
+        lib.kiri_session_backend.restype = ctypes.c_int
+    if hasattr(lib, "kiri_session_load_ex"):
+        lib.kiri_session_load_ex.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_KiriSessionOptions)]
+        lib.kiri_session_load_ex.restype = ctypes.c_void_p
+    if hasattr(lib, "kiri_session_load_memory_ex"):
+        lib.kiri_session_load_memory_ex.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_int, ctypes.POINTER(_KiriSessionOptions),
+        ]
+        lib.kiri_session_load_memory_ex.restype = ctypes.c_void_p
+    if hasattr(lib, "kiri_session_fusion_stats"):
+        lib.kiri_session_fusion_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(_KiriFusionStats)]
+        lib.kiri_session_fusion_stats.restype = ctypes.c_int
+    if hasattr(lib, "kiri_session_generate_greedy"):
+        lib.kiri_session_generate_greedy.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.kiri_session_generate_greedy.restype = ctypes.c_int
+
     _BOUND_LIBS[key] = lib
     return lib
+
+
+def _build_session_options(
+    lib: ctypes.CDLL,
+    *,
+    device: str = "auto",
+    enable_fusion: bool = True,
+    enable_repack: bool = True,
+    num_threads: int = 0,
+) -> Optional[_KiriSessionOptions]:
+    if not hasattr(lib, "kiri_session_options_default"):
+        return None
+    opts = _KiriSessionOptions()
+    lib.kiri_session_options_default(ctypes.byref(opts))
+    dev_key = str(device or "auto").lower()
+    if dev_key not in _BACKEND_NAME_TO_ID:
+        raise ValueError(f"Unsupported device={device!r}; expected one of {tuple(_BACKEND_NAME_TO_ID)}")
+    opts.backend = _BACKEND_NAME_TO_ID[dev_key]
+    opts.num_threads = int(num_threads)
+    opts.enable_fusion = 1 if enable_fusion else 0
+    opts.enable_repack = 1 if enable_repack else 0
+    return opts
 
 
 _DTYPE_ALIASES: Dict[str, str] = {
@@ -222,6 +306,10 @@ class NativeSession:
         graph_json: str | Path,
         weights_st: Optional[str | Path] = None,
         *,
+        device: str = "auto",
+        enable_fusion: bool = True,
+        enable_repack: bool = True,
+        num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
         """Load a KIRI Graph IR model from disk (`kiri_graph.json` + zero-copy mmap `model.safetensors`)."""
@@ -238,7 +326,13 @@ class NativeSession:
 
         lib = _load_native_lib(lib_path)
         in_dtypes, out_dtypes = _extract_io_dtypes(gp.read_bytes())
-        handle = lib.kiri_session_load(str(gp).encode("utf-8"), str(wp).encode("utf-8"))
+        opts = _build_session_options(
+            lib, device=device, enable_fusion=enable_fusion, enable_repack=enable_repack, num_threads=num_threads
+        )
+        if opts is not None and hasattr(lib, "kiri_session_load_ex"):
+            handle = lib.kiri_session_load_ex(str(gp).encode("utf-8"), str(wp).encode("utf-8"), ctypes.byref(opts))
+        else:
+            handle = lib.kiri_session_load(str(gp).encode("utf-8"), str(wp).encode("utf-8"))
         if not handle:
             raise RuntimeError(f"kiri_session_load failed for graph={gp}, weights={wp}: {_load_error(lib)}")
         return cls._adopt(lib, handle, input_dtypes=in_dtypes, output_dtypes=out_dtypes)
@@ -250,6 +344,10 @@ class NativeSession:
         weights_buf: Union[bytes, bytearray, memoryview, np.ndarray, Any],
         *,
         copy_weights: bool = False,
+        device: str = "auto",
+        enable_fusion: bool = True,
+        enable_repack: bool = True,
+        num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
         """Load a KIRI Graph IR session zero-copy from in-memory buffers (including `mmap.mmap`)."""
@@ -261,13 +359,26 @@ class NativeSession:
             w_arr = np.ascontiguousarray(weights_buf).view(np.uint8).reshape(-1)
         else:
             w_arr = np.frombuffer(weights_buf, dtype=np.uint8)
-        handle = lib.kiri_session_load_memory(
-            ctypes.c_void_p(int(g_arr.ctypes.data)) if g_arr.nbytes > 0 else None,
-            int(g_arr.nbytes),
-            ctypes.c_void_p(int(w_arr.ctypes.data)) if w_arr.nbytes > 0 else None,
-            int(w_arr.nbytes),
-            1 if copy_weights else 0,
+        opts = _build_session_options(
+            lib, device=device, enable_fusion=enable_fusion, enable_repack=enable_repack, num_threads=num_threads
         )
+        if opts is not None and hasattr(lib, "kiri_session_load_memory_ex"):
+            handle = lib.kiri_session_load_memory_ex(
+                ctypes.c_void_p(int(g_arr.ctypes.data)) if g_arr.nbytes > 0 else None,
+                int(g_arr.nbytes),
+                ctypes.c_void_p(int(w_arr.ctypes.data)) if w_arr.nbytes > 0 else None,
+                int(w_arr.nbytes),
+                1 if copy_weights else 0,
+                ctypes.byref(opts),
+            )
+        else:
+            handle = lib.kiri_session_load_memory(
+                ctypes.c_void_p(int(g_arr.ctypes.data)) if g_arr.nbytes > 0 else None,
+                int(g_arr.nbytes),
+                ctypes.c_void_p(int(w_arr.ctypes.data)) if w_arr.nbytes > 0 else None,
+                int(w_arr.nbytes),
+                1 if copy_weights else 0,
+            )
         if not handle:
             del w_arr
             del g_arr
@@ -282,6 +393,10 @@ class NativeSession:
         weights_bytes: Union[bytes, bytearray, memoryview, np.ndarray, Any],
         *,
         copy_weights: bool = True,
+        device: str = "auto",
+        enable_fusion: bool = True,
+        enable_repack: bool = True,
+        num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "NativeSession":
         """Load a KIRI Graph IR session directly from in-memory buffers."""
@@ -289,6 +404,10 @@ class NativeSession:
             graph_json_bytes,
             weights_bytes,
             copy_weights=copy_weights,
+            device=device,
+            enable_fusion=enable_fusion,
+            enable_repack=enable_repack,
+            num_threads=num_threads,
             lib_path=lib_path,
         )
 
@@ -324,6 +443,72 @@ class NativeSession:
     @property
     def output_dtypes(self) -> Dict[str, str]:
         return dict(self._output_dtypes)
+
+    @property
+    def backend(self) -> str:
+        h = self._require_handle()
+        fn = getattr(self._lib, "kiri_session_backend", None)
+        if fn is None:
+            return "cpu"
+        return _BACKEND_ID_TO_NAME.get(int(fn(h)), "cpu")
+
+    def fusion_stats(self) -> Dict[str, int]:
+        h = self._require_handle()
+        fn = getattr(self._lib, "kiri_session_fusion_stats", None)
+        if fn is None:
+            return {}
+        st = _KiriFusionStats()
+        rc = int(fn(h, ctypes.byref(st)))
+        if rc != KIRI_OK:
+            raise RuntimeError(f"kiri_session_fusion_stats failed (rc={rc})")
+        return {
+            "ops_before": int(st.ops_before),
+            "ops_after": int(st.ops_after),
+            "zero_copy_reshapes": int(st.zero_copy_reshapes),
+            "fused_residual_rms": int(st.fused_residual_rms),
+            "fused_swiglu": int(st.fused_swiglu),
+            "fused_horiz_linears": int(st.fused_horiz_linears),
+            "repacked_bytes": int(st.repacked_bytes),
+        }
+
+    @_exclusive
+    def generate_greedy(
+        self,
+        prompt_ids: List[int],
+        *,
+        token_input: str = "input_ids",
+        pos_input: Optional[str] = "pos_offset",
+        logits_output: str = "logits",
+        stop_ids: Optional[List[int]] = None,
+        max_new_tokens: int = 64,
+    ) -> List[int]:
+        h = self._require_handle()
+        fn = getattr(self._lib, "kiri_session_generate_greedy", None)
+        if fn is None:
+            raise NotImplementedError("Rebuild libkiri_runtime for kiri_session_generate_greedy support")
+        p_arr = np.ascontiguousarray(prompt_ids, dtype=np.int64)
+        s_list = list(stop_ids or ())
+        s_arr = np.ascontiguousarray(s_list, dtype=np.int64) if s_list else None
+        out_arr = np.empty((max(1, int(max_new_tokens)),), dtype=np.int64)
+        out_n = ctypes.c_int(0)
+        rc = int(
+            fn(
+                h,
+                token_input.encode("utf-8"),
+                pos_input.encode("utf-8") if pos_input else None,
+                logits_output.encode("utf-8"),
+                p_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                int(p_arr.size),
+                s_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)) if s_arr is not None else None,
+                int(len(s_list)),
+                int(max_new_tokens),
+                out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.byref(out_n),
+            )
+        )
+        if rc != KIRI_OK:
+            raise RuntimeError(f"kiri_session_generate_greedy failed (rc={rc}): {self._last_error()}")
+        return [int(x) for x in out_arr[: int(out_n.value)]]
 
     @_exclusive
     def reset_state(self) -> None:
