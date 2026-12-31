@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>KIRI Runtime — Zero-Allocation WebGPU &amp; WASM AI in Your Browser</title>
+    <meta
+      name="description"
+      content="Run Qwen3-0.6B with Thinking Mode, speech models, and KIRI-family bundles 100% locally in your browser using Core WebGPU and a 526 KB zero-import WASM engine."
+    />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark">K</div>
+          <div>
+            <h1>KIRI Runtime</h1>
+            <div class="brand-sub">Static-Arena WebGPU &amp; 526 KB Zero-Import WASM Engine</div>
+          </div>
+        </div>
+        <div class="badge-row">
+          <span id="badge-gpu" class="pill"><span class="dot"></span>Detecting GPU…</span>
+          <span id="badge-offline" class="pill">Not Cached</span>
+          <span class="pill ok"><span class="dot"></span>0 Bytes Sent</span>
+          <a
+            class="pill accent"
+            href="https://github.com/yieldspace/kiri-runtime"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GitHub ↗
+          </a>
+        </div>
+      </header>
+
+      <section class="hero">
+        <div class="hero-copy">
+          <h2>Run <span>Qwen3-0.6B</span> 100% locally in your browser.</h2>
+          <p>
+            No server. No API key. Zero runtime heap allocations. One compact KIRI bundle runs natively on
+            Core WebGPU with automatic fallback to a standalone 526 KB WebAssembly SIMD128 runtime —
+            even offline in airplane mode once cached.
+          </p>
+        </div>
+
+        <nav class="tabs" role="tablist" aria-label="Workspace Tabs">
+          <button class="tab-btn active" role="tab" aria-selected="true" data-tab="chat">
+            Qwen3-0.6B Chat
+          </button>
+          <button class="tab-btn" role="tab" aria-selected="false" data-tab="quickstart">
+            Multi-Modal &amp; SDKs
+          </button>
+        </nav>
+      </section>
+
+      <!-- TAB 1: QWEN3-0.6B LIVE BROWSER CHAT -->
+      <main id="tab-chat" class="tab-panel active">
+        <section class="hud-grid" aria-label="Live Inference Telemetry">
+          <div class="hud-card">
+            <div class="hud-label">Active Backend</div>
+            <div id="hud-backend" class="hud-value accent">—</div>
+            <div id="hud-backend-sub" class="hud-sub">WebGPU / WASM</div>
+          </div>
+          <div class="hud-card">
+            <div class="hud-label">Decode Speed</div>
+            <div id="hud-tps" class="hud-value">0.0 tok/s</div>
+            <div id="hud-ttft" class="hud-sub">TTFT: —</div>
+          </div>
+          <div class="hud-card">
+            <div class="hud-label">Static Arena</div>
+            <div id="hud-arena" class="hud-value">—</div>
+            <div id="hud-ops" class="hud-sub">0 ops compiled</div>
+          </div>
+          <div class="hud-card">
+            <div class="hud-label">Runtime Heap Allocs</div>
+            <div id="hud-allocs" class="hud-value emerald">0</div>
+            <div class="hud-sub">Zero malloc/GC in run()</div>
+          </div>
+          <div class="hud-card">
+            <div class="hud-label">Model Weights</div>
+            <div id="hud-weights" class="hud-value">—</div>
+            <div id="hud-vocab" class="hud-sub">151,936 vocab</div>
+          </div>
+          <div class="hud-card">
+            <div class="hud-label">Privacy</div>
+            <div class="hud-value emerald">0 B sent</div>
+            <div class="hud-sub">100% on-device</div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="loader-bar">
+            <input
+              id="model-url-input"
+              class="url-input"
+              type="text"
+              placeholder="Bundle base URL (contains kiri_graph.json, model.safetensors, tokenizer.json)"
+              aria-label="Model Bundle Base URL"
+            />
+            <select id="backend-select" class="select-ctrl" aria-label="Execution Backend">
+              <option value="auto" selected>Backend: Auto (WebGPU)</option>
+              <option value="webgpu">Backend: WebGPU Only</option>
+              <option value="wasm">Backend: WASM SIMD128</option>
+            </select>
+            <button id="btn-load-model" class="btn primary">Load Model</button>
+            <label class="btn" for="local-folder-input" title="Load a local exported bundle folder from disk">
+              Local Folder…
+            </label>
+            <input
+              id="local-folder-input"
+              type="file"
+              webkitdirectory
+              multiple
+              style="display: none"
+            />
+            <button id="btn-clear-cache" class="btn" title="Clear cached model weights from browser storage">
+              Clear Cache
+            </button>
+          </div>
+
+          <div id="progress-wrap" class="progress-wrap">
+            <div class="progress-meta">
+              <span id="progress-label">Ready</span>
+              <span id="progress-detail">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="controls-strip">
+            <div class="control-group">
+              <label class="toggle-label" title="Toggle Qwen3 <think> reasoning trace">
+                <input id="toggle-thinking" type="checkbox" checked />
+                <span>Thinking Mode (<code>/think</code>)</span>
+              </label>
+              <label class="slider-label">
+                <span>Temp:</span>
+                <select id="temp-select" class="select-ctrl" aria-label="Sampling Temperature">
+                  <option value="0" selected>0.0 (Greedy)</option>
+                  <option value="0.6">0.6 (Balanced)</option>
+                  <option value="0.8">0.8 (Creative)</option>
+                </select>
+              </label>
+              <label class="slider-label">
+                <span>Max tokens: <strong id="max-tokens-val">160</strong></span>
+                <input id="max-tokens-slider" type="range" min="32" max="384" step="32" value="160" />
+              </label>
+            </div>
+            <div class="control-group">
+              <button id="btn-reset-chat" class="btn">New Chat</button>
+              <button id="btn-stop-gen" class="btn danger" disabled>Stop</button>
+            </div>
+          </div>
+
+          <div class="chips-bar" aria-label="Quick Prompts">
+            <button
+              class="chip"
+              data-prompt="Which is larger: 9.11 or 9.9? Explain concisely."
+            >
+              🧠 9.11 vs 9.9?
+            </button>
+            <button
+              class="chip"
+              data-prompt="Write a concise, idiomatic Rust function that computes the dot product of two f32 slices."
+            >
+              🦀 Rust Dot Product
+            </button>
+            <button
+              class="chip"
+              data-prompt="ブラウザ上でローカルAIを動かすメリットを3つ、簡潔に教えてください。"
+            >
+              🇯🇵 日本語で質問
+            </button>
+            <button
+              class="chip"
+              data-prompt="If 5 machines take 5 minutes to make 5 widgets, how long would 100 machines take to make 100 widgets?"
+            >
+              ⚡ Logic Puzzle
+            </button>
+          </div>
+
+          <div id="chat-thread" class="chat-thread" aria-live="polite">
+            <div class="empty-state" id="chat-empty">
+              <h3>Ready to run Qwen3-0.6B locally</h3>
+              <p>
+                Click <strong>Load Model</strong> above (or select a local exported bundle folder) to load
+                <code>kiri_graph.json</code>, <code>model.safetensors</code>, and
+                <code>tokenizer.json</code> directly into your browser's WebGPU or WASM engine.
+              </p>
+            </div>
+          </div>
+
+          <form id="chat-form" class="composer">
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="Ask anything in English or Japanese… (Enter to send, Shift+Enter for newline)"
+            ></textarea>
+            <button id="btn-send" type="submit" class="btn primary" disabled>Send</button>
+          </form>
+        </section>
+      </main>
+
+      <!-- TAB 2: MULTI-MODAL & SDKS -->
+      <section id="tab-quickstart" class="tab-panel">
+        <div class="info-grid">
+          <article class="info-card">
+            <h3>Live Browser Self-Test (Zero Download)</h3>
+            <p>
+              Verify KIRI Runtime's Core WebGPU compute pipeline and 526 KB zero-import WASM engine
+              right now with a synthetic in-memory graph — no model weights required.
+            </p>
+            <button id="btn-selftest" class="btn primary">Run WebGPU &amp; WASM Self-Test</button>
+            <div id="selftest-log" class="selftest-log">Click "Run WebGPU &amp; WASM Self-Test" to verify this browser.</div>
+          </article>
+
+          <article class="info-card">
+            <h3>One Engine for LLMs, Speech ASR &amp; TTS</h3>
+            <p>
+              KIRI Runtime executes Multi-Function Graph IR v2 bundles — supporting autoregressive LLMs,
+              streaming speech recognition encoders + decoders, and neural speech synthesis with the exact
+              same C++20, Rust, Python, and Browser WebGPU/WASM core.
+            </p>
+            <pre class="code-block">import { KiriBundleSession } from "@kiri-runtime/web";
+
+const bundle = await KiriBundleSession.load(
+  "./kiri_graph.json",
+  "./model.safetensors",
+  { backend: "auto" } // WebGPU with automatic WASM fallback
+);
+
+await bundle.runPipeline(
+  { input_ids: { data: BigInt64Array.from(ids, BigInt), shape: [1, ids.length] } },
+  { maxTokens: 160, onToken: (id, stats) => console.log(id, stats.tokPerSec) }
+);</pre>
+          </article>
+
+          <article class="info-card">
+            <h3>Python (NumPy-Only or PyTorch)</h3>
+            <p>Run compiled KIRI bundles with zero PyTorch dependency at inference time.</p>
+            <pre class="code-block">pip install kiri-runtime
+
+from kiri_runtime import BundleSession
+import numpy as np
+
+with BundleSession.load("kiri_graph.json") as sess:
+    out = sess.run_pipeline(
+        {"input_ids": np.array([[151644, 872, 198]], dtype=np.int64)},
+        max_tokens=128,
+        on_token=lambda tok, info: print(tok, info["tok_per_sec"]),
+    )</pre>
+          </article>
+
+          <article class="info-card">
+            <h3>Rust &amp; C / C++20</h3>
+            <p>Embed the static-arena C ABI engine directly in native apps, CLIs, and edge devices.</p>
+            <pre class="code-block"># Rust
+cargo add kiri-runtime
+
+// C++20 / CMake
+find_package(kiri_runtime REQUIRED)
+target_link_libraries(my_app PRIVATE kiri_runtime::kiri_runtime)</pre>
+          </article>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span>Apache-2.0 Licensed · Built by Yieldspace</span>
+        <span>Core WebGPU (<code>requiredFeatures: []</code>) · 0-Import WASM32 SIMD128</span>
+      </footer>
+    </div>
+
+    <script type="module" src="./app.mjs"></script>
+  </body>
+</html>

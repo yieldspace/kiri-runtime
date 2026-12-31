@@ -2,6 +2,12 @@
 
 A lightweight, high-performance inference runtime for **KIRI-family quantized models** with bindings for **C/C++**, **Rust**, **Python**, and **Web browsers (WebGPU / WASM32+SIMD128)**.
 
+> **Live Browser Playground (GitHub Pages)**: Try **Qwen3-0.6B** (with Thinking Mode `/think` ↔ `/no_think`, live telemetry, and WebGPU ↔ WASM switching) 100% locally in your browser from [`site/`](./site/index.html) (auto-deployed via [`.github/workflows/pages.yml`](./.github/workflows/pages.yml)). To preview locally:
+> ```bash
+> python3 -m http.server 8000
+> # Open http://127.0.0.1:8000/site/
+> ```
+
 ## Features
 
 - **Model Support**: Runs any **KIRI-family quantized model** (`kiri_structure.json` / `kiri_graph.json` + `model.safetensors`), covering Transformers, autoregressive LLMs (with stateful KV-cache), speech/Conformer encoders (STFT/iSTFT, relative-position shift), TTS vocoders (variable-length frame regulation, transposed convolutions), and CNN/vision models.

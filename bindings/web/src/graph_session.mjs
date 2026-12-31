@@ -810,6 +810,8 @@ function normalizeGraph(graphInput, weightTensors) {
   const tensorMeta = new Map();
   /** @type {Map<number, string>} */
   const idToName = new Map();
+  /** @type {Map<string, number>} */
+  const usedIdByName = new Map();
 
   const parseShapeEntry = (shapeArr, symArr) => {
     let symShape = Array.isArray(symArr) ? symArr.slice() : null;
@@ -838,9 +840,20 @@ function normalizeGraph(graphInput, weightTensors) {
   const registerTensorObj = (t) => {
     if (!t || typeof t !== "object") return null;
     const hasId = typeof t.id === "number";
-    const name = t.name ? String(t.name) : hasId ? `t${t.id}` : null;
+    let name = t.name ? String(t.name) : hasId ? `t${t.id}` : null;
     if (!name) return null;
-    if (hasId) idToName.set(t.id, name);
+    if (hasId) {
+      if (idToName.has(t.id)) {
+        name = idToName.get(t.id);
+      } else {
+        const existingId = usedIdByName.get(name);
+        if (existingId !== undefined && existingId !== t.id) {
+          name = `${name}#${t.id}`;
+        }
+        idToName.set(t.id, name);
+        usedIdByName.set(name, t.id);
+      }
+    }
     const prev = tensorMeta.get(name);
     const { maxShape, symShape } = parseShapeEntry(t.shape, t.sym_shape);
     tensorMeta.set(name, {
@@ -1554,7 +1567,7 @@ fn cast_op(@builtin(global_invocation_id) gid: vec3<u32>) {
 // 6. dense_linear: p0=M, p1=N, p2=K, p3=in_wOff, p4=out_wOff, p5=has_bias, p6=in_f16, p7=accum
 @compute @workgroup_size(64)
 fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let n = wg.x;
+    let n = wg.z * 32768u + wg.x;
     let m = wg.y;
     if (n >= U.p1 || m >= U.p0) { return; }
     let K = U.p2;
@@ -4997,8 +5010,9 @@ export class KiriWebSession {
             const M = numelOf(inS) / K;
             const N = outS[outS.length - 1];
             this._writeGraphUniform(uRec, [M, N, K, in0W, dstW, bBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
-            step.gx = Math.max(1, N);
+            step.gx = Math.max(1, Math.min(N, 32768));
             step.gy = Math.max(1, M);
+            step.gz = Math.max(1, ceilDiv(N, 32768));
           },
         };
         step.update();
@@ -5440,8 +5454,9 @@ export class KiriWebSession {
               const rowBytes = (B * 4 * kLevel + 7) >> 3;
               step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
               this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes]);
-              step.gx = Math.max(1, N);
+              step.gx = Math.max(1, Math.min(N, 32768));
               step.gy = Math.max(1, M);
+              step.gz = Math.max(1, ceilDiv(N, 32768));
             },
           };
           step.update();
@@ -5479,8 +5494,15 @@ export class KiriWebSession {
               step.pipeline = rt._pipelines[useTiled ? "e8_linear_lut_tiled" : useGpuLut ? "e8_linear_lut" : "e8_linear"];
               step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
               this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, flags, rowBytes, 0]);
-              step.gx = Math.max(1, useTiled ? ceilDiv(N, 32) : N);
-              step.gy = Math.max(1, useTiled ? ceilDiv(M, 32) : ceilDiv(M, 4));
+              if (useTiled) {
+                step.gx = Math.max(1, ceilDiv(N, 32));
+                step.gy = Math.max(1, ceilDiv(M, 32));
+                step.gz = 1;
+              } else {
+                step.gx = Math.max(1, Math.min(N, 32768));
+                step.gy = Math.max(1, ceilDiv(M, 4));
+                step.gz = Math.max(1, ceilDiv(N, 32768));
+              }
             },
           };
           step.update();
@@ -5683,8 +5705,9 @@ export class KiriWebSession {
             const kPacked = (K + 1) >> 1;
             step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
             this._writeKernelUniform(uRec, [M, N, K, groupSize, sym ? 1 : 0, flags, kPacked, 0]);
-            step.gx = Math.max(1, N);
+            step.gx = Math.max(1, Math.min(N, 32768));
             step.gy = Math.max(1, ceilDiv(M, 4));
+            step.gz = Math.max(1, ceilDiv(N, 32768));
           },
         };
         step.update();
@@ -5743,8 +5766,9 @@ export class KiriWebSession {
             const groupSize = Number(a.group_size ?? K);
             step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
             this._writeKernelUniform(uRec, [M, N, K, groupSize, sym ? 1 : 0, flags, 0, 0]);
-            step.gx = Math.max(1, N);
+            step.gx = Math.max(1, Math.min(N, 32768));
             step.gy = Math.max(1, ceilDiv(M, 4));
+            step.gz = Math.max(1, ceilDiv(N, 32768));
           },
         };
         step.update();

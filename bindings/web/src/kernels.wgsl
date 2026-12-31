@@ -507,7 +507,7 @@ fn w4_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.x;
+    let n = wg_id.z * 32768u + wg_id.x;
     let m0 = wg_id.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
@@ -633,7 +633,7 @@ fn w8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.x;
+    let n = wg_id.z * 32768u + wg_id.x;
     let m0 = wg_id.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
@@ -756,7 +756,7 @@ fn e8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.x;
+    let n = wg_id.z * 32768u + wg_id.x;
     let m0 = wg_id.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
@@ -963,7 +963,7 @@ fn fwht_e8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.x;
+    let n = wg_id.z * 32768u + wg_id.x;
     let m = wg_id.y;
     if (n >= P.n || m >= P.m) {
         return;
@@ -1172,7 +1172,7 @@ fn e8_linear_lut(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-    let n = wg_id.x;
+    let n = wg_id.z * 32768u + wg_id.x;
     let m0 = wg_id.y * 4u;
     if (n >= P.n || m0 >= P.m) {
         return;
