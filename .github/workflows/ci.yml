@@ -5,44 +5,277 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  cpp-and-rust:
+  native:
+    name: Native C++20 (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - name: Install OpenBLAS (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
-      - name: Build & test C++20 core
+
+      - name: Configure, build & test C++20 core (portable)
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKIRI_ENABLE_AVX2=OFF
           cmake --build build -j
           ctest --test-dir build --output-on-failure
-      - name: Test Rust workspace
-        run: cargo test --workspace
 
-  python:
+      - name: Verify CMake install rules & package config
+        run: |
+          cmake --install build --prefix /tmp/kiri_cmake_prefix
+          test -f /tmp/kiri_cmake_prefix/include/kiri_runtime.h
+          test -f /tmp/kiri_cmake_prefix/lib/cmake/kiri_runtime/kiri_runtimeConfig.cmake
+          test -f /tmp/kiri_cmake_prefix/lib/cmake/kiri_runtime/kiri_runtimeTargets.cmake
+
+  native-sanitizers:
+    name: Native C++20 (Linux ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install OpenBLAS
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
+
+      - name: Build & test with ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          cmake -S . -B build-san \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DKIRI_ENABLE_AVX2=OFF \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-san -j
+          ctest --test-dir build-san --output-on-failure
+
+  rust:
+    name: Rust (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install OpenBLAS (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
+
+      - name: Check formatting & clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Verify standalone .crate build outside repo
+        run: |
+          cargo package -p kiri-runtime-sys --allow-dirty
+          rm -rf /tmp/test_crate_sys /tmp/test_crate_consumer
+          mkdir -p /tmp/test_crate_sys /tmp/test_crate_consumer/src
+          tar -xzf target/package/kiri-runtime-sys-*.crate -C /tmp/test_crate_sys --strip-components=1
+          cat <<'EOF' > /tmp/test_crate_consumer/Cargo.toml
+          [package]
+          name = "kiri-crate-smoke"
+          version = "0.1.0"
+          edition = "2021"
+
+          [dependencies]
+          kiri-runtime-sys = { path = "/tmp/test_crate_sys" }
+          EOF
+          cat <<'EOF' > /tmp/test_crate_consumer/src/lib.rs
+          #[test]
+          fn standalone_sys_abi_works() {
+              unsafe {
+                  assert_eq!(kiri_runtime_sys::kiri_runtime_abi_version(), 1);
+                  kiri_runtime_sys::kiri_cpu_init();
+                  assert!(kiri_runtime_sys::kiri_cpu_num_threads() >= 1);
+              }
+          }
+          EOF
+          KIRI_FORCE_BUILD_FROM_SOURCE=1 cargo test --manifest-path /tmp/test_crate_consumer/Cargo.toml
+
+  python:
+    name: Python Wheel & Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build C++20 shared library
+
+      - name: Install OpenBLAS (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
+
+      - name: Build platform-specific wheel & verify contents
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          python -m pip install --upgrade pip build
+          python -m build --wheel bindings/python --outdir /tmp/kiri_wheels
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("/tmp/kiri_wheels").glob("kiri_runtime-*.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          print("Built wheel:", whl.name)
+          assert not whl.name.endswith("py3-none-any.whl"), f"Wheel must be platform-tagged: {whl.name}"
+          with zipfile.ZipFile(whl) as zf:
+              names = zf.namelist()
+          assert any("_lib/libkiri_runtime." in n or "_lib/kiri_runtime.dll" in n for n in names), (
+              f"Native library missing from wheel: {names}"
+          )
+          assert any(n.endswith("/LICENSE") or n.endswith("/licenses/LICENSE") for n in names), (
+              f"LICENSE missing from wheel: {names}"
+          )
+          print("Wheel contents verified.")
+          PY
+
+      - name: Test wheel in clean venv (NumPy only, no PYTHONPATH)
+        run: |
+          python -m venv /tmp/kiri_clean_venv
+          /tmp/kiri_clean_venv/bin/pip install --upgrade pip
+          /tmp/kiri_clean_venv/bin/pip install /tmp/kiri_wheels/kiri_runtime-*.whl
+          (cd /tmp && /tmp/kiri_clean_venv/bin/python "${GITHUB_WORKSPACE}/bindings/python/tests/test_no_torch.py")
+
+      - name: Test full Python + PyTorch & Bundle v2 suites
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            /tmp/kiri_clean_venv/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch
+          else
+            /tmp/kiri_clean_venv/bin/pip install torch
+          fi
+          /tmp/kiri_clean_venv/bin/pip install safetensors pytest
+          /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_python_runtime.py
+          /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_bundle_v2.py
+
+  web:
+    name: Web / WASM & Vendor Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify vendored C++ sources & LICENSE files are in sync
+        run: python3 scripts/sync_vendor.py --check
+
+      - name: Verify bindings/web/src is strictly browser-only
+        run: |
+          if grep -rn "node:\|process\.env\|require(\|Deno\." bindings/web/src/; then
+            echo "ERROR: Node.js or Deno reference found in bindings/web/src/"
+            exit 1
+          fi
+
+      - name: Rebuild WASM32+SIMD128 binary (when clang/wasm-ld available)
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld || true
+          if command -v clang++ >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
+            python3 bindings/web/scripts/build_wasm.py -o /tmp/kiri_runtime_ci.wasm
+          else
+            echo "Skipping WASM rebuild (clang++/wasm-ld unavailable)"
+          fi
+
+      - name: Verify npm pack tarball & ESM exports
+        run: |
+          cd bindings/web
+          TGZ=$(npm pack --silent)
+          rm -rf /tmp/test_npm_pkg
+          mkdir -p /tmp/test_npm_pkg
+          tar -xzf "${TGZ}" -C /tmp/test_npm_pkg --strip-components=1
+          rm -f "${TGZ}"
+          test -f /tmp/test_npm_pkg/LICENSE
+          test -f /tmp/test_npm_pkg/README.md
+          test -f /tmp/test_npm_pkg/src/bundle_session.mjs
+          test -f /tmp/test_npm_pkg/src/bundle_session.d.ts
+          node --input-type=module -e '
+            import * as root from "/tmp/test_npm_pkg/src/index.mjs";
+            import * as bundle from "/tmp/test_npm_pkg/src/bundle_session.mjs";
+            if (typeof root.KiriWebSession !== "function") throw new Error("Missing KiriWebSession");
+            if (typeof root.KiriBundleSession !== "function") throw new Error("Missing KiriBundleSession on root");
+            if (typeof bundle.KiriBundleSession !== "function") throw new Error("Missing KiriBundleSession on ./bundle");
+            console.log("NPM ESM exports verified:", Object.keys(root).join(", "));
+          '
+
+  examples:
+    name: Cross-Language Examples (Python, C11, Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OpenBLAS
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
+
+      - name: Build native C++20 library
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKIRI_ENABLE_AVX2=OFF
           cmake --build build -j
-      - name: Test lightweight Python runtime (no PyTorch)
+
+      - name: Generate tiny_model and compare Python, C11, and Rust outputs
         run: |
-          python -m pip install --upgrade pip numpy
-          PYTHONPATH=bindings/python python bindings/python/tests/test_no_torch.py
-      - name: Test full Python + PyTorch runtime
+          python -m pip install --upgrade pip numpy build
+          python -m pip install --no-build-isolation --no-deps -e bindings/python
+          python examples/generate_tiny_model.py
+
+          PY_OUT=$(python examples/python/run_tiny.py | head -n 1)
+          echo "Python: ${PY_OUT}"
+
+          cc -std=c11 -O2 -Iinclude examples/c/run_tiny.c -Lbuild -lkiri_runtime -Wl,-rpath,"$(pwd)/build" -o /tmp/run_tiny_c
+          C_OUT=$(/tmp/run_tiny_c examples/tiny_model | head -n 1)
+          echo "C11:    ${C_OUT}"
+
+          RS_OUT=$(cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_tiny -- examples/tiny_model | head -n 1)
+          echo "Rust:   ${RS_OUT}"
+
+          test "${PY_OUT}" = "${C_OUT}"
+          test "${PY_OUT}" = "${RS_OUT}"
+          echo "All three languages produced identical outputs: ${PY_OUT}"
+
+  security:
+    name: Security & License Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify full Apache 2.0 LICENSE across all packages
         run: |
-          python -m pip install torch safetensors --index-url https://download.pytorch.org/whl/cpu
-          PYTHONPATH=bindings/python python bindings/python/tests/test_python_runtime.py
+          python3 scripts/sync_vendor.py --check
+          grep -q "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION" LICENSE
+          grep -q "END OF TERMS AND CONDITIONS" LICENSE
+          grep -q "Copyright 2026 Yieldspace / KIRI Contributors" LICENSE
+
+      - name: Scan repository for secrets (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

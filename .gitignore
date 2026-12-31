@@ -22,6 +22,11 @@ bindings/rust/target/
 
 # Node / Web
 node_modules/
+*.tgz
+
+# Generated examples & staging
+examples/tiny_model/
+bindings/python/_cmake_src/
 
 # Caches & local data
 .pytest_cache/

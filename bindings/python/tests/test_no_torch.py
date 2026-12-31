@@ -17,16 +17,30 @@ PKG_ROOT = Path(__file__).resolve().parents[1]  # .../kiri-runtime/bindings/pyth
 REPO_ROOT = Path(__file__).resolve().parents[3]  # .../kiri-runtime
 
 
+def _resolve_target_pkg_dir() -> Path:
+    """Return the `kiri_runtime` directory to inspect: installed package if importable outside repo, else source."""
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("kiri_runtime")
+        if spec and spec.origin:
+            return Path(spec.origin).resolve().parent
+    except Exception:
+        pass
+    return PKG_ROOT / "kiri_runtime"
+
+
 def test_core_modules_have_no_top_level_torch_import() -> None:
     """Static AST check: core runtime modules must never import `torch` at top level."""
+    pkg_dir = _resolve_target_pkg_dir()
     core_files = [
-        PKG_ROOT / "kiri_runtime" / "__init__.py",
-        PKG_ROOT / "kiri_runtime" / "ir" / "__init__.py",
-        PKG_ROOT / "kiri_runtime" / "ir" / "arena.py",
-        PKG_ROOT / "kiri_runtime" / "ir" / "bundle.py",
-        PKG_ROOT / "kiri_runtime" / "ir" / "native.py",
-        PKG_ROOT / "kiri_runtime" / "kernels" / "__init__.py",
-        PKG_ROOT / "kiri_runtime" / "kernels" / "_build.py",
+        pkg_dir / "__init__.py",
+        pkg_dir / "ir" / "__init__.py",
+        pkg_dir / "ir" / "arena.py",
+        pkg_dir / "ir" / "bundle.py",
+        pkg_dir / "ir" / "native.py",
+        pkg_dir / "kernels" / "__init__.py",
+        pkg_dir / "kernels" / "_build.py",
     ]
     for py_file in core_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -64,7 +78,8 @@ sys.modules["safetensors.torch"] = None
 
 pkg_root = sys.argv[1]
 repo_root = Path(sys.argv[2]).resolve()
-if pkg_root not in sys.path:
+use_installed = sys.argv[3] == "1"
+if not use_installed and pkg_root not in sys.path:
     sys.path.insert(0, pkg_root)
 
 import numpy as np
@@ -78,9 +93,17 @@ assert hasattr(kr, "NativeSession")
 assert hasattr(kr, "BundleSession")
 assert hasattr(kr, "plan_static_arena")
 
-# 2. Verify repo_root() & core_dir() discovery works from bindings/python/kiri_runtime.
-assert _build.repo_root() == repo_root, f"{_build.repo_root()} != {repo_root}"
-assert (_build.core_dir() / "kiri_cpu_kernels.cpp").is_file()
+# 2. Verify discovery works in both source checkout and installed wheel.
+kr_pkg_dir = Path(kr.__file__).resolve().parent
+if use_installed:
+    assert not str(kr_pkg_dir).startswith(str(Path(pkg_root).resolve())), (
+        f"Expected installed wheel import, got source checkout at {kr_pkg_dir}"
+    )
+    native_lib = _build.find_native_runtime_lib()
+    assert native_lib is not None and native_lib.is_file(), f"Bundled lib missing: {native_lib}"
+else:
+    assert _build.repo_root() == repo_root, f"{_build.repo_root()} != {repo_root}"
+    assert (_build.core_dir() / "kiri_cpu_kernels.cpp").is_file()
 assert _build.find_metal_shader() is not None
 assert _build.find_cuda_source() is not None
 assert _build.find_common_header() is not None
@@ -272,9 +295,12 @@ print(
 )
 '''
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(PKG_ROOT)
+    target_pkg_dir = _resolve_target_pkg_dir()
+    use_installed = not str(target_pkg_dir).startswith(str(PKG_ROOT.resolve()))
+    if not use_installed:
+        env["PYTHONPATH"] = str(PKG_ROOT)
     proc = subprocess.run(
-        [sys.executable, "-c", script, str(PKG_ROOT), str(REPO_ROOT)],
+        [sys.executable, "-c", script, str(PKG_ROOT), str(REPO_ROOT), "1" if use_installed else "0"],
         capture_output=True,
         text=True,
         env=env,

@@ -2932,7 +2932,7 @@ export class KiriWebSession {
 
   /**
    * Load a KIRI Graph IR model (`kiri_graph.json` + binary `model.safetensors`)
-   * onto WebGPU (single `GPUCommandEncoder`) or C++20 WASM32+SIMD128 (30-op Graph IR engine).
+   * onto WebGPU (single `GPUCommandEncoder`) or C++20 WASM32+SIMD128 (static-arena Graph IR engine).
    */
   static async load(graphJson, safetensorsBuffer, options = {}) {
     const requested = options.backend || "auto";
@@ -3000,7 +3000,7 @@ export class KiriWebSession {
   }
 
   // --------------------------------------------------------------------------
-  // Initialization: C++20 30-op Graph IR Session inside WASM32+SIMD128
+  // Initialization: C++20 Static-Arena Graph IR Session inside WASM32+SIMD128
   // --------------------------------------------------------------------------
 
   _initWasmSession(graphJsonStr, rawGraph, safetensorsBuffer) {

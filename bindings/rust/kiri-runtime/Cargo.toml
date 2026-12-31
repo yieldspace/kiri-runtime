@@ -1,10 +1,20 @@
 [package]
 name = "kiri-runtime"
-description = "Safe Rust bindings for kiri-runtime: fused quantized SIMD kernels and static-arena graph execution."
+description = "Safe Rust bindings for kiri-runtime: quantized SIMD kernels and static-arena Graph IR execution."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["inference", "quantization", "machine-learning", "simd", "kiri"]
+categories = ["science", "api-bindings"]
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "src/**/*",
+    "examples/**/*",
+]
 
 [dependencies]
-kiri-runtime-sys = { path = "../kiri-runtime-sys" }
+kiri-runtime-sys = { version = "0.1.0", path = "../kiri-runtime-sys" }

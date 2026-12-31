@@ -52,6 +52,11 @@
 #include <immintrin.h>
 #else
 #define KIRI_AVX2 0
+#if !defined(__wasm__) && (defined(__x86_64__) || defined(_M_X64))
+#include <emmintrin.h>
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+#include <intrin.h>
+#endif
 #endif
 
 #if defined(__APPLE__) && !defined(__wasm__)
@@ -738,7 +743,9 @@ public:
 
 private:
     static KIRI_INLINE void cpu_relax() {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER) && defined(_M_ARM64)
+        __yield();
+#elif defined(__aarch64__)
         asm volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(_M_X64)
         _mm_pause();

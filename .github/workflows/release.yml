@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Sync & License
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/sync_vendor.py --check
+
+  build-wheels:
+    name: Build Python Wheels (${{ matrix.os }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build platform wheel with cibuildwheel
+        uses: pypa/cibuildwheel@v2.23
+        with:
+          package-dir: bindings/python
+          output-dir: wheelhouse
+        env:
+          # Native library uses ctypes C ABI -> single py3-none-<platform> wheel covers Python 3.10+
+          CIBW_BUILD: "cp312-*"
+          CIBW_SKIP: "*-musllinux_* *-win32"
+          CIBW_BEFORE_ALL_LINUX: "yum install -y cmake || apt-get update && apt-get install -y cmake"
+          CIBW_ENVIRONMENT: "KIRI_ENABLE_AVX2=OFF"
+          CIBW_TEST_COMMAND: >
+            python -c "import kiri_runtime as kr; assert kr.NativeSession.is_available(); print('OK', kr.__version__)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  build-sdist:
+    name: Build Python sdist
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --upgrade pip build
+          python -m build --sdist bindings/python --outdir dist-sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: dist-sdist/*.tar.gz
+
+  package-rust:
+    name: Package Rust Crates
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cargo package -p kiri-runtime-sys --no-verify
+          cargo package -p kiri-runtime --no-verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-crates
+          path: target/package/*.crate
+
+  package-npm:
+    name: Package npm Tarball
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          mkdir -p dist-npm
+          cd bindings/web
+          TGZ=$(npm pack --silent)
+          mv "${TGZ}" ../../dist-npm/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-tarball
+          path: dist-npm/*.tgz
+
+  package-native:
+    name: Package Native CMake Installs (${{ matrix.os }})
+    needs: verify
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-14
+            label: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenBLAS (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev pkg-config
+      - name: Build & install native C++20 artifacts
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKIRI_ENABLE_AVX2=OFF -DKIRI_BUILD_TESTS=OFF
+          cmake --build build -j
+          mkdir -p dist-native
+          cmake --install build --prefix "dist-native/kiri-runtime-${{ matrix.label }}"
+          tar -czf "dist-native/kiri-runtime-${{ github.ref_name }}-${{ matrix.label }}.tar.gz" \
+            -C dist-native "kiri-runtime-${{ matrix.label }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.label }}
+          path: dist-native/*.tar.gz
+
+  github-release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-wheels, build-sdist, package-rust, package-npm, package-native]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-artifacts/*
+
+  publish-pypi:
+    name: Publish to PyPI (Opt-in)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-wheels, build-sdist, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-*
+          path: dist-python
+          merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Upload to PyPI when PYPI_API_TOKEN is configured
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "${TWINE_PASSWORD}" ]; then
+            echo "PYPI_API_TOKEN not set; skipping PyPI publish."
+            exit 0
+          fi
+          python -m pip install --upgrade twine
+          twine upload --skip-existing dist-python/*
+
+  publish-crates:
+    name: Publish to crates.io (Opt-in)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-rust, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish crates when CARGO_REGISTRY_TOKEN is configured
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "CARGO_REGISTRY_TOKEN not set; skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish -p kiri-runtime-sys --no-verify
+          sleep 30
+          cargo publish -p kiri-runtime --no-verify
+
+  publish-npm:
+    name: Publish to npm (Opt-in)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-npm, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-tarball
+          path: dist-npm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Publish tarball when NPM_TOKEN is configured
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "NPM_TOKEN not set; skipping npm publish."
+            exit 0
+          fi
+          npm publish --access public dist-npm/*.tgz

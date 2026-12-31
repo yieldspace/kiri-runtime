@@ -33,19 +33,30 @@ ctest --test-dir build --output-on-failure
 
 ```c
 #include "kiri_runtime.h"
+#include <stddef.h>
+#include <stdio.h>
 
 int main(void) {
     KiriSession* sess = kiri_session_load("model/kiri_graph.json", "model/model.safetensors");
     if (!sess) return 1;
 
-    int64_t shape[] = {1, 16, 1024};
-    kiri_session_set_input_f32(sess, "x", input_data, shape, 3);
-    kiri_session_run(sess);  // zero heap allocations
+    static const float input_data[4] = {0.5f, -0.25f, 1.0f, -0.75f};
+    const int64_t shape[] = {1, 4};
+    if (kiri_session_set_input_f32(sess, "x", input_data, shape, 2) != KIRI_OK) {
+        kiri_session_free(sess);
+        return 1;
+    }
+    if (kiri_session_run(sess) != KIRI_OK) {  // zero heap allocations
+        kiri_session_free(sess);
+        return 1;
+    }
 
     const float* out_ptr = NULL;
     int64_t out_shape[KIRI_MAX_RANK];
     int out_ndim = 0;
-    kiri_session_get_output_f32(sess, "y", &out_ptr, out_shape, &out_ndim);
+    if (kiri_session_get_output_f32(sess, "y", &out_ptr, out_shape, &out_ndim) == KIRI_OK) {
+        printf("output[0] = %.6f\n", out_ptr[0]);
+    }
 
     kiri_session_free(sess);
     return 0;
@@ -61,11 +72,12 @@ cargo test --workspace
 ```
 
 ```rust
-use kiri_runtime::KiriSession;
+use kiri_runtime::Session;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut sess = KiriSession::load("model/kiri_graph.json", "model/model.safetensors")?;
-    sess.set_input_f32("x", &input_data, &[1, 16, 1024])?;
+    let mut sess = Session::load("model/kiri_graph.json", "model/model.safetensors")?;
+    let input_data = vec![0.5f32, -0.25, 1.0, -0.75];
+    sess.set_input_f32("x", &input_data, &[1, 4])?;
     sess.run()?;
 
     let (output, shape) = sess.output_f32("y")?;
@@ -131,6 +143,27 @@ python3 -m http.server 8080
 # Open http://127.0.0.1:8080/bindings/web/tests/browser_test.html in Chrome/Edge/Safari/Firefox
 ```
 
+## Examples
+
+Self-contained runnable examples are available in [`examples/`](examples/):
+
+```bash
+# 1. Generate a deterministic tiny 2-layer MLP (pure NumPy, no PyTorch required)
+python3 examples/generate_tiny_model.py
+
+# 2. Run in Python (NumPy only)
+python3 examples/python/run_tiny.py
+
+# 3. Run in C11 (after building libkiri_runtime with CMake)
+cc -std=c11 -O2 -Iinclude examples/c/run_tiny.c -Lbuild -lkiri_runtime -Wl,-rpath,"$(pwd)/build" -o /tmp/run_tiny_c
+/tmp/run_tiny_c examples/tiny_model
+
+# 4. Run in Rust
+cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_tiny
+```
+
+All three bindings execute the same static-arena Graph IR model and produce identical outputs.
+
 ## Model Files
 
 Sessions accept two files:
@@ -149,9 +182,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctes
 # Rust
 cargo test --workspace
 
-# Python (lightweight without PyTorch + full with PyTorch)
+# Python (lightweight without PyTorch + full with PyTorch + v2 bundles)
 PYTHONPATH=bindings/python python3 bindings/python/tests/test_no_torch.py
 PYTHONPATH=bindings/python python3 bindings/python/tests/test_python_runtime.py
+PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle_v2.py
 
 # Web Browser (open http://127.0.0.1:8080/bindings/web/tests/browser_test.html)
 python3 -m http.server 8080

@@ -5,7 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
+keywords = ["inference", "quantization", "ffi", "simd", "kiri"]
+categories = ["external-ffi-bindings", "science"]
 links = "kiri_runtime"
 build = "build.rs"
+include = [
+    "Cargo.toml",
+    "LICENSE",
+    "README.md",
+    "build.rs",
+    "src/**/*",
+    "vendor/**/*",
+]
 
 [dependencies]

@@ -142,6 +142,9 @@ pub struct KiriSession {
     raw: *mut sys::KiriSession,
 }
 
+/// Ergonomic alias for [`KiriSession`].
+pub type Session = KiriSession;
+
 // KiriSession is exclusively owned; mutating methods require `&mut self`.
 unsafe impl Send for KiriSession {}
 
@@ -301,7 +304,13 @@ impl KiriSession {
             (shape.as_ptr(), shape.len() as c_int)
         };
         let rc = unsafe {
-            sys::kiri_session_set_input_f32(self.raw, cname.as_ptr(), slice.as_ptr(), shape_ptr, ndim)
+            sys::kiri_session_set_input_f32(
+                self.raw,
+                cname.as_ptr(),
+                slice.as_ptr(),
+                shape_ptr,
+                ndim,
+            )
         };
         if rc != 0 {
             return Err(KiriError::from_status(
@@ -355,7 +364,13 @@ impl KiriSession {
             (shape.as_ptr(), shape.len() as c_int)
         };
         let rc = unsafe {
-            sys::kiri_session_set_input_f16(self.raw, cname.as_ptr(), slice.as_ptr(), shape_ptr, ndim)
+            sys::kiri_session_set_input_f16(
+                self.raw,
+                cname.as_ptr(),
+                slice.as_ptr(),
+                shape_ptr,
+                ndim,
+            )
         };
         if rc != 0 {
             return Err(KiriError::from_status(
@@ -406,7 +421,13 @@ impl KiriSession {
             (shape.as_ptr(), shape.len() as c_int)
         };
         let rc = unsafe {
-            sys::kiri_session_set_input_i64(self.raw, cname.as_ptr(), slice.as_ptr(), shape_ptr, ndim)
+            sys::kiri_session_set_input_i64(
+                self.raw,
+                cname.as_ptr(),
+                slice.as_ptr(),
+                shape_ptr,
+                ndim,
+            )
         };
         if rc != 0 {
             return Err(KiriError::from_status(
@@ -622,11 +643,7 @@ impl KiriSession {
         let mut raw_stats = sys::KiriArenaStats::default();
         let rc = unsafe { sys::kiri_session_arena_stats(self.raw, &mut raw_stats) };
         if rc != 0 {
-            return Err(KiriError::from_status(
-                rc,
-                "arena_stats",
-                Some(self.raw),
-            ));
+            return Err(KiriError::from_status(rc, "arena_stats", Some(self.raw)));
         }
         Ok(ArenaStats::from(raw_stats))
     }
@@ -651,21 +668,37 @@ pub fn e8_linear_f32(
     group_blocks: usize,
 ) -> Result<Vec<f32>, KiriError> {
     if x.len() < m * k {
-        return Err(KiriError::new(-5, "e8_linear_f32: x slice smaller than M*K"));
+        return Err(KiriError::new(
+            -5,
+            "e8_linear_f32: x slice smaller than M*K",
+        ));
     }
     let blocks = k.div_ceil(8);
     let row_bytes = (blocks * 4 * (k_level.max(0) as usize)).div_ceil(8);
     if codes.len() < n * row_bytes {
-        return Err(KiriError::new(-5, "e8_linear_f32: codes slice smaller than N*row_bytes"));
+        return Err(KiriError::new(
+            -5,
+            "e8_linear_f32: codes slice smaller than N*row_bytes",
+        ));
     }
-    let eff_gb = if group_blocks == 0 { blocks } else { group_blocks.min(blocks) };
+    let eff_gb = if group_blocks == 0 {
+        blocks
+    } else {
+        group_blocks.min(blocks)
+    };
     let n_groups = blocks.div_ceil(eff_gb.max(1));
     if scales.len() < n * n_groups {
-        return Err(KiriError::new(-5, "e8_linear_f32: scales slice smaller than N*n_groups"));
+        return Err(KiriError::new(
+            -5,
+            "e8_linear_f32: scales slice smaller than N*n_groups",
+        ));
     }
     if let Some(b) = bias {
         if b.len() < n {
-            return Err(KiriError::new(-5, "e8_linear_f32: bias slice smaller than N"));
+            return Err(KiriError::new(
+                -5,
+                "e8_linear_f32: bias slice smaller than N",
+            ));
         }
     }
 
@@ -707,10 +740,16 @@ pub fn fwht_block_f32(
     inverse: bool,
 ) -> Result<Vec<f32>, KiriError> {
     if x.len() < m * k {
-        return Err(KiriError::new(-5, "fwht_block_f32: x slice smaller than M*K"));
+        return Err(KiriError::new(
+            -5,
+            "fwht_block_f32: x slice smaller than M*K",
+        ));
     }
     if signs.len() < k {
-        return Err(KiriError::new(-5, "fwht_block_f32: signs slice smaller than K"));
+        return Err(KiriError::new(
+            -5,
+            "fwht_block_f32: signs slice smaller than K",
+        ));
     }
     let mut y = vec![0.0f32; m * k];
     let rc = unsafe {
@@ -749,7 +788,10 @@ pub fn fwht_e8_linear_f32(
     block_size: usize,
 ) -> Result<Vec<f32>, KiriError> {
     if x.len() < m * k || signs.len() < k {
-        return Err(KiriError::new(-5, "fwht_e8_linear_f32: invalid x or signs length"));
+        return Err(KiriError::new(
+            -5,
+            "fwht_e8_linear_f32: invalid x or signs length",
+        ));
     }
     let mut out = vec![0.0f32; m * n];
     let (b_ptr, b_dt) = match bias {
@@ -796,7 +838,10 @@ pub fn w4_linear_f32(
     symmetric: bool,
 ) -> Result<Vec<f32>, KiriError> {
     if x.len() < m * k {
-        return Err(KiriError::new(-5, "w4_linear_f32: x slice smaller than M*K"));
+        return Err(KiriError::new(
+            -5,
+            "w4_linear_f32: x slice smaller than M*K",
+        ));
     }
     let k_packed = k.div_ceil(2);
     if qweight_packed.len() < n * k_packed {
@@ -805,16 +850,26 @@ pub fn w4_linear_f32(
             "w4_linear_f32: qweight_packed slice smaller than N*ceil(K/2)",
         ));
     }
-    let eff_gs = if group_size == 0 { k } else { group_size.min(k) };
+    let eff_gs = if group_size == 0 {
+        k
+    } else {
+        group_size.min(k)
+    };
     let n_groups = k.div_ceil(eff_gs.max(1));
     if scales.len() < n * n_groups {
-        return Err(KiriError::new(-5, "w4_linear_f32: scales slice smaller than N*n_groups"));
+        return Err(KiriError::new(
+            -5,
+            "w4_linear_f32: scales slice smaller than N*n_groups",
+        ));
     }
     let use_sym = symmetric || zeros.is_none();
     let (z_ptr, z_dt) = match (use_sym, zeros) {
         (false, Some(z)) => {
             if z.len() < n * n_groups {
-                return Err(KiriError::new(-5, "w4_linear_f32: zeros slice smaller than N*n_groups"));
+                return Err(KiriError::new(
+                    -5,
+                    "w4_linear_f32: zeros slice smaller than N*n_groups",
+                ));
             }
             (z.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int)
         }
@@ -823,7 +878,10 @@ pub fn w4_linear_f32(
     let (b_ptr, b_dt) = match bias {
         Some(b) => {
             if b.len() < n {
-                return Err(KiriError::new(-5, "w4_linear_f32: bias slice smaller than N"));
+                return Err(KiriError::new(
+                    -5,
+                    "w4_linear_f32: bias slice smaller than N",
+                ));
             }
             (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int)
         }
@@ -875,7 +933,9 @@ mod tests {
             (self.next_u32() as f64 / 4294967296.0) as f32
         }
         fn randn(&mut self, n: usize, scale: f32) -> Vec<f32> {
-            (0..n).map(|_| (self.next_f32() * 2.0 - 1.0) * scale).collect()
+            (0..n)
+                .map(|_| (self.next_f32() * 2.0 - 1.0) * scale)
+                .collect()
         }
     }
 
@@ -891,7 +951,14 @@ mod tests {
             .fold(0.0f32, f32::max)
     }
 
-    fn ref_fwht_block(x: &[f32], signs: &[i8], m: usize, k: usize, block_size: usize, inverse: bool) -> Vec<f32> {
+    fn ref_fwht_block(
+        x: &[f32],
+        signs: &[i8],
+        m: usize,
+        k: usize,
+        block_size: usize,
+        inverse: bool,
+    ) -> Vec<f32> {
         let mut y = vec![0.0f32; m * k];
         let inv_sqrt = 1.0 / (block_size as f64).sqrt();
         let mut tmp = vec![0.0f64; block_size];
@@ -899,7 +966,11 @@ mod tests {
             for base in (0..k).step_by(block_size) {
                 for i in 0..block_size {
                     let v = x[row * k + base + i] as f64;
-                    tmp[i] = if inverse { v } else { v * signs[base + i] as f64 };
+                    tmp[i] = if inverse {
+                        v
+                    } else {
+                        v * signs[base + i] as f64
+                    };
                 }
                 let mut h = 1usize;
                 while h < block_size {
@@ -973,7 +1044,9 @@ mod tests {
         let mut rng = Rng::new(42);
         let (m, k, n) = (3usize, 64usize, 32usize);
         let x = rng.randn(m * k, 0.8);
-        let signs: Vec<i8> = (0..k).map(|_| if rng.next_u32() & 1 == 0 { 1 } else { -1 }).collect();
+        let signs: Vec<i8> = (0..k)
+            .map(|_| if rng.next_u32() & 1 == 0 { 1 } else { -1 })
+            .collect();
         let bias = rng.randn(n, 0.2);
 
         // 1. FWHT forward + inverse parity
@@ -986,10 +1059,25 @@ mod tests {
         // 2. W4 linear symmetric parity
         let group_size = 32usize;
         let n_g = k / group_size;
-        let qw: Vec<u8> = (0..(n * (k / 2))).map(|_| (rng.next_u32() & 0xff) as u8).collect();
-        let scales_w4: Vec<f32> = (0..(n * n_g)).map(|_| 0.05 + rng.next_f32() * 0.2).collect();
-        let y_w4 = w4_linear_f32(&x, &qw, &scales_w4, None, Some(&bias), m, n, k, group_size, true)
-            .expect("w4_linear_f32");
+        let qw: Vec<u8> = (0..(n * (k / 2)))
+            .map(|_| (rng.next_u32() & 0xff) as u8)
+            .collect();
+        let scales_w4: Vec<f32> = (0..(n * n_g))
+            .map(|_| 0.05 + rng.next_f32() * 0.2)
+            .collect();
+        let y_w4 = w4_linear_f32(
+            &x,
+            &qw,
+            &scales_w4,
+            None,
+            Some(&bias),
+            m,
+            n,
+            k,
+            group_size,
+            true,
+        )
+        .expect("w4_linear_f32");
         let mut ref_w4 = vec![0.0f32; m * n];
         for row in 0..m {
             for col in 0..n {
@@ -1015,8 +1103,12 @@ mod tests {
         let n_groups = blocks / group_blocks;
         for k_level in [2, 3, 4] {
             let row_bytes = (blocks * 4 * k_level as usize).div_ceil(8);
-            let codes: Vec<u8> = (0..(n * row_bytes)).map(|_| (rng.next_u32() & 0xff) as u8).collect();
-            let scales_e8: Vec<f32> = (0..(n * n_groups)).map(|_| 0.1 + rng.next_f32() * 0.3).collect();
+            let codes: Vec<u8> = (0..(n * row_bytes))
+                .map(|_| (rng.next_u32() & 0xff) as u8)
+                .collect();
+            let scales_e8: Vec<f32> = (0..(n * n_groups))
+                .map(|_| 0.1 + rng.next_f32() * 0.3)
+                .collect();
 
             let y_unfused = e8_linear_f32(
                 &y_fwht,
@@ -1061,9 +1153,15 @@ mod tests {
 
         let ln_w: Vec<f32> = (0..d).map(|_| 0.8 + rng.next_f32() * 0.4).collect();
         let ln_b = rng.randn(d, 0.1);
-        let signs: Vec<i8> = (0..d).map(|_| if rng.next_u32() & 1 == 0 { 1 } else { -1 }).collect();
-        let codes: Vec<u8> = (0..(d * row_bytes)).map(|_| (rng.next_u32() & 0xff) as u8).collect();
-        let scales: Vec<f32> = (0..(d * n_groups)).map(|_| 0.08 + rng.next_f32() * 0.12).collect();
+        let signs: Vec<i8> = (0..d)
+            .map(|_| if rng.next_u32() & 1 == 0 { 1 } else { -1 })
+            .collect();
+        let codes: Vec<u8> = (0..(d * row_bytes))
+            .map(|_| (rng.next_u32() & 0xff) as u8)
+            .collect();
+        let scales: Vec<f32> = (0..(d * n_groups))
+            .map(|_| 0.08 + rng.next_f32() * 0.12)
+            .collect();
         let e8_b = rng.randn(d, 0.15);
 
         let ln_w_bytes = f32_as_bytes(&ln_w);
@@ -1171,13 +1269,23 @@ mod tests {
                 / d as f64;
             let inv_std = 1.0 / (var + 1e-5).sqrt();
             for j in 0..d {
-                ref_ln[row * d + j] =
-                    ((x[row * d + j] as f64 - mean) * inv_std * ln_w[j] as f64 + ln_b[j] as f64) as f32;
+                ref_ln[row * d + j] = ((x[row * d + j] as f64 - mean) * inv_std * ln_w[j] as f64
+                    + ln_b[j] as f64) as f32;
             }
         }
         let ref_rot = fwht_block_f32(&ref_ln, &signs, m, d, d, false).unwrap();
-        let ref_e8 = e8_linear_f32(&ref_rot, &codes, &scales, Some(&e8_b), m, d, d, k_level, group_blocks)
-            .unwrap();
+        let ref_e8 = e8_linear_f32(
+            &ref_rot,
+            &codes,
+            &scales,
+            Some(&e8_b),
+            m,
+            d,
+            d,
+            k_level,
+            group_blocks,
+        )
+        .unwrap();
         let ref_y: Vec<f32> = (0..(m * d))
             .map(|i| {
                 let v = ref_e8[i] as f64;
@@ -1297,14 +1405,25 @@ mod tests {
                     / d as f64;
                 let inv_std = 1.0 / (var + 1e-5).sqrt();
                 for j in 0..d {
-                    ref_ln[row * d + j] = ((x[row * d + j] as f64 - mean) * inv_std * ln_w[j] as f64
+                    ref_ln[row * d + j] = ((x[row * d + j] as f64 - mean)
+                        * inv_std
+                        * ln_w[j] as f64
                         + ln_b[j] as f64) as f32;
                 }
             }
             let ref_rot = fwht_block_f32(&ref_ln, &signs, m, d, 128, false).unwrap();
-            let ref_e8 =
-                e8_linear_f32(&ref_rot, &codes, &scales, Some(&e8_b), m, d, d, k_level, group_blocks)
-                    .unwrap();
+            let ref_e8 = e8_linear_f32(
+                &ref_rot,
+                &codes,
+                &scales,
+                Some(&e8_b),
+                m,
+                d,
+                d,
+                k_level,
+                group_blocks,
+            )
+            .unwrap();
             (0..(m * d))
                 .map(|i| {
                     let v = ref_e8[i] as f64;
@@ -1324,7 +1443,7 @@ mod tests {
             stats_init.naive_bytes
         );
 
-        let x_m1 = rng.randn(1 * d, 0.9);
+        let x_m1 = rng.randn(d, 0.9);
         let x_m64 = rng.randn(64 * d, 0.9);
         let ref_m1 = compute_ref(&x_m1, 1);
         let ref_m64 = compute_ref(&x_m64, 64);
@@ -1446,8 +1565,10 @@ mod tests {
 
         // Step 1
         sess.set_input_f32("q", &q0, &[1, 1, 1, d as i64]).unwrap();
-        sess.set_input_f32("k_new", &k0, &[1, 1, 1, d as i64]).unwrap();
-        sess.set_input_f32("v_new", &v0, &[1, 1, 1, d as i64]).unwrap();
+        sess.set_input_f32("k_new", &k0, &[1, 1, 1, d as i64])
+            .unwrap();
+        sess.set_input_f32("v_new", &v0, &[1, 1, 1, d as i64])
+            .unwrap();
         sess.run().unwrap();
         assert_eq!(sess.arena_stats().unwrap().run_alloc_count, 0);
 
@@ -1466,17 +1587,24 @@ mod tests {
 
         // Step 2 (attends to both step 1 and step 2)
         sess.set_input_f32("q", &q1, &[1, 1, 1, d as i64]).unwrap();
-        sess.set_input_f32("k_new", &k1, &[1, 1, 1, d as i64]).unwrap();
-        sess.set_input_f32("v_new", &v1, &[1, 1, 1, d as i64]).unwrap();
+        sess.set_input_f32("k_new", &k1, &[1, 1, 1, d as i64])
+            .unwrap();
+        sess.set_input_f32("v_new", &v1, &[1, 1, 1, d as i64])
+            .unwrap();
         sess.run().unwrap();
         let step2_attn = sess.output_f32("attn_out").unwrap().0.to_vec();
-        assert!(max_abs_diff(&step2_attn, &v1) > 1e-4, "Step 2 must attend to cached step 1");
+        assert!(
+            max_abs_diff(&step2_attn, &v1) > 1e-4,
+            "Step 2 must attend to cached step 1"
+        );
 
         // Reset state in O(1) and re-run Step 1 -> bit-exact match
         sess.reset_state().unwrap();
         sess.set_input_f32("q", &q0, &[1, 1, 1, d as i64]).unwrap();
-        sess.set_input_f32("k_new", &k0, &[1, 1, 1, d as i64]).unwrap();
-        sess.set_input_f32("v_new", &v0, &[1, 1, 1, d as i64]).unwrap();
+        sess.set_input_f32("k_new", &k0, &[1, 1, 1, d as i64])
+            .unwrap();
+        sess.set_input_f32("v_new", &v0, &[1, 1, 1, d as i64])
+            .unwrap();
         sess.run().unwrap();
         let replay_attn = sess.output_f32("attn_out").unwrap().0;
         let replay_idx = sess.output_i64("top_idx").unwrap().0[0];

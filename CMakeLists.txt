@@ -5,9 +5,13 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
 option(KIRI_BUILD_SHARED "Build shared library libkiri_runtime" ON)
 option(KIRI_BUILD_STATIC "Build static library libkiri_runtime_static" ON)
 option(KIRI_BUILD_TESTS "Build C/C++ unit tests and benchmarks" ON)
+option(KIRI_ENABLE_AVX2 "Enable AVX2/FMA/F16C on x86_64" OFF)
 option(KIRI_ENABLE_CUDA "Build CUDA kernels into libkiri_runtime_cuda" OFF)
 option(KIRI_ENABLE_METAL "Compile Metal kernel shader library on macOS when xcrun metal is available" ON)
 
@@ -25,7 +29,7 @@ if(APPLE)
     list(APPEND KIRI_BLAS_LIBS ${ACCELERATE_FRAMEWORK})
     list(APPEND KIRI_BLAS_DEFS KIRI_USE_ACCELERATE=1 ACCELERATE_NEW_LAPACK=1)
     message(STATUS "kiri-runtime: Enabling Apple Accelerate BLAS-3 (KIRI_USE_ACCELERATE=1)")
-elseif(NOT EMSCRIPTEN)
+elseif(NOT EMSCRIPTEN AND NOT WIN32)
     include(CheckIncludeFile)
     find_package(BLAS QUIET)
     if(BLAS_FOUND)
@@ -54,35 +58,50 @@ set(KIRI_CORE_SOURCES
     core/kiri_graph_executor.cpp
 )
 
-set(KIRI_COMPILE_OPTS -O3 -fno-math-errno)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    list(APPEND KIRI_COMPILE_OPTS -mavx2 -mfma -mf16c)
+if(MSVC)
+    set(KIRI_COMPILE_OPTS /O2 /EHsc)
+    if(KIRI_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        list(APPEND KIRI_COMPILE_OPTS /arch:AVX2)
+    endif()
+else()
+    set(KIRI_COMPILE_OPTS -O3 -fno-math-errno)
+    if(KIRI_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        list(APPEND KIRI_COMPILE_OPTS -mavx2 -mfma -mf16c)
+    endif()
 endif()
 
-function(kiri_configure_core_target target_name)
+function(kiri_configure_core_target target_name link_vis)
     target_include_directories(${target_name}
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<INSTALL_INTERFACE:include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/core
             ${KIRI_BLAS_INCLUDES}
     )
     target_compile_options(${target_name} PRIVATE ${KIRI_COMPILE_OPTS})
     target_compile_definitions(${target_name} PRIVATE ${KIRI_BLAS_DEFS})
-    target_link_libraries(${target_name} PUBLIC Threads::Threads ${KIRI_BLAS_LIBS})
+    target_link_libraries(${target_name} ${link_vis} Threads::Threads ${KIRI_BLAS_LIBS})
 endfunction()
+
+set(KIRI_INSTALL_TARGETS "")
 
 if(KIRI_BUILD_STATIC)
     add_library(kiri_runtime_static STATIC ${KIRI_CORE_SOURCES})
-    kiri_configure_core_target(kiri_runtime_static)
-    set_target_properties(kiri_runtime_static PROPERTIES OUTPUT_NAME kiri_runtime)
+    add_library(kiri_runtime::kiri_runtime_static ALIAS kiri_runtime_static)
+    kiri_configure_core_target(kiri_runtime_static PUBLIC)
+    if(NOT WIN32)
+        set_target_properties(kiri_runtime_static PROPERTIES OUTPUT_NAME kiri_runtime)
+    endif()
+    list(APPEND KIRI_INSTALL_TARGETS kiri_runtime_static)
 endif()
 
 if(KIRI_BUILD_SHARED)
     add_library(kiri_runtime SHARED ${KIRI_CORE_SOURCES})
+    add_library(kiri_runtime::kiri_runtime ALIAS kiri_runtime)
     target_compile_definitions(kiri_runtime PRIVATE KIRI_RUNTIME_BUILD_SHARED=1)
-    kiri_configure_core_target(kiri_runtime)
+    kiri_configure_core_target(kiri_runtime PRIVATE)
+    list(APPEND KIRI_INSTALL_TARGETS kiri_runtime)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -96,6 +115,7 @@ if(KIRI_ENABLE_CUDA)
     target_include_directories(kiri_runtime_cuda
         PUBLIC
             $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/core
     )
@@ -104,6 +124,7 @@ if(KIRI_ENABLE_CUDA)
         CUDA_SEPARABLE_COMPILATION OFF
         OUTPUT_NAME kiri_runtime_cuda
     )
+    list(APPEND KIRI_INSTALL_TARGETS kiri_runtime_cuda)
     message(STATUS "kiri-runtime: CUDA backend target 'kiri_runtime_cuda' enabled")
 endif()
 
@@ -146,6 +167,49 @@ if(APPLE AND KIRI_ENABLE_METAL)
 endif()
 
 # ---------------------------------------------------------------------------
+# Install Rules & CMake Package Config
+# ---------------------------------------------------------------------------
+if(KIRI_INSTALL_TARGETS)
+    install(TARGETS ${KIRI_INSTALL_TARGETS}
+        EXPORT kiri_runtimeTargets
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/include/kiri_runtime.h"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+
+    install(EXPORT kiri_runtimeTargets
+        FILE kiri_runtimeTargets.cmake
+        NAMESPACE kiri_runtime::
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/kiri_runtime"
+    )
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/kiri_runtimeConfig.cmake.in")
+        configure_package_config_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/kiri_runtimeConfig.cmake.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/kiri_runtimeConfig.cmake"
+            INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/kiri_runtime"
+        )
+
+        write_basic_package_version_file(
+            "${CMAKE_CURRENT_BINARY_DIR}/kiri_runtimeConfigVersion.cmake"
+            VERSION "${PROJECT_VERSION}"
+            COMPATIBILITY SameMajorVersion
+        )
+
+        install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/kiri_runtimeConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/kiri_runtimeConfigVersion.cmake"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/kiri_runtime"
+        )
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Unit Tests & Native Benchmarks
 # ---------------------------------------------------------------------------
 if(KIRI_BUILD_TESTS)
@@ -159,7 +223,11 @@ if(KIRI_BUILD_TESTS)
     add_executable(test_kiri_c_api tests/test_c_api.cpp)
     target_link_libraries(test_kiri_c_api PRIVATE ${KIRI_TEST_LIB})
     target_include_directories(test_kiri_c_api PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/core)
-    target_compile_options(test_kiri_c_api PRIVATE -O2)
+    if(MSVC)
+        target_compile_options(test_kiri_c_api PRIVATE /O2 /EHsc)
+    else()
+        target_compile_options(test_kiri_c_api PRIVATE -O2)
+    endif()
     add_test(NAME kiri_c_api COMMAND test_kiri_c_api)
 
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/bench_native.cpp")

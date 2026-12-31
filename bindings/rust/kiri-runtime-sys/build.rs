@@ -6,6 +6,7 @@ use std::time::SystemTime;
 const WATCHED_CORE_FILES: &[&str] = &[
     "include/kiri_runtime.h",
     "core/kiri_common.hpp",
+    "core/kiri_wasm_compat.hpp",
     "core/kiri_cpu_kernels.cpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
@@ -21,24 +22,42 @@ struct LinuxOpenBlas {
     use_openblas_subdir_header: bool,
 }
 
+fn has_core_sources(root: &Path) -> bool {
+    root.join("include/kiri_runtime.h").is_file()
+        && root.join("core/kiri_cpu_kernels.cpp").is_file()
+        && root.join("core/kiri_graph_executor.cpp").is_file()
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    // bindings/rust/kiri-runtime-sys -> repo root is ../../../
-    let repo_root = manifest_dir
+    // Prefer repository root (../../../) when building inside the monorepo, and
+    // fall back automatically to vendored sources (vendor/) for standalone .crate builds.
+    let repo_candidate = manifest_dir
         .parent()
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
-        .expect("Failed to locate kiri-runtime repository root")
-        .to_path_buf();
+        .map(Path::to_path_buf);
 
-    let include_dir = repo_root.join("include");
-    let core_dir = repo_root.join("core");
-    let build_dir = repo_root.join("build");
+    let (source_root, repo_build_dir) = match repo_candidate {
+        Some(ref root) if has_core_sources(root) => (root.clone(), Some(root.join("build"))),
+        _ => {
+            let vendor_root = manifest_dir.join("vendor");
+            assert!(
+                has_core_sources(&vendor_root),
+                "Could not locate KIRI C++ core sources in either repo root or {}",
+                vendor_root.display()
+            );
+            (vendor_root, None)
+        }
+    };
+
+    let include_dir = source_root.join("include");
+    let core_dir = source_root.join("core");
 
     // Watch C/C++ headers and sources for rebuild triggers
     let mut latest_src_mtime: Option<SystemTime> = None;
     for rel in WATCHED_CORE_FILES {
-        let p = repo_root.join(rel);
+        let p = source_root.join(rel);
         println!("cargo:rerun-if-changed={}", p.display());
         if let Ok(meta) = std::fs::metadata(&p) {
             if let Ok(mt) = meta.modified() {
@@ -51,18 +70,34 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=KIRI_RUNTIME_LIB_DIR");
     println!("cargo:rerun-if-env-changed=KIRI_FORCE_BUILD_FROM_SOURCE");
+    println!("cargo:rerun-if-env-changed=KIRI_ENABLE_AVX2");
     println!("cargo:rerun-if-env-changed=CXX");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let is_msvc = target_env == "msvc";
     let force_source = env::var("KIRI_FORCE_BUILD_FROM_SOURCE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let enable_avx2 = env::var("KIRI_ENABLE_AVX2")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or_else(|_| {
+            env::var("CARGO_CFG_TARGET_FEATURE")
+                .map(|feats| feats.split(',').any(|f| f == "avx2"))
+                .unwrap_or(false)
+        });
 
     let linux_openblas = if target_os == "linux" {
         detect_linux_openblas()
     } else {
         LinuxOpenBlas::default()
+    };
+
+    let archive_name = if is_msvc {
+        "kiri_runtime.lib"
+    } else {
+        "libkiri_runtime.a"
     };
 
     // 1. Check explicit env override or up-to-date prebuilt ../../../build/libkiri_runtime.a
@@ -72,9 +107,10 @@ fn main() {
         env::var("KIRI_RUNTIME_LIB_DIR")
             .ok()
             .map(PathBuf::from)
-            .filter(|d| d.join("libkiri_runtime.a").is_file())
+            .filter(|d| d.join(archive_name).is_file())
             .or_else(|| {
-                let archive = build_dir.join("libkiri_runtime.a");
+                let build_dir = repo_build_dir.as_ref()?;
+                let archive = build_dir.join(archive_name);
                 if archive.is_file() && is_archive_fresh(&archive, latest_src_mtime) {
                     Some(build_dir.clone())
                 } else {
@@ -84,12 +120,12 @@ fn main() {
     };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let out_archive = out_dir.join("libkiri_runtime.a");
+    let out_archive = out_dir.join(archive_name);
 
     let lib_dir = if let Some(dir) = prebuilt_dir {
-        // Copy libkiri_runtime.a into OUT_DIR so the linker strictly links the static archive
-        // even when build/ also contains libkiri_runtime.dylib / libkiri_runtime.so.
-        let src_archive = dir.join("libkiri_runtime.a");
+        // Copy static archive into OUT_DIR so the linker strictly links the static archive
+        // even when build/ also contains a shared library.
+        let src_archive = dir.join(archive_name);
         println!("cargo:rerun-if-changed={}", src_archive.display());
         std::fs::copy(&src_archive, &out_archive).unwrap_or_else(|e| {
             panic!(
@@ -99,14 +135,18 @@ fn main() {
             )
         });
         out_dir
+    } else if is_msvc {
+        compile_static_lib_msvc(&include_dir, &core_dir, &out_dir, &target_arch, enable_avx2);
+        out_dir
     } else {
         // 2. Compile C++20 sources directly into OUT_DIR/libkiri_runtime.a
-        compile_static_lib(
+        compile_static_lib_unix(
             &include_dir,
             &core_dir,
             &out_dir,
             &target_os,
             &target_arch,
+            enable_avx2,
             &linux_openblas,
         );
         out_dir
@@ -279,12 +319,83 @@ fn find_cxx() -> String {
     panic!("No C++20 compiler found (tried $CXX, clang++, c++, g++)");
 }
 
-fn compile_static_lib(
+fn compile_static_lib_msvc(
+    include_dir: &Path,
+    core_dir: &Path,
+    out_dir: &Path,
+    target_arch: &str,
+    enable_avx2: bool,
+) {
+    let sources = [
+        core_dir.join("kiri_cpu_kernels.cpp"),
+        core_dir.join("kiri_graph_executor.cpp"),
+    ];
+    for src in &sources {
+        assert!(
+            src.is_file(),
+            "Missing required KIRI C++ core source: {}",
+            src.display()
+        );
+    }
+
+    let cl = env::var("CXX").unwrap_or_else(|_| "cl.exe".to_string());
+    let mut objs = Vec::with_capacity(sources.len());
+
+    for src in &sources {
+        let stem = src.file_stem().unwrap().to_string_lossy();
+        let obj = out_dir.join(format!("{stem}.obj"));
+
+        let mut cmd = Command::new(&cl);
+        cmd.arg("/nologo")
+            .arg("/std:c++20")
+            .arg("/O2")
+            .arg("/EHsc")
+            .arg("/MD")
+            .arg(format!("/I{}", include_dir.display()))
+            .arg(format!("/I{}", core_dir.display()));
+
+        if enable_avx2 && target_arch == "x86_64" {
+            cmd.arg("/arch:AVX2");
+        }
+
+        cmd.arg("/c").arg(src).arg(format!("/Fo{}", obj.display()));
+
+        let status = cmd
+            .status()
+            .unwrap_or_else(|e| panic!("Failed to spawn {}: {e}", cl));
+        assert!(
+            status.success(),
+            "MSVC C++ compilation failed for {} with status {}",
+            src.display(),
+            status
+        );
+        objs.push(obj);
+    }
+
+    let archive = out_dir.join("kiri_runtime.lib");
+    let _ = std::fs::remove_file(&archive);
+    let mut lib = Command::new("lib.exe");
+    lib.arg("/nologo")
+        .arg(format!("/OUT:{}", archive.display()));
+    for obj in &objs {
+        lib.arg(obj);
+    }
+    let status = lib.status().expect("Failed to invoke `lib.exe`");
+    assert!(
+        status.success(),
+        "Failed to archive {} (status {})",
+        archive.display(),
+        status
+    );
+}
+
+fn compile_static_lib_unix(
     include_dir: &Path,
     core_dir: &Path,
     out_dir: &Path,
     target_os: &str,
     target_arch: &str,
+    enable_avx2: bool,
     linux_openblas: &LinuxOpenBlas,
 ) {
     let sources = [
@@ -314,7 +425,7 @@ fn compile_static_lib(
             .arg(format!("-I{}", include_dir.display()))
             .arg(format!("-I{}", core_dir.display()));
 
-        if target_arch == "x86_64" {
+        if enable_avx2 && target_arch == "x86_64" {
             cmd.arg("-mavx2").arg("-mfma").arg("-mf16c");
         }
         if target_os == "macos" || target_os == "ios" {

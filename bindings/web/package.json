@@ -1,9 +1,28 @@
 {
   "name": "@yieldspace/kiri-runtime",
   "version": "0.1.0",
-  "description": "Browser-first WebAssembly (SIMD128) and WebGPU inference runtime with fused quantized kernels and a 30-op static-arena Graph IR executor.",
+  "description": "Browser-first WebAssembly (SIMD128) and WebGPU inference runtime with quantized kernels and a static-arena Graph IR executor.",
   "type": "module",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yieldspace/kiri-runtime.git",
+    "directory": "bindings/web"
+  },
+  "homepage": "https://github.com/yieldspace/kiri-runtime#readme",
+  "bugs": {
+    "url": "https://github.com/yieldspace/kiri-runtime/issues"
+  },
+  "keywords": [
+    "kiri-runtime",
+    "inference",
+    "webgpu",
+    "wasm",
+    "webassembly",
+    "simd128",
+    "safetensors",
+    "quantization"
+  ],
   "sideEffects": false,
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
@@ -15,6 +34,10 @@
     "./graph": {
       "types": "./src/index.d.ts",
       "import": "./src/graph_session.mjs"
+    },
+    "./bundle": {
+      "types": "./src/bundle_session.d.ts",
+      "import": "./src/bundle_session.mjs"
     },
     "./wasm": {
       "types": "./src/wasm_runtime.d.ts",
@@ -28,9 +51,13 @@
     "./kernels.wgsl": "./src/kernels.wgsl"
   },
   "files": [
+    "LICENSE",
+    "README.md",
     "src/index.mjs",
     "src/index.d.ts",
     "src/graph_session.mjs",
+    "src/bundle_session.mjs",
+    "src/bundle_session.d.ts",
     "src/wasm_runtime.mjs",
     "src/wasm_runtime.d.ts",
     "src/webgpu_runtime.mjs",

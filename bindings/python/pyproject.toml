@@ -5,13 +5,34 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "kiri-runtime"
 version = "0.1.0"
-description = "Lightweight inference runtime for quantized neural networks with fused CPU/CUDA/Metal/WASM/WebGPU kernels and static-arena graph execution."
+description = "Lightweight inference runtime for KIRI-family quantized models with static-arena Graph IR execution."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
+keywords = ["inference", "quantization", "machine-learning", "safetensors", "kiri"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "numpy>=1.24",
 ]
+
+[project.urls]
+Homepage = "https://github.com/yieldspace/kiri-runtime"
+Repository = "https://github.com/yieldspace/kiri-runtime"
+Issues = "https://github.com/yieldspace/kiri-runtime/issues"
 
 [project.optional-dependencies]
 torch = [
