@@ -2077,6 +2077,118 @@ static void test_universal_speech_tts_vision_llm_ops() {
     std::printf("  PASS Test H!\n");
 }
 
+static void test_pad_op_dynamic_and_modes() {
+    std::printf("[Test I] Native pad op (dynamic T, constant/ND/reflect/replicate)...\n");
+
+    // I.1: Dynamic last-axis constant pad with non-zero fill value
+    {
+        const char* ir_dyn = R"json({
+          "format": "kiri_graph_ir",
+          "version": 1,
+          "name": "pad_dyn_const",
+          "max_dims": { "T": 16, "T_pad": 21 },
+          "tensors": [
+            { "id": 0, "name": "x", "dtype": "f32", "shape": [1, 2, 16], "sym_shape": [1, 2, "T"] },
+            { "id": 1, "name": "y", "dtype": "f32", "shape": [1, 2, 21], "sym_shape": [1, 2, "T_pad"] }
+          ],
+          "inputs": [0],
+          "outputs": [1],
+          "ops": [
+            { "op": "pad", "inputs": [0], "outputs": [1], "weights": {}, "attrs": { "pads": [2, 3], "mode": "constant", "value": -1.5 } }
+          ]
+        })json";
+        auto empty_st = serialize_safetensors({make_st_entry("dummy", "F32", {1}, std::vector<float>{0.0f})});
+        KiriSession* sess = kiri_session_load_memory(
+            reinterpret_cast<const uint8_t*>(ir_dyn), std::strlen(ir_dyn),
+            empty_st.data(), empty_st.size(), 0);
+        CHECK(sess != nullptr, "I.1 session load failed");
+
+        for (int T : {5, 9}) {
+            std::vector<float> x(static_cast<size_t>(2 * T));
+            for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>(i + 1);
+            int64_t ish[3] = {1, 2, T};
+            CHECK(kiri_session_set_input_f32(sess, "x", x.data(), ish, 3) == KIRI_OK, "I.1 set input");
+
+            g_tracked_alloc_count = 0;
+            g_track_allocs = true;
+            int rc = kiri_session_run(sess);
+            g_track_allocs = false;
+            CHECK(rc == KIRI_OK && g_tracked_alloc_count == 0, "I.1 run failed or allocated");
+
+            const float* y = nullptr;
+            int64_t osh[KIRI_MAX_RANK] = {};
+            int ond = 0;
+            CHECK(kiri_session_get_output_f32(sess, "y", &y, osh, &ond) == KIRI_OK, "I.1 get output");
+            CHECK(ond == 3 && osh[0] == 1 && osh[1] == 2 && osh[2] == T + 5, "I.1 shape mismatch");
+            for (int c = 0; c < 2; ++c) {
+                for (int j = 0; j < T + 5; ++j) {
+                    float expected = (j >= 2 && j < 2 + T) ? x[static_cast<size_t>(c * T + (j - 2))] : -1.5f;
+                    CHECK(std::fabs(y[static_cast<size_t>(c * (T + 5) + j)] - expected) < 1e-6f, "I.1 value mismatch");
+                }
+            }
+        }
+        kiri_session_free(sess);
+    }
+
+    // I.2: Multi-axis ND pad + reflect + replicate
+    {
+        const char* ir_nd = R"json({
+          "format": "kiri_graph_ir",
+          "version": 1,
+          "name": "pad_nd_modes",
+          "tensors": [
+            { "id": 0, "name": "x", "dtype": "f32", "shape": [1, 2, 3] },
+            { "id": 1, "name": "y_nd", "dtype": "f32", "shape": [1, 4, 6] },
+            { "id": 2, "name": "y_ref", "dtype": "f32", "shape": [1, 2, 6] },
+            { "id": 3, "name": "y_rep", "dtype": "f32", "shape": [1, 2, 6] }
+          ],
+          "inputs": [0],
+          "outputs": [1, 2, 3],
+          "ops": [
+            { "op": "pad", "inputs": [0], "outputs": [1], "weights": {}, "attrs": { "pads": [1, 2, 1, 1], "mode": "constant", "value": 9.0 } },
+            { "op": "pad", "inputs": [0], "outputs": [2], "weights": {}, "attrs": { "pads": [1, 2], "mode": "reflect" } },
+            { "op": "pad", "inputs": [0], "outputs": [3], "weights": {}, "attrs": { "pads": [1, 2], "mode": "replicate" } }
+          ]
+        })json";
+        auto empty_st = serialize_safetensors({make_st_entry("dummy", "F32", {1}, std::vector<float>{0.0f})});
+        KiriSession* sess = kiri_session_load_memory(
+            reinterpret_cast<const uint8_t*>(ir_nd), std::strlen(ir_nd),
+            empty_st.data(), empty_st.size(), 0);
+        CHECK(sess != nullptr, "I.2 session load failed");
+
+        const float x[6] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+        int64_t ish[3] = {1, 2, 3};
+        CHECK(kiri_session_set_input_f32(sess, "x", x, ish, 3) == KIRI_OK, "I.2 set input");
+        CHECK(kiri_session_run(sess) == KIRI_OK, "I.2 run");
+
+        const float *y_nd = nullptr, *y_ref = nullptr, *y_rep = nullptr;
+        CHECK(kiri_session_get_output_f32(sess, "y_nd", &y_nd, nullptr, nullptr) == KIRI_OK, "I.2 get y_nd");
+        CHECK(kiri_session_get_output_f32(sess, "y_ref", &y_ref, nullptr, nullptr) == KIRI_OK, "I.2 get y_ref");
+        CHECK(kiri_session_get_output_f32(sess, "y_rep", &y_rep, nullptr, nullptr) == KIRI_OK, "I.2 get y_rep");
+
+        const float ref_nd[24] = {
+            9.f, 9.f, 9.f, 9.f, 9.f, 9.f,
+            9.f, 1.f, 2.f, 3.f, 9.f, 9.f,
+            9.f, 4.f, 5.f, 6.f, 9.f, 9.f,
+            9.f, 9.f, 9.f, 9.f, 9.f, 9.f,
+        };
+        const float ref_reflect[12] = {
+            2.f, 1.f, 2.f, 3.f, 2.f, 1.f,
+            5.f, 4.f, 5.f, 6.f, 5.f, 4.f,
+        };
+        const float ref_rep[12] = {
+            1.f, 1.f, 2.f, 3.f, 3.f, 3.f,
+            4.f, 4.f, 5.f, 6.f, 6.f, 6.f,
+        };
+        CHECK(max_abs_diff(y_nd, ref_nd, 24) < 1e-6f, "I.2 ND constant pad mismatch");
+        CHECK(max_abs_diff(y_ref, ref_reflect, 12) < 1e-6f, "I.2 reflect pad mismatch");
+        CHECK(max_abs_diff(y_rep, ref_rep, 12) < 1e-6f, "I.2 replicate pad mismatch");
+        kiri_session_free(sess);
+    }
+
+    std::printf("  PASS Test I!\n");
+}
+
 int main() {
     test_direct_c_abi_kernels();
     test_safetensors_loader();
@@ -2085,6 +2197,7 @@ int main() {
     test_e8_blas3_hybrid_m200();
     test_transformer_conformer_dynamic_t_and_fp16();
     test_universal_speech_tts_vision_llm_ops();
+    test_pad_op_dynamic_and_modes();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

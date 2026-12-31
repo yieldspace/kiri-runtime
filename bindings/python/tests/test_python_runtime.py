@@ -1128,6 +1128,204 @@ def test_export_universal_ops_schema_and_arena():
             assert m_spec.kv_k._pos == 0
 
 
+def test_export_pad_dynamic_nd_dtypes_and_modes():
+    class DynPadShift(nn.Module):
+        def __init__(self, c_in=4, c_out=6, k=3):
+            super().__init__()
+            self.k = k
+            self.proj = nn.Linear(c_in * k, c_out)
+
+        def forward(self, x):
+            # EquivConv1dAsLinear pattern: F.pad + dynamic relative slices + cat + linear
+            xp = F.pad(x, (self.k - 1, 1), mode="constant", value=0.0)
+            taps = []
+            for j in range(self.k):
+                rem = self.k - 1 - j
+                taps.append(xp[:, :, j : (-rem if rem > 0 else None)].transpose(1, 2))
+            cols = torch.cat(taps, dim=-1)
+            return self.proj(cols).transpose(1, 2)
+
+    class MultiModePad(nn.Module):
+        def forward(self, x, ids):
+            y_nd = F.pad(x, (1, 2, 1, 0), mode="constant", value=-1.5)
+            y_ref = F.pad(x, (0, 4), mode="reflect")
+            y_rep = F.pad(x, (2, 1), mode="replicate")
+            y_ids = F.pad(ids, (1, 0), mode="constant", value=7)
+            return y_nd, y_ref, y_rep, y_ids
+
+    torch.manual_seed(0)
+    m_dyn = DynPadShift().eval()
+    m_mm = MultiModePad().eval()
+
+    with tempfile.TemporaryDirectory(prefix="kiri_pad_test_") as td:
+        tdp = Path(td)
+        # 1. Dynamic-axis EquivConv1dAsLinear pad pattern
+        x_ex = torch.randn(1, 4, 11)
+        exp_dyn = export_kiri_graph(
+            m_dyn,
+            (x_ex,),
+            tdp / "dyn",
+            input_names=["x"],
+            output_names=["y"],
+            dynamic_axes={"x": {2: "L"}},
+            max_dims={"L": 32},
+        )
+        doc_dyn = json.loads(Path(exp_dyn["graph_path"]).read_text())
+        assert any(op["op"] == "pad" for op in doc_dyn["ops"])
+
+        # 2. Multi-axis ND, reflect, replicate, and int64 constant pad
+        x_mm = torch.randn(1, 3, 5)
+        ids_mm = torch.tensor([[1, 2, 3, 4]], dtype=torch.int64)
+        exp_mm = export_kiri_graph(
+            m_mm,
+            (x_mm, ids_mm),
+            tdp / "mm",
+            input_names=["x", "ids"],
+            output_names=["y_nd", "y_ref", "y_rep", "y_ids"],
+        )
+        # 3. FP16 multi-axis pad
+        exp_f16 = export_kiri_graph(
+            m_mm,
+            (x_mm, ids_mm),
+            tdp / "mm_f16",
+            input_names=["x", "ids"],
+            output_names=["y_nd", "y_ref", "y_rep", "y_ids"],
+            activation_dtype="f16",
+        )
+
+        if NativeSession.is_available():
+            with NativeSession.load(exp_dyn["graph_path"], exp_dyn["weights_path"]) as sess:
+                for L in (7, 13, 25):
+                    x_t = torch.randn(1, 4, L)
+                    with torch.no_grad():
+                        ref = m_dyn(x_t).numpy()
+                    got = sess.run({"x": x_t.numpy()})["y"]
+                    assert got.shape == ref.shape
+                    assert np.max(np.abs(got - ref)) < 1e-5
+                assert sess.arena_stats()["run_alloc_count"] == 0
+
+            with NativeSession.load(exp_mm["graph_path"], exp_mm["weights_path"]) as sess:
+                with torch.no_grad():
+                    r_nd, r_ref, r_rep, r_ids = m_mm(x_mm, ids_mm)
+                out = sess.run({"x": x_mm.numpy(), "ids": ids_mm.numpy()})
+                assert np.max(np.abs(out["y_nd"] - r_nd.numpy())) < 1e-6
+                assert np.max(np.abs(out["y_ref"] - r_ref.numpy())) < 1e-6
+                assert np.max(np.abs(out["y_rep"] - r_rep.numpy())) < 1e-6
+                assert np.array_equal(out["y_ids"], r_ids.numpy())
+                assert sess.arena_stats()["run_alloc_count"] == 0
+
+            doc_f16 = json.loads(Path(exp_f16["graph_path"]).read_text())
+            f16_pad_dtypes = [
+                doc_f16["tensors"][op["outputs"][0]]["dtype"]
+                for op in doc_f16["ops"] if op["op"] == "pad"
+            ]
+            assert f16_pad_dtypes.count("f16") == 3 and f16_pad_dtypes.count("i64") == 1
+            with NativeSession.load(exp_f16["graph_path"], exp_f16["weights_path"]) as sess:
+                with torch.no_grad():
+                    r_nd, r_ref, r_rep, r_ids = m_mm(x_mm, ids_mm)
+                out = sess.run({"x": x_mm.numpy(), "ids": ids_mm.numpy()})
+                assert np.max(np.abs(out["y_nd"] - r_nd.numpy())) < 5e-3
+                assert np.max(np.abs(out["y_ref"] - r_ref.numpy())) < 5e-3
+                assert np.max(np.abs(out["y_rep"] - r_rep.numpy())) < 5e-3
+                assert np.array_equal(out["y_ids"], r_ids.numpy())
+                assert sess.arena_stats()["run_alloc_count"] == 0
+
+
+def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
+    class DynReshapeMod(nn.Module):
+        def forward(self, x):
+            # (1, 8, T_in) -> (1, 8, -1, 4): must infer axis 2, NOT batch axis 0
+            return x.reshape(1, 8, -1, 4)
+
+    class LargeConcatMod(nn.Module):
+        def forward(self, x):
+            # 12 chunks (> MAX_IO=8) along axis 0 with dynamic last axis L
+            parts = [x + float(i) for i in range(12)]
+            return torch.cat(parts, dim=0)
+
+    class Slice1BroadcastMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("k", torch.tensor([[[1.0, 2.0, 3.0]]], dtype=torch.float32))
+
+        def forward(self, x):
+            # x: (1, 4, L) -> x[:, :, 0:1] must keep static dim 1 so broadcast gives [1, 4, 3]
+            return (x[:, :, 0:1] * 0.0) + self.k
+
+    with tempfile.TemporaryDirectory(prefix="kiri_irodori_fixes_") as td:
+        tdp = Path(td)
+        # 1. Dynamic reshape with explicit -1
+        m_r = DynReshapeMod().eval()
+        exp_r = export_kiri_graph(
+            m_r,
+            (torch.randn(1, 8, 12),),
+            tdp / "reshape",
+            input_names=["x"],
+            output_names=["y"],
+            dynamic_axes={"x": {2: "T_in"}},
+            max_dims={"T_in": 32},
+        )
+        doc_r = json.loads(Path(exp_r["graph_path"]).read_text())
+        rop = [op for op in doc_r["ops"] if op["op"] == "reshape"][0]
+        assert rop["attrs"]["shape"] == [1, 8, -1, 4], f"Unexpected reshape attr: {rop['attrs']}"
+
+        # 2. >8-input concat tree split
+        m_c = LargeConcatMod().eval()
+        exp_c = export_kiri_graph(
+            m_c,
+            (torch.randn(1, 3, 5),),
+            tdp / "concat12",
+            input_names=["x"],
+            output_names=["y"],
+            dynamic_axes={"x": {2: "L"}},
+            max_dims={"L": 16},
+        )
+        doc_c = json.loads(Path(exp_c["graph_path"]).read_text())
+        cat_ops = [op for op in doc_c["ops"] if op["op"] == "concat"]
+        assert len(cat_ops) >= 2 and all(len(op["inputs"]) <= 8 for op in cat_ops)
+
+        # 3. Static size-1 slice broadcast preserves static dim 3
+        m_s = Slice1BroadcastMod().eval()
+        exp_s = export_kiri_graph(
+            m_s,
+            (torch.randn(1, 4, 6),),
+            tdp / "slice1",
+            input_names=["x"],
+            output_names=["y"],
+            dynamic_axes={"x": {2: "L"}},
+            max_dims={"L": 16},
+        )
+        doc_s = json.loads(Path(exp_s["graph_path"]).read_text())
+        out_td = doc_s["tensors"][doc_s["outputs"][0]]
+        assert out_td["shape"] == [1, 4, 3], f"Unexpected slice1 broadcast shape: {out_td}"
+        assert out_td.get("sym_shape", [1, 4, 3]) == [1, 4, 3], f"Unexpected sym_shape: {out_td}"
+
+        if NativeSession.is_available():
+            with NativeSession.load(exp_r["graph_path"], exp_r["weights_path"]) as sess:
+                for T_in in (12, 20, 32):
+                    xt = torch.randn(1, 8, T_in)
+                    got = sess.run({"x": xt.numpy()})["y"]
+                    ref = m_r(xt).numpy()
+                    assert got.shape == ref.shape and np.max(np.abs(got - ref)) < 1e-6
+                assert sess.arena_stats()["run_alloc_count"] == 0
+
+            with NativeSession.load(exp_c["graph_path"], exp_c["weights_path"]) as sess:
+                for L in (5, 11):
+                    xt = torch.randn(1, 3, L)
+                    got = sess.run({"x": xt.numpy()})["y"]
+                    ref = m_c(xt).numpy()
+                    assert got.shape == ref.shape and np.max(np.abs(got - ref)) < 1e-6
+                assert sess.arena_stats()["run_alloc_count"] == 0
+
+            with NativeSession.load(exp_s["graph_path"], exp_s["weights_path"]) as sess:
+                for L in (4, 9):
+                    xt = torch.randn(1, 4, L)
+                    got = sess.run({"x": xt.numpy()})["y"]
+                    ref = m_s(xt).numpy()
+                    assert got.shape == ref.shape and np.max(np.abs(got - ref)) < 1e-6
+                assert sess.arena_stats()["run_alloc_count"] == 0
+
+
 if __name__ == "__main__":
     tests = [
         test_zero_kiri_imports_ast_and_subprocess,
@@ -1145,6 +1343,8 @@ if __name__ == "__main__":
         test_export_matmul_gqa_causal_sdpa_and_explicit_cast,
         test_conv_bn_algebraic_folding_and_unfolded_export,
         test_export_universal_ops_schema_and_arena,
+        test_export_pad_dynamic_nd_dtypes_and_modes,
+        test_export_dynamic_reshape_large_concat_and_slice1_broadcast,
     ]
     for fn in tests:
         fn()

@@ -308,6 +308,19 @@ inline void write_act_f32(uint8_t* ptr, KiriDType dt, size_t idx, float v) {
     else if (dt == KIRI_DTYPE_BF16) reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16(v);
 }
 
+inline void write_pad_const(uint8_t* ptr, KiriDType dt, size_t idx, float fval, int64_t ival) {
+    switch (dt) {
+        case KIRI_DTYPE_F32:  reinterpret_cast<float*>(ptr)[idx] = fval; break;
+        case KIRI_DTYPE_F16:  reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_f16(fval); break;
+        case KIRI_DTYPE_BF16: reinterpret_cast<uint16_t*>(ptr)[idx] = f32_to_bf16(fval); break;
+        case KIRI_DTYPE_I64:  reinterpret_cast<int64_t*>(ptr)[idx] = ival; break;
+        case KIRI_DTYPE_I32:  reinterpret_cast<int32_t*>(ptr)[idx] = static_cast<int32_t>(ival); break;
+        case KIRI_DTYPE_I8:   reinterpret_cast<int8_t*>(ptr)[idx] = static_cast<int8_t>(ival); break;
+        case KIRI_DTYPE_U8:   ptr[idx] = static_cast<uint8_t>(ival); break;
+        default: break;
+    }
+}
+
 inline bool is_float_dtype(KiriDType dt) {
     return dt == KIRI_DTYPE_F32 || dt == KIRI_DTYPE_F16 || dt == KIRI_DTYPE_BF16;
 }
@@ -676,6 +689,7 @@ enum class OpKind : uint8_t {
     Reshape,
     Concat,
     Slice,
+    Pad,
     RelShift,
     Stft,
     Istft,
@@ -1151,6 +1165,9 @@ struct CompiledOp {
     kiri::Arr<int64_t, KIRI_MAX_RANK> out_strides{};
     kiri::Arr<int, KIRI_MAX_RANK> perm{};
     kiri::Arr<int64_t, MAX_IO> concat_dims{};
+    kiri::Arr<int64_t, KIRI_MAX_RANK> pad_before{};
+    kiri::Arr<int64_t, KIRI_MAX_RANK> pad_after{};
+    int64_t pad_int_value = 0;
 
     // LICM slot index (-1 if none)
     int licm_idx = -1;
@@ -2116,6 +2133,35 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
             sout.dims[cop.axis] = cop.out_axis_dim;
             break;
         }
+        case OpKind::Pad: {
+            const int nd = s0.ndim;
+            if (nd <= 0 || nd > KIRI_MAX_RANK) return false;
+            sout.ndim = nd;
+            cop.ndim = nd;
+            for (int d = 0; d < nd; ++d) {
+                const int64_t in_d = s0.dims[d];
+                const int64_t pb = cop.pad_before[d];
+                const int64_t pa = cop.pad_after[d];
+                const int64_t out_d = in_d + pb + pa;
+                if (out_d < 0) return false;
+                if (cop.pad_mode != PadMode::Zero) {
+                    if (pb < 0 || pa < 0 || in_d <= 0) return false;
+                    if (cop.pad_mode == PadMode::Reflect && (pb >= in_d || pa >= in_d)) return false;
+                    if (cop.pad_mode == PadMode::Circular && (pb > in_d || pa > in_d)) return false;
+                }
+                sout.dims[d] = out_d;
+                cop.shape[d] = in_d;
+            }
+            int64_t st_in = 1;
+            int64_t st_out = 1;
+            for (int d = nd - 1; d >= 0; --d) {
+                cop.strides_a[d] = st_in;
+                cop.out_strides[d] = st_out;
+                st_in *= s0.dims[d];
+                st_out *= sout.dims[d];
+            }
+            break;
+        }
         case OpKind::RelShift: {
             if (s0.ndim < 2) return false;
             const int nd = s0.ndim;
@@ -2404,6 +2450,7 @@ bool validate_op_layout(const CompiledOp& op) {
         case OpKind::Transpose:
         case OpKind::Reshape:
         case OpKind::Slice:
+        case OpKind::Pad:
         case OpKind::LengthRegulate:
             return op.in_dtypes[0] == op.out_dtype;
         case OpKind::Argmax:
@@ -3392,6 +3439,69 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             for (int i = 0; i < ax; ++i) cop.outer_size *= in0_td->shape[i];
             cop.inner_size = 1;
             for (int i = ax + 1; i < nd; ++i) cop.inner_size *= in0_td->shape[i];
+        }
+        else if (name == "pad") {
+            cop.kind = OpKind::Pad;
+            if (!in0_td || !out_td) { err = "pad missing input/output"; return false; }
+            const int nd = static_cast<int>(in0_td->shape.size());
+            if (nd <= 0 || nd > KIRI_MAX_RANK || static_cast<int>(out_td->shape.size()) != nd) {
+                err = "pad rank mismatch or exceeds KIRI_MAX_RANK"; return false;
+            }
+            const Str mode_str = od.attrs.get_string("mode", "constant");
+            if (!parse_padding(mode_str, cop.pad_mode)) {
+                err = "pad unsupported mode: " + mode_str; return false;
+            }
+            cop.f0 = static_cast<float>(od.attrs.get_double("value", 0.0));
+            cop.pad_int_value = od.attrs.get_int("value", static_cast<int64_t>(cop.f0));
+            for (int d = 0; d < nd; ++d) {
+                cop.pad_before[d] = 0;
+                cop.pad_after[d] = 0;
+            }
+            const json::Value* pads_val = od.attrs.find("pads");
+            if (!pads_val || !pads_val->is_array()) {
+                err = "pad requires array attribute 'pads'"; return false;
+            }
+            const size_t n_pads = pads_val->arr_val.size();
+            if ((n_pads & 1u) != 0 || n_pads > static_cast<size_t>(2 * nd)) {
+                err = "pad 'pads' must have even length <= 2 * rank"; return false;
+            }
+            for (size_t k = 0; k < n_pads / 2; ++k) {
+                const int ax = nd - 1 - static_cast<int>(k);
+                cop.pad_before[ax] = pads_val->arr_val[2 * k].as_int(0);
+                cop.pad_after[ax] = pads_val->arr_val[2 * k + 1].as_int(0);
+            }
+            cop.ndim = nd;
+            int64_t out_dims_tmp[KIRI_MAX_RANK] = {};
+            for (int d = 0; d < nd; ++d) {
+                const int64_t in_d = in0_td->shape[d];
+                const int64_t pb = cop.pad_before[d];
+                const int64_t pa = cop.pad_after[d];
+                const int64_t out_d = in_d + pb + pa;
+                if (out_d < 0 || out_d > out_td->shape[d]) {
+                    err = "pad output shape mismatch on axis"; return false;
+                }
+                if (cop.pad_mode != PadMode::Zero) {
+                    if (pb < 0 || pa < 0 || in_d <= 0) {
+                        err = "non-constant pad requires non-negative pads and positive dim"; return false;
+                    }
+                    if (cop.pad_mode == PadMode::Reflect && (pb >= in_d || pa >= in_d)) {
+                        err = "reflect pad must be strictly smaller than input dimension"; return false;
+                    }
+                    if (cop.pad_mode == PadMode::Circular && (pb > in_d || pa > in_d)) {
+                        err = "circular pad must be <= input dimension"; return false;
+                    }
+                }
+                cop.shape[d] = in_d;
+                out_dims_tmp[d] = out_d;
+            }
+            int64_t st_in = 1;
+            int64_t st_out = 1;
+            for (int d = nd - 1; d >= 0; --d) {
+                cop.strides_a[d] = st_in;
+                cop.out_strides[d] = st_out;
+                st_in *= in0_td->shape[d];
+                st_out *= out_dims_tmp[d];
+            }
         }
         else if (name == "batch_norm") {
             cop.kind = OpKind::BatchNorm;
@@ -5461,6 +5571,91 @@ int execute_op(KiriSession& sess, CompiledOp& op) {
                 const uint8_t* src = op.in_ptrs[0] + static_cast<size_t>(o) * in_outer_stride + start_bytes;
                 uint8_t* dst = op.out_ptr + static_cast<size_t>(o) * out_outer_stride;
                 kiri::mem_copy(dst, src, out_outer_stride);
+            }
+            return KIRI_OK;
+        }
+
+        case OpKind::Pad: {
+            if (op.out_numel == 0) return KIRI_OK;
+            const int nd = op.ndim;
+            const size_t elem_sz = dtype_nbytes(op.out_dtype);
+
+            bool all_zero_pads = true;
+            bool last_axis_only = (op.pad_mode == PadMode::Zero);
+            for (int d = 0; d < nd; ++d) {
+                if (op.pad_before[d] != 0 || op.pad_after[d] != 0) all_zero_pads = false;
+                if (d < nd - 1 && (op.pad_before[d] != 0 || op.pad_after[d] != 0)) last_axis_only = false;
+            }
+            if (all_zero_pads) {
+                if (op.out_ptr != op.in_ptrs[0]) {
+                    kiri::mem_copy(op.out_ptr, op.in_ptrs[0], op.out_numel * elem_sz);
+                }
+                return KIRI_OK;
+            }
+
+            const int64_t pb_last = op.pad_before[nd - 1];
+            const int64_t pa_last = op.pad_after[nd - 1];
+            if (last_axis_only && pb_last >= 0 && pa_last >= 0) {
+                const int64_t in_last = op.shape[nd - 1];
+                const int64_t out_last = in_last + pb_last + pa_last;
+                const size_t outer = op.out_numel / static_cast<size_t>(out_last);
+                const bool zero_fill = (op.f0 == 0.0f && op.pad_int_value == 0);
+                const size_t in_row_bytes = static_cast<size_t>(in_last) * elem_sz;
+                for (size_t o = 0; o < outer; ++o) {
+                    const size_t dst_base = o * static_cast<size_t>(out_last);
+                    const uint8_t* src_ptr = op.in_ptrs[0] + o * in_row_bytes;
+                    if (pb_last > 0) {
+                        if (zero_fill) {
+                            kiri::mem_set(op.out_ptr + dst_base * elem_sz, 0, static_cast<size_t>(pb_last) * elem_sz);
+                        } else {
+                            for (int64_t j = 0; j < pb_last; ++j) {
+                                write_pad_const(op.out_ptr, op.out_dtype, dst_base + static_cast<size_t>(j), op.f0, op.pad_int_value);
+                            }
+                        }
+                    }
+                    if (in_last > 0) {
+                        kiri::mem_copy(op.out_ptr + (dst_base + static_cast<size_t>(pb_last)) * elem_sz, src_ptr, in_row_bytes);
+                    }
+                    if (pa_last > 0) {
+                        const size_t r_base = dst_base + static_cast<size_t>(pb_last + in_last);
+                        if (zero_fill) {
+                            kiri::mem_set(op.out_ptr + r_base * elem_sz, 0, static_cast<size_t>(pa_last) * elem_sz);
+                        } else {
+                            for (int64_t j = 0; j < pa_last; ++j) {
+                                write_pad_const(op.out_ptr, op.out_dtype, r_base + static_cast<size_t>(j), op.f0, op.pad_int_value);
+                            }
+                        }
+                    }
+                }
+                return KIRI_OK;
+            }
+
+            // General ND path: arbitrary axes, negative crop pads, and constant/reflect/replicate/circular modes
+            for (size_t idx = 0; idx < op.out_numel; ++idx) {
+                size_t rem = idx;
+                size_t src_off = 0;
+                bool fill_const = false;
+                for (int d = 0; d < nd; ++d) {
+                    const int64_t out_st = op.out_strides[d];
+                    const int64_t c = static_cast<int64_t>(rem / static_cast<size_t>(out_st));
+                    rem %= static_cast<size_t>(out_st);
+                    const int64_t src_c = c - op.pad_before[d];
+                    const int64_t in_d = op.shape[d];
+                    if (src_c >= 0 && src_c < in_d) {
+                        src_off += static_cast<size_t>(src_c * op.strides_a[d]);
+                    } else if (op.pad_mode == PadMode::Zero) {
+                        fill_const = true;
+                        break;
+                    } else {
+                        const int mapped = padded_index(static_cast<int>(src_c), static_cast<int>(in_d), op.pad_mode);
+                        src_off += static_cast<size_t>(mapped) * static_cast<size_t>(op.strides_a[d]);
+                    }
+                }
+                if (fill_const) {
+                    write_pad_const(op.out_ptr, op.out_dtype, idx, op.f0, op.pad_int_value);
+                } else {
+                    kiri::mem_copy(op.out_ptr + idx * elem_sz, op.in_ptrs[0] + src_off * elem_sz, elem_sz);
+                }
             }
             return KIRI_OK;
         }

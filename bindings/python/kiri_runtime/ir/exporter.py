@@ -586,7 +586,7 @@ class _GraphBuilder:
         sym_exprs: Optional[Sequence[SymDim]] = None,
         shape_override: Optional[Sequence[int]] = None,
     ) -> "_TracedTensor":
-        if dtype_override is None and op in ("transpose", "reshape", "slice", "kv_cache_update", "length_regulate", "gather"):
+        if dtype_override is None and op in ("transpose", "reshape", "slice", "pad", "kv_cache_update", "length_regulate", "gather"):
             dtype_override = self.tensors[inputs[0]]["dtype"]
         if op in ("w4_linear", "w8_linear", "shared_fwht", "e8_linear"):
             # The kernel writes the same element width that it reads. Preserve
@@ -678,6 +678,7 @@ class _GraphBuilder:
         in_tid: int,
         in_concrete: Tuple[int, ...],
         out_concrete: Tuple[int, ...],
+        preferred_ax: Optional[int] = None,
     ) -> Tuple[List[SymDim], Optional[List[int]]]:
         in_exprs = self.get_sym_exprs(in_tid)
         dyn_indices = [i for i, e in enumerate(in_exprs) if isinstance(e, str)]
@@ -694,13 +695,38 @@ class _GraphBuilder:
                 if i != di:
                     in_static_prod *= int(d)
 
-            # First try exact positional / unique dimension matching
-            # Case A: Same leading static dims and trailing dims split/merged
             out_exprs: List[SymDim] = [int(d) for d in out_concrete]
             out_attr: List[int] = [int(d) for d in out_concrete]
 
-            # Find which output axis carries the dynamic dim.
-            # Prefer an axis whose concrete value equals c_dyn AND whose complementary static product equals in_static_prod.
+            def _try_axis(j: int) -> Optional[SymDim]:
+                od_i = int(out_concrete[j])
+                if od_i <= 0 or c_dyn <= 0:
+                    return None
+                rem_prod = 1
+                for k, other in enumerate(out_concrete):
+                    if k != j:
+                        rem_prod *= int(other)
+                if od_i == c_dyn and rem_prod == in_static_prod:
+                    return sym_e
+                if od_i % c_dyn == 0:
+                    mult = od_i // c_dyn
+                    if rem_prod * mult == in_static_prod:
+                        return f"({sym_e}*{mult})" if mult != 1 else sym_e
+                if od_i > 1 and c_dyn % od_i == 0:
+                    div = c_dyn // od_i
+                    if rem_prod == in_static_prod * div:
+                        return f"({sym_e}//{div})" if div != 1 else sym_e
+                return None
+
+            # 1. Honor explicit `-1` axis from `.reshape(..., -1, ...)` / `.view(...)`
+            if preferred_ax is not None and 0 <= preferred_ax < len(out_concrete):
+                expr_p = _try_axis(preferred_ax)
+                if expr_p is not None:
+                    out_exprs[preferred_ax] = expr_p
+                    out_attr[preferred_ax] = -1
+                    return out_exprs, out_attr
+
+            # 2. Exact match: concrete value == c_dyn AND complementary static product == in_static_prod
             matched_ax: Optional[int] = None
             candidates: List[int] = []
             for j, od in enumerate(out_concrete):
@@ -714,18 +740,15 @@ class _GraphBuilder:
             if len(candidates) == 1:
                 matched_ax = candidates[0]
             elif len(candidates) > 1:
-                # Prefer matching axis index if present, else first non-1 candidate
-                if di in candidates:
-                    matched_ax = di
-                else:
-                    matched_ax = candidates[0]
+                matched_ax = di if di in candidates else candidates[0]
 
             if matched_ax is not None:
                 out_exprs[matched_ax] = sym_e
                 out_attr[matched_ax] = -1
                 return out_exprs, out_attr
 
-            # Fallback: find single output axis whose value is a multiple or divisor of c_dyn
+            # 3. Fallback: multiple or non-trivial divisor (never match od_i == 1 as divisor of c_dyn > 1)
+            fb_candidates: List[Tuple[bool, int, SymDim]] = []
             for j, od in enumerate(out_concrete):
                 od_i = int(od)
                 if od_i <= 0 or c_dyn <= 0:
@@ -734,18 +757,23 @@ class _GraphBuilder:
                 for k, other in enumerate(out_concrete):
                     if k != j:
                         rem_prod *= int(other)
+                same_static = j < len(in_exprs) and isinstance(in_exprs[j], int) and int(in_exprs[j]) == od_i
                 if od_i % c_dyn == 0:
                     mult = od_i // c_dyn
                     if rem_prod * mult == in_static_prod:
-                        out_exprs[j] = f"({sym_e}*{mult})" if mult != 1 else sym_e
-                        out_attr[j] = -1
-                        return out_exprs, out_attr
-                if c_dyn % od_i == 0:
+                        fb_candidates.append((same_static, j, f"({sym_e}*{mult})" if mult != 1 else sym_e))
+                        continue
+                if od_i > 1 and c_dyn % od_i == 0:
                     div = c_dyn // od_i
                     if rem_prod == in_static_prod * div:
-                        out_exprs[j] = f"({sym_e}//{div})" if div != 1 else sym_e
-                        out_attr[j] = -1
-                        return out_exprs, out_attr
+                        fb_candidates.append((same_static, j, f"({sym_e}//{div})" if div != 1 else sym_e))
+            if fb_candidates:
+                # Prefer axes that did NOT preserve an unchanged static dim at the same index
+                fb_candidates.sort(key=lambda item: (item[0], item[1]))
+                _, best_j, best_expr = fb_candidates[0]
+                out_exprs[best_j] = best_expr
+                out_attr[best_j] = -1
+                return out_exprs, out_attr
 
         return [int(d) for d in out_concrete], None
 
@@ -2692,8 +2720,26 @@ class _TracedTensor(torch.Tensor):
                 product = ("(" + "*".join(map(str, span)) + ")"
                            if any(isinstance(d, str) for d in span) else math.prod(span))
                 return builder._reshape(x_t, raw_out, dims[:start] + [product] + dims[end + 1:])
+            preferred_ax: Optional[int] = None
+            req_shape: Optional[Sequence[Any]] = None
+            if "shape" in kwargs and isinstance(kwargs["shape"], (tuple, list)):
+                req_shape = kwargs["shape"]
+            elif len(args) == 2 and isinstance(args[1], (tuple, list)):
+                req_shape = args[1]
+            elif len(args) > 1:
+                req_shape = args[1:]
+            if req_shape is not None and len(req_shape) == raw_out.ndim:
+                neg1_axes = [
+                    i for i, d in enumerate(req_shape)
+                    if isinstance(d, (int, torch.SymInt)) and not isinstance(d, bool) and int(d) == -1
+                ]
+                if len(neg1_axes) == 1:
+                    preferred_ax = neg1_axes[0]
             out_sym, shape_attr = builder._infer_reshape_sym_and_attr(
-                args[0].kiri_tid, tuple(int(d) for d in args[0]._raw.shape), tuple(int(d) for d in raw_out.shape)
+                args[0].kiri_tid,
+                tuple(int(d) for d in args[0]._raw.shape),
+                tuple(int(d) for d in raw_out.shape),
+                preferred_ax=preferred_ax,
             )
             attrs = {"shape": shape_attr} if shape_attr is not None else None
             return builder.emit_op("reshape", [args[0].kiri_tid], raw_out, attrs=attrs, sym_exprs=out_sym)
@@ -2723,19 +2769,44 @@ class _TracedTensor(torch.Tensor):
             return builder.emit_op("transpose", [args[0].kiri_tid], raw_out, attrs={"perm": perm}, sym_exprs=out_sym)
 
         if func in (torch.cat, torch.concat) and isinstance(args[0], (list, tuple)):
-            t_list = args[0]
+            t_list = list(args[0])
             if all(isinstance(x, _TracedTensor) for x in t_list):
                 ax = int(kwargs.get("dim", args[1] if len(args) > 1 else 0))
                 nd = t_list[0]._raw.ndim
                 ax_norm = ax % nd
-                out_sym = list(builder.get_sym_exprs(t_list[0].kiri_tid))
-                cat_dims = [builder.get_sym_exprs(x.kiri_tid)[ax_norm] for x in t_list]
-                if all(isinstance(d, int) for d in cat_dims):
-                    out_sym[ax_norm] = sum(int(d) for d in cat_dims)
-                else:
-                    out_sym[ax_norm] = "(" + "+".join(str(d) for d in cat_dims) + ")"
+
+                def _cat_sym(items: Sequence[_TracedTensor]) -> List[SymDim]:
+                    sym = list(builder.get_sym_exprs(items[0].kiri_tid))
+                    cat_dims = [builder.get_sym_exprs(x.kiri_tid)[ax_norm] for x in items]
+                    if all(isinstance(d, int) for d in cat_dims):
+                        sym[ax_norm] = sum(int(d) for d in cat_dims)
+                    else:
+                        sym[ax_norm] = "(" + "+".join(str(d) for d in cat_dims) + ")"
+                    return sym
+
+                # CompiledOp::MAX_IO is 8 in kiri-runtime; tree-split wider concats automatically.
+                current = t_list
+                while len(current) > 8:
+                    nxt: List[_TracedTensor] = []
+                    for i in range(0, len(current), 8):
+                        chunk = current[i : i + 8]
+                        if len(chunk) == 1:
+                            nxt.append(chunk[0])
+                        else:
+                            chunk_raw = torch.cat([x._raw for x in chunk], dim=ax_norm)
+                            nxt.append(
+                                builder.emit_op(
+                                    "concat",
+                                    [x.kiri_tid for x in chunk],
+                                    chunk_raw,
+                                    attrs={"axis": ax_norm},
+                                    sym_exprs=_cat_sym(chunk),
+                                )
+                            )
+                    current = nxt
+
                 return builder.emit_op(
-                    "concat", [x.kiri_tid for x in t_list], raw_out, attrs={"axis": ax_norm}, sym_exprs=out_sym
+                    "concat", [x.kiri_tid for x in current], raw_out, attrs={"axis": ax_norm}, sym_exprs=_cat_sym(current)
                 )
 
         if func in (torch.chunk, torch.Tensor.chunk, torch.split, torch.Tensor.split) and isinstance(args[0], _TracedTensor):
@@ -2805,12 +2876,15 @@ class _TracedTensor(torch.Tensor):
                         slice_attrs["end"] = int(sl.stop)
 
                     if isinstance(in_sym[ax], str):
-                        # Clipped slice lengths are piecewise linear. Mixed signs
-                        # can reach their maximum below max_dims.
-                        limit = builder.tensors[args[0].kiri_tid]["shape"][ax]
-                        points = [limit, *[abs(v) for v in (sl.start, sl.stop) if v is not None and abs(v) < limit]]
-                        capacity = max(len(range(*sl.indices(n))) for n in points)
-                        out_sym[ax] = builder._runtime_extent(capacity)
+                        if (sl.start in (0, None) and sl.stop == 1) or (sl.start == -1 and sl.stop is None):
+                            out_sym[ax] = 1
+                        else:
+                            # Clipped slice lengths are piecewise linear. Mixed signs
+                            # can reach their maximum below max_dims.
+                            limit = builder.tensors[args[0].kiri_tid]["shape"][ax]
+                            points = [limit, *[abs(v) for v in (sl.start, sl.stop) if v is not None and abs(v) < limit]]
+                            capacity = max(len(range(*sl.indices(n))) for n in points)
+                            out_sym[ax] = builder._runtime_extent(capacity)
                     else:
                         # Static arenas require positive capacities. Represent
                         # an empty slice with a runtime length of zero instead.
@@ -2823,6 +2897,37 @@ class _TracedTensor(torch.Tensor):
                         attrs=slice_attrs,
                         sym_exprs=out_sym,
                     )
+
+        if func is F.pad and isinstance(args[0], _TracedTensor):
+            x_t = args[0]
+            pad_arg = args[1] if len(args) > 1 else kwargs["pad"]
+            mode = str(args[2] if len(args) > 2 else kwargs.get("mode", "constant")).lower()
+            val = args[3] if len(args) > 3 else kwargs.get("value", None)
+            pads = [int(p) for p in pad_arg]
+            nd = x_t._raw.ndim
+            if len(pads) % 2 != 0 or len(pads) > 2 * nd:
+                raise ValueError(f"F.pad expects even pad tuple of length <= {2 * nd}, got {pads}")
+            if all(p == 0 for p in pads):
+                return builder.wrap(raw_out, x_t.kiri_tid)
+            out_sym = list(builder.get_sym_exprs(x_t.kiri_tid))
+            for k in range(len(pads) // 2):
+                ax = nd - 1 - k
+                delta = pads[2 * k] + pads[2 * k + 1]
+                if delta == 0:
+                    continue
+                if isinstance(out_sym[ax], int):
+                    out_sym[ax] = int(out_sym[ax]) + delta
+                elif delta > 0:
+                    out_sym[ax] = f"({out_sym[ax]}+{delta})"
+                else:
+                    out_sym[ax] = f"({out_sym[ax]}-{abs(delta)})"
+            pad_attrs: Dict[str, Any] = {"pads": pads, "mode": mode}
+            if mode == "constant":
+                if x_t._raw.is_floating_point():
+                    pad_attrs["value"] = 0.0 if val is None else float(val)
+                else:
+                    pad_attrs["value"] = 0 if val is None else int(val)
+            return builder.emit_op("pad", [x_t.kiri_tid], raw_out, attrs=pad_attrs, sym_exprs=out_sym)
 
         # Even when a cast is a no-op on the trace input, it can specify a
         # different dtype from the exporter's default activation precision.
