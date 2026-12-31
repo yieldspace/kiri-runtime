@@ -560,6 +560,7 @@ function buildMinimalSafetensors(tensors) {
 
 async function runBrowserSelfTest() {
   btnSelfTest.disabled = true;
+  selfTestLog.hidden = false;
   selfTestLog.textContent = "Loading KIRI Runtime ES module…\n";
   try {
     const { mod, wasmUrl } = await loadRuntimeModule();
@@ -631,19 +632,42 @@ async function runBrowserSelfTest() {
   }
 }
 
-// Event Listeners
-document.querySelectorAll(".tab-btn").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    const target = btn.dataset.tab;
-    document.querySelectorAll(".tab-btn").forEach((b) => {
-      b.classList.toggle("active", b === btn);
-      b.setAttribute("aria-selected", String(b === btn));
+// Quick Start language tabs + copy button
+const codeTabs = document.querySelectorAll(".code-tab");
+const codePanes = document.querySelectorAll(".code-pane");
+const btnCopyCode = $("btn-copy-code");
+
+codeTabs.forEach((tab) => {
+  tab.addEventListener("click", () => {
+    const lang = tab.dataset.lang;
+    codeTabs.forEach((t) => {
+      t.classList.toggle("active", t === tab);
+      t.setAttribute("aria-selected", String(t === tab));
     });
-    document.querySelectorAll(".tab-panel").forEach((p) => {
-      p.classList.toggle("active", p.id === `tab-${target}`);
+    codePanes.forEach((p) => {
+      p.classList.toggle("active", p.dataset.langPane === lang);
     });
   });
 });
+
+if (btnCopyCode) {
+  btnCopyCode.addEventListener("click", async () => {
+    const activePane = document.querySelector(".code-pane.active");
+    if (!activePane) return;
+    try {
+      await navigator.clipboard.writeText(activePane.textContent || "");
+      btnCopyCode.textContent = "Copied!";
+      setTimeout(() => {
+        btnCopyCode.textContent = "Copy";
+      }, 1500);
+    } catch (_) {
+      btnCopyCode.textContent = "Copy failed";
+      setTimeout(() => {
+        btnCopyCode.textContent = "Copy";
+      }, 1500);
+    }
+  });
+}
 
 maxTokensSlider.addEventListener("input", () => {
   maxTokensVal.textContent = maxTokensSlider.value;
