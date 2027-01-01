@@ -37,529 +37,434 @@ inline size_t align_up_sz(size_t v, size_t a) noexcept {
     return (v + (a - 1)) & ~(a - 1);
 }
 
-struct TrellisCudaParams {
-    uint32_t M, N, K;
-    uint32_t L, k_bits, tile_n, group_size, n_groups;
-    uint32_t n_full, tb_full, tb_last;
-    uint64_t full_region;
-    uint32_t codebook_mode, seed;
-    uint32_t x_dt, s_dt, sr_dt, b_dt, out_dt, res_dt;
-    uint32_t has_scale_row, has_bias, fused_act, fused_res;
-    float res_alpha;
+// Each projection keeps its own compressed bitstream, scale rows and output.
+// The launch is passed by value so graph replay needs no descriptor upload.
+struct TrellisSlice {
+    const uint8_t *codes, *scales, *scale_row, *bias;
+    uint8_t* out;
+    unsigned N, blocks, sr_dt, b_dt;
+    bool packed;
 };
 
-__device__ __forceinline__ float trellis_cuda_load_f32(const uint8_t* ptr, size_t idx, uint32_t dt) {
-    if (dt == 0u) return reinterpret_cast<const float*>(ptr)[idx];
-    if (dt == 1u) return kiri::trellis::f16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
-    if (dt == 2u) return kiri::trellis::bf16_to_f32(reinterpret_cast<const uint16_t*>(ptr)[idx]);
-    return 0.0f;
-}
+struct TrellisLaunch {
+    TrellisSlice first, second, third;
+    const uint8_t *x, *res, *lut;
+    const uint8_t *original, *columns, *values;
+    const int32_t* row_ptr;
+    unsigned value_dt, original_dt;
+    bool short_col;
+    unsigned M, K, tile_n, tile_bytes, blocks_per_tile, mask, bits, group_size, groups;
+    unsigned x_dt, s_dt, out_dt, res_dt, act;
+    float alpha;
 
-__device__ __forceinline__ void trellis_cuda_store_f32(uint8_t* ptr, size_t idx, uint32_t dt, float v) {
-    if (dt == 0u) {
-        reinterpret_cast<float*>(ptr)[idx] = v;
-    } else if (dt == 1u) {
-        reinterpret_cast<uint16_t*>(ptr)[idx] = kiri::trellis::f32_to_f16_rne(v);
-    } else if (dt == 2u) {
-        uint32_t bits = __float_as_uint(v);
-        reinterpret_cast<uint16_t*>(ptr)[idx] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+    __device__ __forceinline__ TrellisSlice slice(unsigned& block) const {
+        if (block < first.blocks) return first;
+        block -= first.blocks;
+        if (block < second.blocks) return second;
+        block -= second.blocks;
+        return third;
+    }
+};
+
+// Build one table per distinct procedural codebook, never a dense weight
+// matrix. The two ih4 integers are represented exactly in a half2.
+__global__ void kiri_cuda_trellis_table(uint8_t* table, unsigned seed, unsigned size, bool ih4) {
+    const unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= size) return;
+    if (ih4) {
+        int a, b;
+        kiri::trellis::decode_ih4_int(w, seed, a, b);
+        reinterpret_cast<__half2*>(table)[w] = __floats2half2_rn(float(a), float(b));
+    } else {
+        float u, v;
+        kiri::trellis::decode_gauss_inv(w, seed, u, v);
+        reinterpret_cast<float2*>(table)[w] = make_float2(u, v);
     }
 }
 
-// Fast K-parallel GEMV kernel for M <= 4:
-//   blockDim = (32, 16) -> 32 threads (64 rows) x 16 K-parallel workers per block.
-//   If n_groups >= 16, strides whole groups (1 scale load per group); else strides k inside each group.
-__global__ void kiri_cuda_trellis_gemv_kpar(
-    const uint8_t* __restrict__ x,
-    const uint8_t* __restrict__ codes,
-    const uint8_t* __restrict__ scales,
-    const uint8_t* __restrict__ scale_row,
-    const uint8_t* __restrict__ bias,
-    const float* __restrict__ lut,
-    uint8_t* __restrict__ out,
-    const uint8_t* __restrict__ res,
-    TrellisCudaParams p
-) {
-    const uint32_t sub_per_tile = (p.tile_n + 63u) / 64u;
-    const uint32_t tile_p = blockIdx.x / sub_per_tile;
-    const uint32_t sub_idx = blockIdx.x - tile_p * sub_per_tile;
-    const uint32_t m = blockIdx.y;
-    const uint32_t r0 = tile_p * p.tile_n;
-    if (m >= p.M || r0 >= p.N) return;
-
-    const uint32_t tx = threadIdx.x; // 0..31
-    const uint32_t ty = threadIdx.y; // 0..15
-    const uint32_t r1 = min(p.N, r0 + p.tile_n);
-    const uint32_t tile_steps = ((r1 - r0) + 1u) >> 1u;
-    const uint32_t t = sub_idx * 32u + tx;
-    const bool valid_t = (t < tile_steps);
-
-    const uint32_t tb = (tile_p < p.n_full) ? p.tb_full : p.tb_last;
-    const uint64_t tile_base = (tile_p < p.n_full)
-        ? (uint64_t(tile_p) * uint64_t(p.K) * uint64_t(p.tb_full))
-        : p.full_region;
-    const uint32_t w_mask = (1u << p.L) - 1u;
-    const bool use_ih4 = (p.codebook_mode == 1u);
-
-    const uint32_t row0 = r0 + (t << 1u);
-    const uint32_t row1 = row0 + 1u;
-    const bool has1 = valid_t && (row1 < r1);
-    const uint32_t bit_pos = t * p.k_bits;
-    const uint32_t byte_off = bit_pos >> 3u;
-    const uint32_t bit_off = bit_pos & 7u;
-    const size_t x_row = size_t(m) * size_t(p.K);
-
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    if (valid_t) {
-        if (p.n_groups >= 16u) {
-            for (uint32_t g = ty; g < p.n_groups; g += 16u) {
-                const uint32_t k0 = g * p.group_size;
-                const uint32_t k1 = min(p.K, k0 + p.group_size);
-                float gacc0 = 0.0f;
-                float gacc1 = 0.0f;
-                for (uint32_t k = k0; k < k1; ++k) {
-                    const uint8_t* ptr = codes + tile_base + uint64_t(k) * uint64_t(tb) + uint64_t(byte_off);
-                    const uint32_t word = uint32_t(ptr[0]) | (uint32_t(ptr[1]) << 8u) |
-                                          (uint32_t(ptr[2]) << 16u) | (uint32_t(ptr[3]) << 24u);
-                    const uint32_t w = (word >> bit_off) & w_mask;
-                    float u0, u1;
-                    if (use_ih4) {
-                        const uint32_t h = kiri::trellis::hash32(w, p.seed);
-                        u0 = float(int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
-                                   int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30);
-                        u1 = float(int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
-                                   int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30);
-                    } else {
-                        u0 = lut[2u * w + 0u];
-                        u1 = lut[2u * w + 1u];
-                    }
-                    const float xk = trellis_cuda_load_f32(x, x_row + k, p.x_dt);
-                    gacc0 = fmaf(xk, u0, gacc0);
-                    if (has1) gacc1 = fmaf(xk, u1, gacc1);
-                }
-                float s0 = kiri::trellis::load_scale(scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                                                     int(p.sr_dt), int(row0), int(g), int(p.n_groups));
-                float s1 = has1 ? kiri::trellis::load_scale(scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                                                            int(p.sr_dt), int(row1), int(g), int(p.n_groups)) : 0.0f;
-                if (use_ih4) { s0 *= kiri::trellis::kIh4Scale; s1 *= kiri::trellis::kIh4Scale; }
-                acc0 = fmaf(gacc0, s0, acc0);
-                if (has1) acc1 = fmaf(gacc1, s1, acc1);
-            }
-        } else {
-            for (uint32_t g = 0u; g < p.n_groups; ++g) {
-                const uint32_t k0 = g * p.group_size;
-                const uint32_t k1 = min(p.K, k0 + p.group_size);
-                float gacc0 = 0.0f;
-                float gacc1 = 0.0f;
-                for (uint32_t k = k0 + ty; k < k1; k += 16u) {
-                    const uint8_t* ptr = codes + tile_base + uint64_t(k) * uint64_t(tb) + uint64_t(byte_off);
-                    const uint32_t word = uint32_t(ptr[0]) | (uint32_t(ptr[1]) << 8u) |
-                                          (uint32_t(ptr[2]) << 16u) | (uint32_t(ptr[3]) << 24u);
-                    const uint32_t w = (word >> bit_off) & w_mask;
-                    float u0, u1;
-                    if (use_ih4) {
-                        const uint32_t h = kiri::trellis::hash32(w, p.seed);
-                        u0 = float(int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
-                                   int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30);
-                        u1 = float(int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
-                                   int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30);
-                    } else {
-                        u0 = lut[2u * w + 0u];
-                        u1 = lut[2u * w + 1u];
-                    }
-                    const float xk = trellis_cuda_load_f32(x, x_row + k, p.x_dt);
-                    gacc0 = fmaf(xk, u0, gacc0);
-                    if (has1) gacc1 = fmaf(xk, u1, gacc1);
-                }
-                float s0 = kiri::trellis::load_scale(scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                                                     int(p.sr_dt), int(row0), int(g), int(p.n_groups));
-                float s1 = has1 ? kiri::trellis::load_scale(scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                                                            int(p.sr_dt), int(row1), int(g), int(p.n_groups)) : 0.0f;
-                if (use_ih4) { s0 *= kiri::trellis::kIh4Scale; s1 *= kiri::trellis::kIh4Scale; }
-                acc0 = fmaf(gacc0, s0, acc0);
-                if (has1) acc1 = fmaf(gacc1, s1, acc1);
-            }
-        }
-    }
-
-    __shared__ float sh0[16][32];
-    __shared__ float sh1[16][32];
-    sh0[ty][tx] = acc0;
-    sh1[ty][tx] = acc1;
+// Transpose 32 adjacent K stripes in place. A warp can now fetch the
+// same 16-bit word for 32 columns in two transactions. No expanded copy
+// of the stream survives (or is needed during) loading.
+__global__ void kiri_cuda_trellis_pack(uint16_t* data, unsigned words) {
+    extern __shared__ uint16_t stripe[];
+    data += size_t(blockIdx.x) * words * 32;
+    for (unsigned i = threadIdx.x; i < words * 32; i += blockDim.x) stripe[i] = data[i];
     __syncthreads();
+    for (unsigned i = threadIdx.x; i < words * 32; i += blockDim.x)
+        data[i] = stripe[(i % 32) * words + i / 32];
+}
 
-    if (ty == 0u && valid_t) {
-        float sum0 = 0.0f, sum1 = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            sum0 += sh0[i][tx];
-            sum1 += sh1[i][tx];
+struct TrellisTile {
+    const uint8_t* codes;
+    unsigned start, rows, bytes, offset;
+    bool packed;
+
+    __device__ __forceinline__ TrellisTile(const TrellisLaunch& p, const TrellisSlice& w, unsigned block,
+                                              bool full = false) {
+        packed = full || w.packed;
+        const unsigned tile = block / p.blocks_per_tile;
+        start = tile * p.tile_n;
+        rows = full ? p.tile_n : min(w.N - start, p.tile_n);
+        offset = (block - tile * p.blocks_per_tile) * 16;
+        bytes = rows == p.tile_n ? p.tile_bytes :
+                unsigned((__popc(p.mask) + size_t((rows - 1) / 2) * p.bits + 7) / 8);
+        codes = w.codes + size_t(tile) * p.K * p.tile_bytes;
+        if (!packed) {
+            // Each 16-row sub-tile starts on a byte boundary. Keep window
+            // indices relative even for bitstreams spanning more than 4G bits.
+            codes += (offset / 16) * p.bits;
+            start += offset;
+            rows -= offset;
+            offset = 0;
         }
-        const size_t y_row = size_t(m) * size_t(p.N);
-        float v0 = sum0 + (p.has_bias ? trellis_cuda_load_f32(bias, row0, p.b_dt) : 0.0f);
-        if (p.fused_act != 0u) v0 = apply_act_d(v0, p.fused_act);
-        if (p.fused_res) v0 += p.res_alpha * trellis_cuda_load_f32(res, y_row + row0, p.res_dt);
-        trellis_cuda_store_f32(out, y_row + row0, p.out_dt, v0);
-        if (has1) {
-            float v1 = sum1 + (p.has_bias ? trellis_cuda_load_f32(bias, row1, p.b_dt) : 0.0f);
-            if (p.fused_act != 0u) v1 = apply_act_d(v1, p.fused_act);
-            if (p.fused_res) v1 += p.res_alpha * trellis_cuda_load_f32(res, y_row + row1, p.res_dt);
-            trellis_cuda_store_f32(out, y_row + row1, p.out_dt, v1);
+    }
+
+    // Window starts can be byte or bit misaligned. Two aligned halfwords
+    // cover up to 14 bits at any bit offset, including the four-byte guard.
+    __device__ __forceinline__ unsigned index(unsigned bit, unsigned k, unsigned mask) const {
+        if (packed) {
+            const size_t off = size_t(k / 32) * bytes * 16 + (bit / 16) * 32 + k % 32;
+            const auto* ptr = reinterpret_cast<const uint16_t*>(codes) + off;
+            const unsigned hi = bit / 16 + 1 < bytes / 2 ? ptr[32] : 0;
+            return ((unsigned(ptr[0]) | (hi << 16)) >> (bit % 16)) & mask;
         }
+        const size_t pos = size_t(k) * bytes + (bit >> 3);
+        const auto* ptr = reinterpret_cast<const uint16_t*>(codes - (uintptr_t(codes) & 1));
+        const size_t byte = pos + (uintptr_t(codes) & 1);
+        const unsigned shift = unsigned(byte & 1) * 8 + (bit & 7);
+        const unsigned word = unsigned(ptr[byte / 2]) | (unsigned(ptr[byte / 2 + 1]) << 16);
+        return (word >> shift) & mask;
+    }
+
+    __device__ __forceinline__ uint4 indices(unsigned bit, unsigned k, unsigned mask) const {
+        if (!packed)
+            return make_uint4(index(bit, k, mask), index(bit, k + 1, mask),
+                              index(bit, k + 2, mask), index(bit, k + 3, mask));
+        const size_t off = size_t(k / 32) * bytes * 4 + (bit / 16) * 8 + (k % 32) / 4;
+        const auto* ptr = reinterpret_cast<const uint2*>(codes) + off;
+        const uint2 a = ptr[0];
+        const uint2 b = bit / 16 + 1 < bytes / 2 ? ptr[8] : make_uint2(0, 0);
+        const unsigned shift = bit % 16;
+        return make_uint4((__byte_perm(a.x, b.x, 0x5410) >> shift) & mask,
+                          (__byte_perm(a.x, b.x, 0x7632) >> shift) & mask,
+                          (__byte_perm(a.y, b.y, 0x5410) >> shift) & mask,
+                          (__byte_perm(a.y, b.y, 0x7632) >> shift) & mask);
+    }
+};
+
+template<bool ByteHalf = false>
+__device__ __forceinline__ float trellis_scale(const TrellisLaunch& p, const TrellisSlice& w,
+                                               unsigned row, unsigned group) {
+    const size_t g = size_t(row) * p.groups + group;
+    if (!ByteHalf && p.s_dt != KIRI_DTYPE_U8) return load_f32_d(w.scales, g, p.s_dt);
+    const float scale = ByteHalf ? __half2float(reinterpret_cast<const __half*>(w.scale_row)[row])
+                                 : load_f32_d(w.scale_row, row, w.sr_dt);
+    const float q = float(w.scales[g]);
+    // With FP32 row scales, multiplying by a rounded reciprocal can cross a half ULP.
+    const float fraction = !ByteHalf && w.sr_dt == KIRI_DTYPE_F32 ? __fdiv_rn(q, 255.f) : q * (1.f / 255.f);
+    return __half2float(__float2half_rn(scale * fraction));
+}
+
+__device__ __forceinline__ float trellis_round(float v, unsigned dtype) {
+    if (dtype == KIRI_DTYPE_F16) return __half2float(__float2half_rn(v));
+    if (dtype == KIRI_DTYPE_BF16) return bf16_to_f32_d(f32_to_bf16_d(v));
+    return v;
+}
+
+__device__ __forceinline__ void trellis_store(const TrellisLaunch& p, const TrellisSlice& w,
+                                              unsigned m, unsigned n, float value) {
+    const size_t idx = size_t(m) * w.N + n;
+    if (w.bias) value += load_f32_d(w.bias, n, w.b_dt);
+    if (p.row_ptr) {
+        value = trellis_round(value, p.out_dt);
+        // CSR outliers refer to X before rotation, not to the FWHT workspace.
+        for (int j = p.row_ptr[n]; j < p.row_ptr[n + 1]; ++j) {
+            const unsigned k = p.short_col ? reinterpret_cast<const uint16_t*>(p.columns)[j]
+                                           : reinterpret_cast<const uint32_t*>(p.columns)[j];
+            value = fmaf(load_f32_d(p.original, size_t(m) * p.K + k, p.original_dt),
+                         load_f32_d(p.values, j, p.value_dt), value);
+        }
+    }
+    if (p.act || p.res)
+        value = linear_epilogue_d(trellis_round(value, p.out_dt), p.res, idx, p.res_dt,
+                                  p.act, p.res != nullptr, p.alpha);
+    store_f32_d(w.out, idx, p.out_dt, value);
+}
+
+// Embedded low-rank factors use the original (unrotated) input. The
+// narrow intermediate lives in the existing stream-ordered split-K scratch.
+struct TrellisFactor {
+    const uint8_t *weight, *scales;
+    unsigned rows, cols, group, dtype, s_dt;
+};
+
+template<bool Expand>
+__global__ void kiri_cuda_trellis_rank(const TrellisLaunch p, TrellisFactor f, float* tmp) {
+    const unsigned m = blockIdx.y + blockIdx.z * gridDim.y;
+    const unsigned n = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (m >= p.M || n >= f.rows) return;
+    const unsigned groups = 1 + (f.cols - 1) / f.group;
+    float sum = 0.f;
+    for (unsigned k = lane; k < f.cols; k += 32) {
+        const size_t xi = size_t(m) * f.cols + k;
+        const float x = Expand ? tmp[xi] : load_f32_d(p.original, xi, p.original_dt);
+        float w;
+        if (f.dtype == KIRI_DTYPE_U8) {
+            const unsigned q = f.weight[size_t(n) * ((f.cols + 1) / 2) + k / 2];
+            w = float((q >> (4 * (k % 2))) & 15) - 8.f;
+        } else if (f.dtype == KIRI_DTYPE_I8) {
+            w = float(reinterpret_cast<const int8_t*>(f.weight)[size_t(n) * f.cols + k]);
+        } else {
+            w = load_f32_d(f.weight, size_t(n) * f.cols + k, f.dtype);
+        }
+        if (f.scales) w *= load_scale_clamped_d(f.scales, size_t(n) * groups + k / f.group, f.s_dt);
+        sum = fmaf(x, w, sum);
+    }
+    sum = warp_sum_d(sum);
+    if (lane) return;
+    const size_t idx = size_t(m) * f.rows + n;
+    if constexpr (Expand) {
+        auto out = p.first;
+        out.bias = nullptr;  // already included in the main projection
+        trellis_store(p, out, m, n, load_f32_d(out.out, idx, p.out_dt) + sum);
+    } else {
+        tmp[idx] = sum;
     }
 }
 
-// K-parallel tiled GEMM kernel for M > 4:
-//   blockDim = (32, 4) -> 32 threads (64 rows) x 4 K-parallel workers, BM = 8, shared sx[8][64].
-__global__ void kiri_cuda_trellis_gemm_kpar(
-    const uint8_t* __restrict__ x,
-    const uint8_t* __restrict__ codes,
-    const uint8_t* __restrict__ scales,
-    const uint8_t* __restrict__ scale_row,
-    const uint8_t* __restrict__ bias,
-    const float* __restrict__ lut,
-    uint8_t* __restrict__ out,
-    const uint8_t* __restrict__ res,
-    TrellisCudaParams p
-) {
-    const uint32_t sub_per_tile = (p.tile_n + 63u) / 64u;
-    const uint32_t tile_p = blockIdx.x / sub_per_tile;
-    const uint32_t sub_idx = blockIdx.x - tile_p * sub_per_tile;
-    const uint32_t m0 = blockIdx.y * 8u;
-    const uint32_t r0 = tile_p * p.tile_n;
-    if (m0 >= p.M || r0 >= p.N) return;
-    const uint32_t m_cnt = min(8u, p.M - m0);
-
-    const uint32_t tx = threadIdx.x; // 0..31
-    const uint32_t ty = threadIdx.y; // 0..3
-    const uint32_t lin = ty * 32u + tx; // 0..127
-    const uint32_t r1 = min(p.N, r0 + p.tile_n);
-    const uint32_t tile_steps = ((r1 - r0) + 1u) >> 1u;
-    const uint32_t t = sub_idx * 32u + tx;
-    const bool valid_t = (t < tile_steps);
-
-    const uint32_t tb = (tile_p < p.n_full) ? p.tb_full : p.tb_last;
-    const uint64_t tile_base = (tile_p < p.n_full)
-        ? (uint64_t(tile_p) * uint64_t(p.K) * uint64_t(p.tb_full))
-        : p.full_region;
-    const uint32_t w_mask = (1u << p.L) - 1u;
-    const bool use_ih4 = (p.codebook_mode == 1u);
-
-    const uint32_t row0 = r0 + (t << 1u);
-    const uint32_t row1 = row0 + 1u;
-    const bool has1 = valid_t && (row1 < r1);
-    const uint32_t bit_pos = t * p.k_bits;
-    const uint32_t byte_off = bit_pos >> 3u;
-    const uint32_t bit_off = bit_pos & 7u;
-
-    __shared__ float sx[8][64];
-    __shared__ float sh0[4][32];
-    __shared__ float sh1[4][32];
-
-    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-    for (uint32_t g = 0u; g < p.n_groups; ++g) {
-        const uint32_t k0 = g * p.group_size;
-        const uint32_t k1 = min(p.K, k0 + p.group_size);
-        float gacc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        float gacc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t kb = k0; kb < k1; kb += 64u) {
-            const uint32_t k_len = min(64u, k1 - kb);
-            const uint32_t total_x = m_cnt * k_len;
-            for (uint32_t idx = lin; idx < total_x; idx += 128u) {
-                const uint32_t mi = idx / k_len;
-                const uint32_t kk = idx - mi * k_len;
-                sx[mi][kk] = trellis_cuda_load_f32(x, size_t(m0 + mi) * size_t(p.K) + kb + kk, p.x_dt);
-            }
-            __syncthreads();
-            if (valid_t) {
-                for (uint32_t kk = ty; kk < k_len; kk += 4u) {
-                    const uint32_t k = kb + kk;
-                    const uint8_t* ptr = codes + tile_base + uint64_t(k) * uint64_t(tb) + uint64_t(byte_off);
-                    const uint32_t word = uint32_t(ptr[0]) | (uint32_t(ptr[1]) << 8u) |
-                                          (uint32_t(ptr[2]) << 16u) | (uint32_t(ptr[3]) << 24u);
-                    const uint32_t w = (word >> bit_off) & w_mask;
-                    float u0, u1;
-                    if (use_ih4) {
-                        const uint32_t h = kiri::trellis::hash32(w, p.seed);
-                        u0 = float(int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
-                                   int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30);
-                        u1 = float(int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
-                                   int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30);
-                    } else {
-                        u0 = lut[2u * w + 0u];
-                        u1 = lut[2u * w + 1u];
-                    }
-                    #pragma unroll
-                    for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                        if (mi < m_cnt) {
-                            const float xk = sx[mi][kk];
-                            gacc0[mi] = fmaf(xk, u0, gacc0[mi]);
-                            if (has1) gacc1[mi] = fmaf(xk, u1, gacc1[mi]);
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-        }
-        if (valid_t) {
-            float s0 = kiri::trellis::load_scale(scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                                                 int(p.sr_dt), int(row0), int(g), int(p.n_groups));
-            float s1 = has1 ? kiri::trellis::load_scale(scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                                                        int(p.sr_dt), int(row1), int(g), int(p.n_groups)) : 0.0f;
-            if (use_ih4) { s0 *= kiri::trellis::kIh4Scale; s1 *= kiri::trellis::kIh4Scale; }
-            #pragma unroll
-            for (uint32_t mi = 0u; mi < 8u; ++mi) {
-                if (mi < m_cnt) {
-                    acc0[mi] = fmaf(gacc0[mi], s0, acc0[mi]);
-                    if (has1) acc1[mi] = fmaf(gacc1[mi], s1, acc1[mi]);
-                }
-            }
-        }
+// Each warp processes four K values per lane and reduces a pair of
+// outputs. Unroll independent table lookups to cover their latency.
+template<int Split, bool ByteHalf = false>
+__global__ void kiri_cuda_trellis_gemv(const TrellisLaunch p) {
+    unsigned block = blockIdx.x;
+    const TrellisSlice w = p.slice(block);
+    const TrellisTile tile(p, w, block, Split > 1);
+    constexpr unsigned Pairs = 8 / Split;
+    const unsigned warp = threadIdx.x / 32;
+    const unsigned pair = tile.offset + (blockIdx.y * Pairs + warp % Pairs) * 2;
+    if (pair >= tile.rows) return;
+    const unsigned n = tile.start + pair, bit = (pair / 2) * p.bits;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned shift = __ffs(p.group_size) - 1;
+    float2 sum{};
+    #pragma unroll 4
+    for (unsigned k = lane * 4 + (warp / Pairs) * 128; k < p.K; k += 128 * Split) {
+        const uint4 code = tile.indices(bit, k, p.mask);
+        const auto* lut = reinterpret_cast<const __half2*>(p.lut);
+        const float2 a = __half22float2(lut[code.x]), b = __half22float2(lut[code.y]);
+        const float2 c = __half22float2(lut[code.z]), d = __half22float2(lut[code.w]);
+        const unsigned g = k >> shift;
+        const float s0 = trellis_scale<ByteHalf>(p, w, n, g);
+        const float s1 = Split > 1 || pair + 1 < tile.rows ? trellis_scale<ByteHalf>(p, w, n + 1, g) : 0.f;
+        const float4 x = ByteHalf || p.x_dt == KIRI_DTYPE_F32 ? reinterpret_cast<const float4*>(p.x)[k / 4] :
+            make_float4(load_f32_d(p.x, k, p.x_dt), load_f32_d(p.x, k + 1, p.x_dt),
+                        load_f32_d(p.x, k + 2, p.x_dt), load_f32_d(p.x, k + 3, p.x_dt));
+        sum.x = fmaf(s0, x.x * a.x + x.y * b.x + x.z * c.x + x.w * d.x, sum.x);
+        sum.y = fmaf(s1, x.x * a.y + x.y * b.y + x.z * c.y + x.w * d.y, sum.y);
     }
-
-    const float b0 = (valid_t && p.has_bias) ? trellis_cuda_load_f32(bias, row0, p.b_dt) : 0.0f;
-    const float b1 = (valid_t && p.has_bias && has1) ? trellis_cuda_load_f32(bias, row1, p.b_dt) : 0.0f;
-    for (uint32_t mi = 0u; mi < m_cnt; ++mi) {
-        sh0[ty][tx] = acc0[mi];
-        sh1[ty][tx] = acc1[mi];
-        __syncthreads();
-        if (ty == 0u && valid_t) {
-            const float sum0 = sh0[0][tx] + sh0[1][tx] + sh0[2][tx] + sh0[3][tx];
-            const float sum1 = sh1[0][tx] + sh1[1][tx] + sh1[2][tx] + sh1[3][tx];
-            const size_t y_row = size_t(m0 + mi) * size_t(p.N);
-            float v0 = sum0 + b0;
-            if (p.fused_act != 0u) v0 = apply_act_d(v0, p.fused_act);
-            if (p.fused_res) v0 += p.res_alpha * trellis_cuda_load_f32(res, y_row + row0, p.res_dt);
-            trellis_cuda_store_f32(out, y_row + row0, p.out_dt, v0);
-            if (has1) {
-                float v1 = sum1 + b1;
-                if (p.fused_act != 0u) v1 = apply_act_d(v1, p.fused_act);
-                if (p.fused_res) v1 += p.res_alpha * trellis_cuda_load_f32(res, y_row + row1, p.res_dt);
-                trellis_cuda_store_f32(out, y_row + row1, p.out_dt, v1);
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// Hardware Tensor Core Trellis GEMM (ih4): warp-level split-K BM=16, BN=16, BK=16, 4 warps (128 threads).
-// Zero K-loop __syncthreads() and zero shared memory for weights; redistributes decoded Trellis words via __shfl_sync.
-// Uses Tf32Pair (2x m16n8k8) for exact FP32 parity (DT==0) and m16n8k16 for FP16/BF16 (DT==1/2).
-// Dispatched when M >= 16, codebook_mode == 1 (ih4), (tile_n & 15) == 0, (group_size & 15) == 0, group_size >= 16.
-template<int DT>
-__global__ void kiri_cuda_trellis_gemm_mma(
-    const uint8_t* __restrict__ x,
-    const uint8_t* __restrict__ codes,
-    const uint8_t* __restrict__ scales,
-    const uint8_t* __restrict__ scale_row,
-    const uint8_t* __restrict__ bias,
-    uint8_t* __restrict__ out,
-    const uint8_t* __restrict__ res,
-    TrellisCudaParams p
-) {
-#if __CUDA_ARCH__ >= 800
-    const uint32_t m0 = blockIdx.y * 16u;
-    const uint32_t n0 = blockIdx.x * 16u;
-    if (m0 >= p.M || n0 >= p.N) return;
-
-    const uint32_t tid = threadIdx.x;
-    const uint32_t warp = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    const uint32_t row = lane >> 2u;   // 0..7 -> trellis step offset (even/odd rows) or MMA row
-    const uint32_t col = lane & 3u;    // 0..3 -> 4 K columns per thread
-
-    const uint32_t tile_p = n0 / p.tile_n;
-    const uint32_t r0_tile = tile_p * p.tile_n;
-    const uint32_t tb = (tile_p < p.n_full) ? p.tb_full : p.tb_last;
-    const uint64_t tile_base = (tile_p < p.n_full)
-        ? (uint64_t(tile_p) * uint64_t(p.K) * uint64_t(p.tb_full))
-        : p.full_region;
-    const uint32_t w_mask = (1u << p.L) - 1u;
-
-    // Each lane decodes 1 trellis step (2 output rows: gn0, gn0+1) x 4 K cols per BK=16 step.
-    const uint32_t gn0 = n0 + (row << 1u);
-    const uint32_t gn1 = gn0 + 1u;
-    const bool valid0 = (gn0 < p.N);
-    const bool valid1 = (gn1 < p.N);
-    const uint32_t t = ((n0 - r0_tile) >> 1u) + row;
-    const uint32_t bit_pos = t * p.k_bits;
-    const uint32_t byte_off = bit_pos >> 3u;
-    const uint32_t bit_off = bit_pos & 7u;
-    const uint64_t code_row_off = tile_base + uint64_t(byte_off);
-
-    const uint32_t src0 = ((row >> 1u) << 2u) | col;
-    const uint32_t src1 = ((4u + (row >> 1u)) << 2u) | col;
-    const bool is_odd = (row & 1u) != 0u;
-
-    const uint32_t m_a = m0 + row;
-    const uint32_t m_b = m_a + 8u;
-    uint32_t source[2];
     #pragma unroll
-    for (int j = 0; j < 2; ++j) source[j] = min(n0 + uint32_t(j * 8) + row, p.N - 1u);
+    for (unsigned d = 16; d; d >>= 1) {
+        sum.x += __shfl_down_sync(0xffffffffu, sum.x, d);
+        sum.y += __shfl_down_sync(0xffffffffu, sum.y, d);
+    }
+    if constexpr (Split > 1) {
+        __shared__ float2 partial[8];
+        if (!lane) partial[warp] = sum;
+        __syncthreads();
+        if (warp >= Pairs) return;
+        #pragma unroll
+        for (unsigned i = 1; i < Split; ++i) {
+            sum.x += partial[warp + Pairs * i].x;
+            sum.y += partial[warp + Pairs * i].y;
+        }
+    }
+    if (!lane) {
+        trellis_store(p, w, 0, n, sum.x * kiri::trellis::kIh4Scale);
+        if (pair + 1 < tile.rows) trellis_store(p, w, 0, n + 1, sum.y * kiri::trellis::kIh4Scale);
+    }
+}
 
-    const bool vec_k = ((p.K & 3u) == 0u);
-    const __half2 h_off = __float2half2_rn(1152.f);
-
-    float4 result[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
-
-    for (uint32_t g = warp; g < p.n_groups; g += 4u) {
-        const uint32_t k_start = g * p.group_size;
-        const uint32_t k_end = min(p.K, k_start + p.group_size);
-        float4 dot[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
-        float4 corr[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
-
-        for (uint32_t kb = k_start; kb < k_end; kb += 16u) {
-            const uint32_t kc = kb + (col << 2u);
-            uint32_t even_pack = 0u;
-            uint32_t odd_pack = 0u;
-            if (valid0) {
-                #pragma unroll
-                for (uint32_t i = 0u; i < 4u; ++i) {
-                    const uint32_t gk = kc + i;
-                    if (gk < k_end) {
-                        const uint8_t* ptr = codes + code_row_off + uint64_t(gk) * uint64_t(tb);
-                        const uint32_t word = uint32_t(ptr[0]) | (uint32_t(ptr[1]) << 8u) |
-                                              (uint32_t(ptr[2]) << 16u) | (uint32_t(ptr[3]) << 24u);
-                        const uint32_t w = (word >> bit_off) & w_mask;
-                        const uint32_t h = kiri::trellis::hash32(w, p.seed);
-                        const int u0 = int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
-                                       int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30;
-                        const int u1 = int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
-                                       int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30;
-                        even_pack |= uint32_t(static_cast<uint8_t>(int8_t(u0))) << (i * 8u);
-                        if (valid1) {
-                            odd_pack |= uint32_t(static_cast<uint8_t>(int8_t(u1))) << (i * 8u);
-                        }
-                    }
-                }
+// One warp per row pair. Reduce once across K, not once per scale group.
+// Also handles arbitrary group boundaries and devices without tensor cores.
+template<int Rows, bool Ih4>
+__global__ void kiri_cuda_trellis_dot(const TrellisLaunch p) {
+    unsigned block = blockIdx.x;
+    const TrellisSlice w = p.slice(block);
+    const TrellisTile tile(p, w, block);
+    const unsigned pair = tile.offset + 2 * (threadIdx.x / 32);
+    const unsigned m = (blockIdx.y + blockIdx.z * gridDim.y) * Rows;
+    if (pair >= tile.rows || m >= p.M) return;
+    const unsigned n = tile.start + pair;
+    const unsigned bit = (pair / 2) * p.bits;
+    const unsigned lane = threadIdx.x % 32;
+    float2 result[Rows]{};
+    for (unsigned g = 0; g < p.groups; ++g) {
+        const unsigned begin = g * p.group_size;
+        const unsigned end = min(p.K, begin + p.group_size);
+        float2 dot[Rows]{};
+        #pragma unroll 2
+        for (unsigned k = begin + lane; k < end; k += 32) {
+            const unsigned idx = tile.index(bit, k, p.mask);
+            float2 v;
+            if constexpr (Ih4) v = __half22float2(reinterpret_cast<const __half2*>(p.lut)[idx]);
+            else v = reinterpret_cast<const float2*>(p.lut)[idx];
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const float a = load_f32_d(p.x, size_t(min(m + r, p.M - 1)) * p.K + k, p.x_dt);
+                dot[r].x = fmaf(a, v.x, dot[r].x);
+                dot[r].y = fmaf(a, v.y, dot[r].y);
             }
+        }
+        const float s0 = trellis_scale(p, w, n, g);
+        const float s1 = pair + 1 < tile.rows ? trellis_scale(p, w, n + 1, g) : 0.f;
+        #pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            result[r].x = fmaf(s0, dot[r].x, result[r].x);
+            result[r].y = fmaf(s1, dot[r].y, result[r].y);
+        }
+    }
+    constexpr float norm = Ih4 ? kiri::trellis::kIh4Scale : 1.f;
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float2 sum = result[r];
+        #pragma unroll
+        for (unsigned d = 16; d; d >>= 1) {
+            sum.x += __shfl_down_sync(0xffffffffu, sum.x, d);
+            sum.y += __shfl_down_sync(0xffffffffu, sum.y, d);
+        }
+        if (!lane && m + r < p.M) {
+            trellis_store(p, w, m + r, n, norm * sum.x);
+            if (pair + 1 < tile.rows) trellis_store(p, w, m + r, n + 1, norm * sum.y);
+        }
+    }
+}
 
-            // Redistribute 8 decoded trellis steps (16 rows) to MMA B-fragment rows (j=0: 0..7, j=1: 8..15).
-            const uint32_t e0 = __shfl_sync(0xffffffff, even_pack, src0);
-            const uint32_t o0 = __shfl_sync(0xffffffff, odd_pack, src0);
-            const uint32_t e1 = __shfl_sync(0xffffffff, even_pack, src1);
-            const uint32_t o1 = __shfl_sync(0xffffffff, odd_pack, src1);
-            const uint32_t packs[2] = {is_odd ? o0 : e0, is_odd ? o1 : e1};
+// A float has at most 24 significant bits. Splitting it into nonoverlapping
+// BF16 terms keeps the FP32 exponent range and avoids rounding all inputs
+// to a single half. FP16/BF16 activations need just one pair of MMAs.
+__device__ __forceinline__ unsigned trellis_bf_pair(float x, float y) {
+    return __byte_perm(__float_as_uint(x), __float_as_uint(y), 0x7632);
+}
 
-            auto load_x_scalar = [&](uint32_t mr, uint32_t c) -> float {
-                return (mr < p.M && c < k_end) ? trellis_cuda_load_f32(x, size_t(mr) * size_t(p.K) + c, p.x_dt) : 0.f;
-            };
+__device__ __forceinline__ uint2 trellis_fragment(float4 a) {
+    return make_uint2(trellis_bf_pair(a.x, a.y), trellis_bf_pair(a.z, a.w));
+}
 
-            if constexpr (DT == 0) {
-                float4 xa, xb;
-                if (vec_k && kc + 4u <= k_end) {
-                    const uint32_t k4_off = kc >> 2u;
-                    const uint32_t k4_stride = p.K >> 2u;
-                    xa = (m_a < p.M) ? reinterpret_cast<const float4*>(x)[size_t(m_a) * size_t(k4_stride) + k4_off] : float4{};
-                    xb = (m_b < p.M) ? reinterpret_cast<const float4*>(x)[size_t(m_b) * size_t(k4_stride) + k4_off] : float4{};
-                } else {
-                    xa = make_float4(load_x_scalar(m_a, kc + 0u), load_x_scalar(m_a, kc + 1u),
-                                     load_x_scalar(m_a, kc + 2u), load_x_scalar(m_a, kc + 3u));
-                    xb = make_float4(load_x_scalar(m_b, kc + 0u), load_x_scalar(m_b, kc + 1u),
-                                     load_x_scalar(m_b, kc + 2u), load_x_scalar(m_b, kc + 3u));
-                }
-                Tf32Pair first, second;
-                first.split(make_float2(xa.x, xa.y), make_float2(xb.x, xb.y));
-                second.split(make_float2(xa.z, xa.w), make_float2(xb.z, xb.w));
+__device__ __forceinline__ float4 trellis_remainder(float4 a) {
+    a.x -= __uint_as_float(__float_as_uint(a.x) & 0xffff0000u);
+    a.y -= __uint_as_float(__float_as_uint(a.y) & 0xffff0000u);
+    a.z -= __uint_as_float(__float_as_uint(a.z) & 0xffff0000u);
+    a.w -= __uint_as_float(__float_as_uint(a.w) & 0xffff0000u);
+    return a;
+}
+
+template<int DT, int Warps, bool Packed64 = false>
+__global__ void __launch_bounds__(32 * Warps, 6) kiri_cuda_trellis_mma(const TrellisLaunch p) {
+    unsigned block = blockIdx.x;
+    const TrellisSlice w = p.slice(block);
+    const TrellisTile tile(p, w, block, Packed64);
+    const unsigned m0 = (blockIdx.y + blockIdx.z * gridDim.y) * 16;
+    if (m0 >= p.M) return;
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const unsigned row = lane / 4, col = lane % 4;
+    const unsigned m = m0 + row;
+    // Each lane group reads one overlapping codeword and supplies both
+    // even and odd columns of a 16x16 output tile. Mask only at the store.
+    const unsigned pair = tile.offset / 2 + row;
+    const unsigned bit = (Packed64 ? pair : min(pair, (tile.rows - 1) / 2)) * p.bits;
+    const unsigned n = tile.offset + 4 * col;
+    float4 result[2]{};
+    for (unsigned g = warp; g < p.groups; g += Warps) {
+        float sc[4];
+        #pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned r = Packed64 ? n + i : min(n + i, tile.rows - 1);
+            sc[i] = trellis_scale<Packed64>(p, w, tile.start + r, g);
+        }
+        float4 dot[2]{};
+        const unsigned group_size = Packed64 ? 64u : p.group_size;
+        #pragma unroll (Packed64 ? 4 : 1)
+        for (unsigned t = 0; t < group_size; t += 16) {
+            const unsigned k = g * group_size + t + 4 * col;
+            const uint4 code = tile.indices(bit, k, p.mask);
+            unsigned q[4] = {code.x, code.y, code.z, code.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q[j] = reinterpret_cast<const unsigned*>(p.lut)[q[j]];
+                if constexpr (DT != KIRI_DTYPE_F16) q[j] = int_pair_bf16(q[j]);
+            }
+            const uint2 even = make_uint2(__byte_perm(q[0], q[1], 0x5410), __byte_perm(q[2], q[3], 0x5410));
+            const uint2 odd  = make_uint2(__byte_perm(q[0], q[1], 0x7632), __byte_perm(q[2], q[3], 0x7632));
+            const size_t a0 = (size_t(Packed64 ? m : min(m, p.M - 1)) * p.K + k) / 4;
+            const size_t a1 = (size_t(Packed64 ? m + 8 : min(m + 8, p.M - 1)) * p.K + k) / 4;
+            if constexpr (DT == KIRI_DTYPE_F32) {
+                float4 x = reinterpret_cast<const float4*>(p.x)[a0];
+                float4 y = reinterpret_cast<const float4*>(p.x)[a1];
                 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const uint32_t v = packs[j] ^ 0x80808080u;
-                    const uint32_t lo = __byte_perm(v, 0x64646464u, 0x4140);
-                    const uint32_t hi = __byte_perm(v, 0x64646464u, 0x4342);
-                    const uint32_t w0h = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&lo), h_off));
-                    const uint32_t w1h = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&hi), h_off));
-                    first.accumulate(dot[j], corr[j], expand_int_pair(w0h));
-                    second.accumulate(dot[j], corr[j], expand_int_pair(w1h));
+                for (int i = 0; i < 3; ++i) {
+                    const uint2 a = trellis_fragment(x), b = trellis_fragment(y);
+                    mma_16x8x16<true>(dot[0], a, b, even);
+                    mma_16x8x16<true>(dot[1], a, b, odd);
+                    x = trellis_remainder(x);
+                    y = trellis_remainder(y);
                 }
             } else {
-                uint2 a_f, b_f;
-                if (vec_k && kc + 4u <= k_end) {
-                    const uint32_t k4_off = kc >> 2u;
-                    const uint32_t k4_stride = p.K >> 2u;
-                    a_f = (m_a < p.M) ? reinterpret_cast<const uint2*>(x)[size_t(m_a) * size_t(k4_stride) + k4_off] : uint2{};
-                    b_f = (m_b < p.M) ? reinterpret_cast<const uint2*>(x)[size_t(m_b) * size_t(k4_stride) + k4_off] : uint2{};
-                } else if constexpr (DT == 1) {
-                    a_f.x = half_bits(__floats2half2_rn(load_x_scalar(m_a, kc + 0u), load_x_scalar(m_a, kc + 1u)));
-                    a_f.y = half_bits(__floats2half2_rn(load_x_scalar(m_a, kc + 2u), load_x_scalar(m_a, kc + 3u)));
-                    b_f.x = half_bits(__floats2half2_rn(load_x_scalar(m_b, kc + 0u), load_x_scalar(m_b, kc + 1u)));
-                    b_f.y = half_bits(__floats2half2_rn(load_x_scalar(m_b, kc + 2u), load_x_scalar(m_b, kc + 3u)));
-                } else {
-                    a_f.x = uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 0u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 1u))) << 16);
-                    a_f.y = uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 2u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 3u))) << 16);
-                    b_f.x = uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 0u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 1u))) << 16);
-                    b_f.y = uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 2u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 3u))) << 16);
-                }
-                #pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const uint32_t v = packs[j] ^ 0x80808080u;
-                    const uint32_t lo = __byte_perm(v, 0x64646464u, 0x4140);
-                    const uint32_t hi = __byte_perm(v, 0x64646464u, 0x4342);
-                    uint2 w_f;
-                    w_f.x = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&lo), h_off));
-                    w_f.y = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&hi), h_off));
-                    if constexpr (DT == 2) w_f = make_uint2(int_pair_bf16(w_f.x), int_pair_bf16(w_f.y));
-                    mma_16x8x16<DT == 2>(dot[j], a_f, b_f, w_f);
-                }
+                const uint2 a = reinterpret_cast<const uint2*>(p.x)[a0];
+                const uint2 b = reinterpret_cast<const uint2*>(p.x)[a1];
+                mma_16x8x16<DT == KIRI_DTYPE_BF16>(dot[0], a, b, even);
+                mma_16x8x16<DT == KIRI_DTYPE_BF16>(dot[1], a, b, odd);
             }
         }
-
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const float sc = kiri::trellis::load_scale(
-                scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
-                int(p.sr_dt), int(source[j]), int(g), int(p.n_groups)
-            ) * kiri::trellis::kIh4Scale;
-            const float s0 = __shfl_sync(0xffffffff, sc, col * 8u);
-            const float s1 = __shfl_sync(0xffffffff, sc, col * 8u + 4u);
-            result[j].x = fmaf(dot[j].x + corr[j].x, s0, result[j].x);
-            result[j].y = fmaf(dot[j].y + corr[j].y, s1, result[j].y);
-            result[j].z = fmaf(dot[j].z + corr[j].z, s0, result[j].z);
-            result[j].w = fmaf(dot[j].w + corr[j].w, s1, result[j].w);
+            result[j].x = fmaf(dot[j].x, sc[j], result[j].x);
+            result[j].y = fmaf(dot[j].y, sc[j + 2], result[j].y);
+            result[j].z = fmaf(dot[j].z, sc[j], result[j].z);
+            result[j].w = fmaf(dot[j].w, sc[j + 2], result[j].w);
         }
     }
-
-    // Single CTA-wide split-K reduction across the 4 warps.
-    __shared__ float4 partial[3][2][32];
-    if (warp != 0u) {
-        #pragma unroll
-        for (int j = 0; j < 2; ++j) partial[warp - 1u][j][lane] = result[j];
-    }
-    __syncthreads();
-    if (warp != 0u) return;
-
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        #pragma unroll
-        for (int w = 0; w < 3; ++w) {
-            result[j].x += partial[w][j][lane].x;
-            result[j].y += partial[w][j][lane].y;
-            result[j].z += partial[w][j][lane].z;
-            result[j].w += partial[w][j][lane].w;
+    if constexpr (Warps > 1) {
+        __shared__ float4 partial[Warps - 1][2][32];
+        if (warp) {
+            partial[warp - 1][0][lane] = result[0];
+            partial[warp - 1][1][lane] = result[1];
         }
-    }
-
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const uint32_t c0 = n0 + uint32_t(j * 8) + col * 2u;
-        const uint32_t c1 = c0 + 1u;
-        const float vals[4] = {result[j].x, result[j].y, result[j].z, result[j].w};
+        __syncthreads();
+        if (warp) return;
         #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const uint32_t gm = (e < 2) ? m_a : m_b;
-            const uint32_t gn = (e & 1) ? c1 : c0;
-            if (gm < p.M && gn < p.N) {
-                const size_t oidx = size_t(gm) * size_t(p.N) + gn;
-                float v = vals[e] + (p.has_bias ? trellis_cuda_load_f32(bias, gn, p.b_dt) : 0.f);
-                if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
-                if (p.fused_res) v += p.res_alpha * trellis_cuda_load_f32(res, oidx, p.res_dt);
-                trellis_cuda_store_f32(out, oidx, p.out_dt, v);
+        for (int i = 0; i < Warps - 1; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const float4 v = partial[i][j][lane];
+                result[j].x += v.x; result[j].y += v.y;
+                result[j].z += v.z; result[j].w += v.w;
             }
         }
     }
-#endif
+    // A full aligned row needs one vector store per lane.
+    if (p.out_dt == KIRI_DTYPE_F32 && !p.res && !p.act && !p.row_ptr &&
+        ((w.N | tile.start) & 3) == 0 && n + 3 < tile.rows) {
+        const unsigned j = tile.start + n;
+        float4 bias{};
+        if (w.bias) bias = make_float4(load_f32_d(w.bias, j, w.b_dt), load_f32_d(w.bias, j + 1, w.b_dt),
+                                       load_f32_d(w.bias, j + 2, w.b_dt), load_f32_d(w.bias, j + 3, w.b_dt));
+        const float f = kiri::trellis::kIh4Scale;
+        auto* dst = reinterpret_cast<float4*>(w.out);
+        if (m < p.M) dst[(size_t(m) * w.N + j) / 4] =
+            make_float4(f * result[0].x + bias.x, f * result[1].x + bias.y,
+                        f * result[0].y + bias.z, f * result[1].y + bias.w);
+        if (m + 8 < p.M) dst[(size_t(m + 8) * w.N + j) / 4] =
+            make_float4(f * result[0].z + bias.x, f * result[1].z + bias.y,
+                        f * result[0].w + bias.z, f * result[1].w + bias.w);
+        return;
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        if (n + i >= tile.rows) break;
+        const float4 v = result[i & 1];
+        if (m < p.M) trellis_store(p, w, m, tile.start + n + i, (i < 2 ? v.x : v.y) * kiri::trellis::kIh4Scale);
+        if (m + 8 < p.M) trellis_store(p, w, m + 8, tile.start + n + i, (i < 2 ? v.z : v.w) * kiri::trellis::kIh4Scale);
+    }
 }
 
 inline uint32_t pow2_shift(uint32_t g) noexcept {
@@ -639,6 +544,14 @@ struct DeviceScope {
 struct CudaOpBinding {
     uint8_t* w[8] = {};
     uint8_t* w_scale_row = nullptr;
+    const uint8_t* trellis_lut = nullptr;
+    const uint8_t* sparse[3] = {};
+    bool packed_trellis = false;
+
+    EmbeddingRows embedding_rows(const CompiledOp& op) const {
+        if (!op.w_row_map) return {};
+        return {reinterpret_cast<const int32_t*>(w[4]), unsigned(op.w_row_map->shape[0]), op.zipf_cold, op.zipf_scatter};
+    }
     float* rope_inv_freq = nullptr;
     bool gpu_supported = false;
     bool packed_w4 = false;
@@ -778,22 +691,30 @@ public:
         // 3. Plan the upload of distinct weights and derived RoPE frequencies.
         // Plan the exact size before touching the payload. Fused linears leave
         // dead ops with their original TensorViews; these must not be uploaded.
-        struct Upload { const TensorView* view; size_t offset; };
+        struct Upload { const TensorView* view; size_t offset; unsigned trellis_words; };
         std::vector<Upload> uploads;
+        struct Codebook { size_t offset; unsigned seed, size; bool ih4; };
+        std::unordered_map<uint64_t, Codebook> tables;
+        auto codebook_key = [](const CompiledOp& op) {
+            return (uint64_t(op.trellis_seed) << 32) | (unsigned(op.trellis_L) << 1) | op.trellis_codebook;
+        };
         size_t staging_bytes = 0;
-        std::unordered_map<const void*, size_t> ptr_to_off;
+        std::unordered_map<const void*, size_t> upload_index;
         size_t largest_pin_off = 0;
         size_t largest_pin_bytes = 0;
 
-        auto stage_weight = [&](const TensorView* tv, bool candidate_l2, size_t alignment = 128) -> size_t {
+        auto stage_weight = [&](const TensorView* tv, bool candidate_l2, size_t alignment = 128,
+                                unsigned trellis_words = 0) -> size_t {
             if (!tv || !tv->ptr || tv->nbytes == 0) return SIZE_MAX;
-            auto it = ptr_to_off.find(tv->ptr);
-            const size_t off = it == ptr_to_off.end() ? align_up_sz(staging_bytes, alignment) : it->second;
-            if (it == ptr_to_off.end()) {
+            const auto [it, first] = upload_index.emplace(tv->ptr, uploads.size());
+            const size_t off = first ? align_up_sz(staging_bytes, alignment) : uploads[it->second].offset;
+            if (first) {
                 staging_bytes = off + tv->nbytes;
-                uploads.push_back({tv, off});
-                ptr_to_off.emplace(tv->ptr, off);
+                uploads.push_back({tv, off, trellis_words});
                 repacked_bytes_ += tv->nbytes;
+            } else if (uploads[it->second].trellis_words != trellis_words) {
+                // A tied buffer must have the same stripe layout for all readers.
+                uploads[it->second].trellis_words = 0;
             }
             // A tied embedding can be seen before its projection.
             if (candidate_l2 && tv->nbytes > largest_pin_bytes) {
@@ -861,7 +782,7 @@ public:
                          sess.graph.tensors[op.in_tensor_idx[3]].max_shape.back()) != 1))
                     has_non_kv_runtime_shape_ops_ = true;
             }
-            if (sup && (op.kind == OpKind::Embedding || op.kind == OpKind::E8Embedding)) {
+            if (sup && !op.w_row_map && (op.kind == OpKind::Embedding || op.kind == OpKind::E8Embedding)) {
                 const size_t input = op.in_tensor_idx[0];
                 if (std::find(inputs_.begin(), inputs_.end(), input) != inputs_.end())
                     embedding_ops_.push_back(i);
@@ -881,8 +802,44 @@ public:
                 continue;
             }
             const bool l2_cand = (op.kind == OpKind::W4Linear || op.kind == OpKind::W8Linear);
-            const TensorView* tvs[8] = {op.w0, op.w1, op.w2, op.w3, op.w4, op.w5, op.w6, op.w7};
-            if (op.horiz_count) {
+            // Embeddings have no LRQ weights. Slot 4 can hold their shared row map.
+            const TensorView* tvs[8] = {op.w0, op.w1, op.w2, op.w3, op.w_row_map ? op.w_row_map : op.w4,
+                                        op.w5, op.w6, op.w7};
+            if (op.kind == OpKind::TrellisLinear) {
+                // Only the first projection needs the signs. All slices share
+                // the same rotation, even when stored under different names.
+                if (op.w2 && !op.flag0) w_offs[i * 8 + 2] = stage_weight(op.w2, false);
+                if (op.w_sp_row_ptr) {
+                    stage_weight(op.w_sp_row_ptr, false);
+                    stage_weight(op.w_sp_col_idx, false);
+                    stage_weight(op.w_sp_vals, false);
+                }
+                if (op.w3) {
+                    for (int k = 3; k <= 6; ++k) w_offs[i * 8 + k] = stage_weight(tvs[k], false);
+                    max_splitk_floats = std::max(max_splitk_floats, size_t(op.M) * op.R);
+                }
+                for (int h = 0; h < std::max(1, op.horiz_count); ++h) {
+                    const size_t index = h ? op.horiz_ops[h] : i;
+                    const auto& part = sess.ops[index];
+                    const int tb = kiri::trellis::tile_bytes(op.trellis_tile_n, op.trellis_L, op.trellis_k_bits);
+                    const bool pack = opts.enable_repack && op.K % 32 == 0 && tb % 2 == 0 && tb <= 256 &&
+                                      (op.horiz_count ? op.horiz_N[h] : op.N) % op.trellis_tile_n == 0;
+                    w_offs[index * 8] = stage_weight(part.w0, true, 128, pack ? tb / 2 : 0);
+                    w_offs[index * 8 + 1] = stage_weight(part.w1, false);
+                    w_offs[index * 8 + 7] = stage_weight(part.w7, false);
+                    if (h) sr_offs[index] = stage_weight(part.w_scale_row, false);
+                }
+                const auto key = codebook_key(op);
+                if (!tables.count(key)) {
+                    const unsigned size = 1u << op.trellis_L;
+                    const bool ih4 = op.trellis_codebook == kiri::trellis::kCodebookIh4;
+                    const size_t bytes = size * (ih4 ? sizeof(__half2) : sizeof(float2));
+                    const size_t off = align_up_sz(staging_bytes, 128);
+                    tables.emplace(key, Codebook{off, op.trellis_seed, size, ih4});
+                    staging_bytes = off + bytes;
+                    repacked_bytes_ += bytes;
+                }
+            } else if (op.horiz_count) {
                 // Make the pieces contiguous on the device, without a host
                 // concatenation. A tied slice already staged elsewhere keeps
                 // its original address and can still launch independently.
@@ -942,17 +899,15 @@ public:
                 max_splitk_floats = std::max(max_splitk_floats, rows * stride);
             } else if (op.kind == OpKind::TrellisLinear) {
                 if (op.w2 != nullptr && !op.flag0) {
-                    const size_t need = sess.graph.tensors[op.in_tensor_idx[0]].numel() * dtype_nbytes(op.in_dtypes[0]);
+                    const size_t need = sess.graph.tensors[op.in_tensor_idx[0]].numel() * sizeof(float);
                     if (need > max_fwht_scratch) max_fwht_scratch = need;
                 }
             } else if (op.kind == OpKind::E8Linear || op.kind == OpKind::E8Embedding) {
                 if (op.k_level <= 4 && !upload_e8_lut(op.k_level)) {
                     bindings_[i].gpu_supported = false;
                     total_cpu_fallback_ops_++;
-                } else if (op.w2 != nullptr && (op.kind == OpKind::E8Embedding || !op.flag0)) {
-                    const size_t width = op.kind == OpKind::E8Embedding ? sizeof(float) : dtype_nbytes(op.in_dtypes[0]);
-                    const size_t count = sess.graph.tensors[op.in_tensor_idx[0]].numel();
-                    const size_t need = count * (op.kind == OpKind::E8Embedding ? op.K : 1) * width;
+                } else if (op.kind == OpKind::E8Linear && op.w2 && !op.flag0) {
+                    const size_t need = sess.graph.tensors[op.in_tensor_idx[0]].numel() * dtype_nbytes(op.in_dtypes[0]);
                     if (need > max_fwht_scratch) max_fwht_scratch = need;
                 }
             }
@@ -1026,15 +981,26 @@ public:
                 }
                 pos += count;
             }
+            for (const auto& entry : tables) {
+                const auto& tab = entry.second;
+                kiri_cuda_trellis_table<<<(tab.size + 127) / 128, 128, 0, stream_>>>(
+                    d_weights_ + tab.offset, tab.seed, tab.size, tab.ih4);
+            }
             // Order in-place repacking after DMA on the same stream.
             for (const auto& u : uploads) {
+                if (u.trellis_words) {
+                    const unsigned words = u.trellis_words;
+                    const size_t stripes = (u.view->nbytes - 4) / (64 * words);
+                    kiri_cuda_trellis_pack<<<stripes, 128, words * 64, stream_>>>(
+                        reinterpret_cast<uint16_t*>(d_weights_ + u.offset), words);
+                }
                 if (!pack_w4.count(u.view->ptr)) continue;
                 const size_t count = u.view->nbytes / sizeof(uint4);
                 kiri_cuda_pack_w4<<<(count + 127) / 128, 128, 0, stream_>>>(
                     reinterpret_cast<uint4*>(d_weights_ + u.offset), count);
             }
             if (cudaStreamSynchronize(stream_) != cudaSuccess) {
-                err = "CUDA W4 repacking failed";
+                err = "CUDA weight preparation failed";
                 return false;
             }
         }
@@ -1046,7 +1012,20 @@ public:
             }
             bindings_[i].w_scale_row = (sr_offs[i] != SIZE_MAX && d_weights_) ? (d_weights_ + sr_offs[i]) : d_dummy_;
             bindings_[i].packed_w4 = sess.ops[i].w0 && pack_w4.count(sess.ops[i].w0->ptr);
+            if (sess.ops[i].w0 && !tables.empty()) {
+                const auto t = upload_index.find(sess.ops[i].w0->ptr);
+                bindings_[i].packed_trellis = t != upload_index.end() && uploads[t->second].trellis_words;
+            }
             const auto& op = sess.ops[i];
+            if (op.kind == OpKind::TrellisLinear && bindings_[i].gpu_supported) {
+                bindings_[i].trellis_lut = d_weights_ + tables.at(codebook_key(op)).offset;
+                if (op.w_sp_row_ptr) {
+                    const TensorView* csr[] = {op.w_sp_row_ptr, op.w_sp_col_idx, op.w_sp_vals};
+                    for (int j = 0; j < 3; ++j)
+                        bindings_[i].sparse[j] = csr[j]->nbytes
+                            ? d_weights_ + uploads[upload_index.at(csr[j]->ptr)].offset : d_dummy_;
+                }
+            }
             for (int h = 1; h < op.horiz_count; ++h) {
                 const auto& part = sess.ops[op.horiz_ops[h]];
                 if (bindings_[i].packed_w4 != bool(pack_w4.count(part.w0->ptr)))
@@ -1567,9 +1546,7 @@ private:
                        (op.w2 == nullptr || op.flag0 || op.block_size <= 1024) &&
                        is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
             case OpKind::TrellisLinear:
-                return op.w0 && op.w1 && op.w3 == nullptr && op.w_sp_row_ptr == nullptr &&
-                       op.trellis_codebook == kiri::trellis::kCodebookIh4 &&
-                       kiri::trellis::is_supported_L(op.trellis_L) &&
+                return op.w0 && op.w1 && kiri::trellis::is_supported_L(op.trellis_L) &&
                        (op.trellis_k_bits >= 2 && op.trellis_k_bits <= 6 && op.trellis_k_bits < op.trellis_L) &&
                        (op.w1->dtype != KIRI_DTYPE_U8 || op.w_scale_row != nullptr) &&
                        (op.w2 == nullptr || op.flag0 || op.block_size <= 1024) &&
@@ -1579,7 +1556,7 @@ private:
                        is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
 
             case OpKind::E8Embedding:
-                return op.w0 && op.w1 && op.M <= 65535 && op.w0->dtype == KIRI_DTYPE_U8 &&
+                return op.w0 && op.w1 && op.w0->dtype == KIRI_DTYPE_U8 &&
                        (is_gpu_float(op.w1->dtype) || (op.w1->dtype == KIRI_DTYPE_U8 &&
                         op.w3 && is_gpu_float(op.w3->dtype))) && is_gpu_float(op.out_dtype) &&
                        (!op.w2 || (op.block_size > 0 && op.block_size <= 1024)) &&
@@ -1798,7 +1775,8 @@ private:
             const auto& last = sess.ops.back();
             if (!last.horiz_count && last.out_tensor_idx == outputs_[0] && last.M && last.N && last.K &&
                 (last.kind == OpKind::Linear || last.kind == OpKind::W4Linear ||
-                 last.kind == OpKind::W8Linear || last.kind == OpKind::E8Linear))
+                 last.kind == OpKind::W8Linear || last.kind == OpKind::E8Linear ||
+                 last.kind == OpKind::TrellisLinear))
                 projection = captured_kernel();
         }
         if (rc == KIRI_OK && greedy) {
@@ -1894,7 +1872,13 @@ private:
                     if (nb > 0) cudaMemcpyAsync(sess.arena + sess.graph.tensors[tidx].arena_offset,
                                                 d_ptr(sess, tidx), nb, cudaMemcpyDeviceToHost, stream_);
                 }
-                cudaStreamSynchronize(stream_);
+                if (op.zipf_scatter) {
+                    // Its peer may already have filled the other rows on GPU.
+                    const auto idx = op.out_tensor_idx;
+                    cudaMemcpyAsync(sess.arena + sess.graph.tensors[idx].arena_offset, d_ptr(sess, idx),
+                                    op.out_numel * dtype_nbytes(op.out_dtype), cudaMemcpyDeviceToHost, stream_);
+                }
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) return KIRI_ERR_INTERNAL;
                 int rc = kiri::execute_op_cpu(sess, op);
                 if (rc != KIRI_OK) return rc;
                 const size_t onb = op.out_numel * dtype_nbytes(op.out_dtype);
@@ -2725,60 +2709,103 @@ private:
             case OpKind::TrellisLinear: {
                 if (!op.M || !op.N) return KIRI_OK;
                 uint8_t* x = d_ptr(sess, op.in_tensor_idx[0]);
-                if (op.w2 != nullptr && !op.flag0) {
+                const bool rotate = op.w2 && !op.flag0;
+                if (rotate) {
+                    // A normalized butterfly can still overflow an FP16 activation.
                     launch_fwht(x, b.w[2], d_fwht_scratch_, op.M, op.K, op.block_size,
-                                op.in_dtypes[0], op.in_dtypes[0], false);
+                                op.in_dtypes[0], KIRI_DTYPE_F32, false);
                     x = d_fwht_scratch_;
                 }
-                const uint32_t n_full = static_cast<uint32_t>(op.N / op.trellis_tile_n);
-                const uint32_t rem = static_cast<uint32_t>(op.N % op.trellis_tile_n);
-                const uint32_t n_tiles = n_full + (rem > 0u ? 1u : 0u);
-                TrellisCudaParams p{};
-                p.M = static_cast<uint32_t>(op.M); p.N = static_cast<uint32_t>(op.N); p.K = static_cast<uint32_t>(op.K);
-                p.L = static_cast<uint32_t>(op.trellis_L); p.k_bits = static_cast<uint32_t>(op.trellis_k_bits);
-                p.tile_n = static_cast<uint32_t>(op.trellis_tile_n); p.group_size = static_cast<uint32_t>(op.group_size);
-                p.n_groups = (p.K + p.group_size - 1u) / p.group_size;
-                p.n_full = n_full;
-                p.tb_full = static_cast<uint32_t>(kiri::trellis::tile_bytes(op.trellis_tile_n, op.trellis_L, op.trellis_k_bits));
-                p.tb_last = (rem > 0u) ? static_cast<uint32_t>(kiri::trellis::tile_bytes(static_cast<int>(rem), op.trellis_L, op.trellis_k_bits)) : 0u;
-                p.full_region = uint64_t(p.n_full) * uint64_t(p.K) * uint64_t(p.tb_full);
-                p.codebook_mode = static_cast<uint32_t>(op.trellis_codebook); p.seed = op.trellis_seed;
-                p.x_dt = static_cast<uint32_t>(op.in_dtypes[0]); p.s_dt = static_cast<uint32_t>(op.w1->dtype);
-                p.sr_dt = op.w_scale_row ? static_cast<uint32_t>(op.w_scale_row->dtype) : 0u;
-                p.b_dt = op.w7 ? static_cast<uint32_t>(op.w7->dtype) : 0u;
-                p.out_dt = static_cast<uint32_t>(op.out_dtype);
-                p.res_dt = op.fused_residual ? static_cast<uint32_t>(op.in_dtypes[1]) : 0u;
-                p.has_scale_row = (op.w1->dtype == KIRI_DTYPE_U8 && op.w_scale_row) ? 1u : 0u;
-                p.has_bias = op.w7 ? 1u : 0u;
-                p.fused_act = static_cast<uint32_t>(op.fused_act);
-                p.fused_res = op.fused_residual ? 1u : 0u;
-                p.res_alpha = op.fused_residual_alpha;
-                uint8_t* y = d_ptr(sess, op.out_tensor_idx);
-                uint8_t* res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : d_dummy_;
-                const uint32_t sub_per_tile = (p.tile_n + 63u) / 64u;
-                const bool use_mma = (p.M >= 16u) && (p.codebook_mode == 1u) &&
-                                     ((p.tile_n & 15u) == 0u) && ((p.group_size & 15u) == 0u) && (p.group_size >= 16u) &&
-                                     ((p.x_dt == 0u && tf32_) || (p.x_dt == 1u && mma_) || (p.x_dt == 2u && tf32_));
-                if (p.M <= 4u) {
-                    kiri_cuda_trellis_gemv_kpar<<<dim3(n_tiles * sub_per_tile, p.M), dim3(32, 16), 0, stream_>>>(
-                        x, b.w[0], b.w[1], b.w_scale_row, b.w[7], nullptr, y, res, p
-                    );
-                } else if (use_mma) {
-                    dim3 grid((p.N + 15u) / 16u, (p.M + 15u) / 16u, 1u);
-                    if (p.x_dt == 1u) {
-                        kiri_cuda_trellis_gemm_mma<1><<<grid, 128, 0, stream_>>>(
-                            x, b.w[0], b.w[1], b.w_scale_row, b.w[7], y, res, p);
-                    } else if (p.x_dt == 2u) {
-                        kiri_cuda_trellis_gemm_mma<2><<<grid, 128, 0, stream_>>>(
-                            x, b.w[0], b.w[1], b.w_scale_row, b.w[7], y, res, p);
-                    } else {
-                        kiri_cuda_trellis_gemm_mma<0><<<grid, 128, 0, stream_>>>(
-                            x, b.w[0], b.w[1], b.w_scale_row, b.w[7], y, res, p);
-                    }
+                TrellisLaunch p{};
+                p.x = x;
+                p.res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : nullptr;
+                p.lut = b.trellis_lut;
+                p.original = d_ptr(sess, op.in_tensor_idx[0]);
+                p.original_dt = op.in_dtypes[0];
+                if (op.w_sp_row_ptr) {
+                    p.row_ptr = reinterpret_cast<const int32_t*>(b.sparse[0]);
+                    p.columns = b.sparse[1]; p.values = b.sparse[2];
+                    p.short_col = op.w_sp_col_idx->dtype == KIRI_DTYPE_U16;
+                    p.value_dt = op.w_sp_vals->dtype;
+                }
+                p.M = op.M; p.K = op.K; p.tile_n = op.trellis_tile_n;
+                p.bits = op.trellis_k_bits; p.mask = (1u << op.trellis_L) - 1;
+                p.tile_bytes = kiri::trellis::tile_bytes(op.trellis_tile_n, op.trellis_L, op.trellis_k_bits);
+                p.blocks_per_tile = (p.tile_n + 15) / 16;
+                p.group_size = op.group_size; p.groups = 1 + (p.K - 1) / p.group_size;
+                p.x_dt = rotate ? KIRI_DTYPE_F32 : op.in_dtypes[0];
+                p.s_dt = op.w1->dtype; p.out_dt = op.out_dtype;
+                p.res_dt = op.in_dtypes[1]; p.alpha = op.fused_residual_alpha;
+                p.act = static_cast<unsigned>(op.fused_act);
+                auto part = [&](int h) {
+                    const auto& desc = h ? sess.ops[op.horiz_ops[h]] : op;
+                    const auto& bind = h ? bindings_[op.horiz_ops[h]] : b;
+                    const unsigned n = op.horiz_count ? op.horiz_N[h] : op.N;
+                    const unsigned blocks = (n / p.tile_n) * p.blocks_per_tile + (n % p.tile_n + 15) / 16;
+                    return TrellisSlice{bind.w[0], bind.w[1], bind.w_scale_row, desc.w7 ? bind.w[7] : nullptr,
+                                        d_ptr(sess, desc.out_tensor_idx), n, blocks,
+                                        desc.w_scale_row ? unsigned(desc.w_scale_row->dtype) : 0,
+                                        desc.w7 ? unsigned(desc.w7->dtype) : 0, bind.packed_trellis};
+                };
+                p.first = part(0);
+                if (op.horiz_count > 1) p.second = part(1);
+                if (op.horiz_count > 2) p.third = part(2);
+                const TrellisLaunch epilogue = p;
+                if (op.w3) {
+                    // The correction precedes CSR, activation and residual.
+                    p.row_ptr = nullptr; p.res = nullptr; p.act = 0;
+                }
+                const unsigned blocks = p.first.blocks + p.second.blocks + p.third.blocks;
+                const bool ih4 = op.trellis_codebook == kiri::trellis::kCodebookIh4;
+                const bool full = p.tile_n % 16 == 0 && p.first.packed &&
+                                  (!p.second.blocks || p.second.packed) && (!p.third.blocks || p.third.packed);
+                const bool byte_half = full && p.s_dt == KIRI_DTYPE_U8 && p.first.sr_dt == KIRI_DTYPE_F16 &&
+                                       (!p.second.blocks || p.second.sr_dt == KIRI_DTYPE_F16) &&
+                                       (!p.third.blocks || p.third.sr_dt == KIRI_DTYPE_F16);
+                if (ih4 && p.M == 1 && p.K % 4 == 0 && p.group_size >= 4 &&
+                    (p.group_size & (p.group_size - 1)) == 0) {
+                    if (p.K >= 512 && byte_half && p.x_dt == KIRI_DTYPE_F32)
+                        kiri_cuda_trellis_gemv<4, true><<<dim3(blocks, 4), 256, 0, stream_>>>(p);
+                    else if (p.K >= 512 && full)
+                        kiri_cuda_trellis_gemv<4><<<dim3(blocks, 4), 256, 0, stream_>>>(p);
+                    else
+                        kiri_cuda_trellis_gemv<1><<<blocks, 256, 0, stream_>>>(p);
+                } else if (ih4 && p.M >= 16 && (p.K | p.group_size) % 16 == 0 && p.K % p.group_size == 0 &&
+                    (tf32_ || (mma_ && p.x_dt == KIRI_DTYPE_F16))) {
+                    const auto grid = row_grid(blocks, (p.M + 15) / 16);
+                    auto run = [&](auto type) {
+                        constexpr int dt = decltype(type)::value;
+                        if (p.group_size == 64 && p.groups >= 4 && p.M % 16 == 0 && byte_half)
+                            kiri_cuda_trellis_mma<dt, 4, true><<<grid, 128, 0, stream_>>>(p);
+                        else if (p.groups >= 4)
+                            kiri_cuda_trellis_mma<dt, 4><<<grid, 128, 0, stream_>>>(p);
+                        else
+                            kiri_cuda_trellis_mma<dt, 1><<<grid, 32, 0, stream_>>>(p);
+                    };
+                    if (p.x_dt == KIRI_DTYPE_F32) run(std::integral_constant<int, 0>{});
+                    else if (p.x_dt == KIRI_DTYPE_F16) run(std::integral_constant<int, 1>{});
+                    else run(std::integral_constant<int, 2>{});
                 } else {
-                    kiri_cuda_trellis_gemm_kpar<<<dim3(n_tiles * sub_per_tile, (p.M + 7u) / 8u), dim3(32, 4), 0, stream_>>>(
-                        x, b.w[0], b.w[1], b.w_scale_row, b.w[7], nullptr, y, res, p
-                    );
+                    auto run = [&](auto rows) {
+                        constexpr int r = decltype(rows)::value;
+                        const auto grid = row_grid(blocks, (p.M + r - 1) / r);
+                        if (ih4) kiri_cuda_trellis_dot<r, true><<<grid, 256, 0, stream_>>>(p);
+                        else kiri_cuda_trellis_dot<r, false><<<grid, 256, 0, stream_>>>(p);
+                    };
+                    if (p.M == 1) run(std::integral_constant<int, 1>{});
+                    else run(std::integral_constant<int, 4>{});
+                }
+                if (op.w3) {
+                    const TrellisFactor v{b.w[4], op.w6 ? b.w[6] : nullptr, unsigned(op.R), p.K,
+                        op.group_size_2 > 0 ? unsigned(op.group_size_2) : p.K,
+                        unsigned(op.w4->dtype), op.w6 ? unsigned(op.w6->dtype) : 0u};
+                    const TrellisFactor u{b.w[3], op.w5 ? b.w[5] : nullptr, p.first.N, unsigned(op.R),
+                        unsigned(op.lrq_u_group_size > 0 ? op.lrq_u_group_size : op.R),
+                        unsigned(op.w3->dtype), op.w5 ? unsigned(op.w5->dtype) : 0u};
+                    kiri_cuda_trellis_rank<false><<<row_grid((v.rows+3)/4, p.M), 128, 0, stream_>>>(
+                        epilogue, v, d_splitk_buf_);
+                    kiri_cuda_trellis_rank<true><<<row_grid((u.rows+3)/4, p.M), 128, 0, stream_>>>(
+                        epilogue, u, d_splitk_buf_);
                 }
                 return KIRI_OK;
             }
@@ -2810,15 +2837,12 @@ private:
                 uint8_t* y = d_ptr(sess, op.out_tensor_idx);
                 uint8_t* res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : d_dummy_;
                 if (embedding) {
-                    if (op.w2) p.out_dt = KIRI_DTYPE_F32;
-                    const auto grid = row_grid((p.B_blk + 127) / 128, p.M);
-                    kiri_cuda_e8_embedding<<<grid, 128, 0, stream_>>>(
-                        x, b.w[0], b.w[1], b.w[3], lut, op.w2 ? d_fwht_scratch_ : y,
-                        p, op.w3 ? op.w3->dtype : KIRI_DTYPE_F32);
-                    if (op.w2) {
-                        launch_fwht(d_fwht_scratch_, b.w[2], y, p.M, p.K, op.block_size,
-                                    KIRI_DTYPE_F32, op.out_dtype, true);
-                    }
+                    const unsigned threads = op.w2 ? unsigned(op.block_size) / 8 : 128;
+                    const auto grid = row_grid((p.B_blk + threads - 1) / threads, p.M);
+                    const size_t shmem = op.w2 ? op.block_size * sizeof(float) : 0;
+                    kiri_cuda_e8_embedding<<<grid, threads, shmem, stream_>>>(
+                        x, b.w[0], b.w[1], b.w[3], lut, y, p, op.w3 ? op.w3->dtype : KIRI_DTYPE_F32,
+                        b.embedding_rows(op), op.w2 ? reinterpret_cast<const int8_t*>(b.w[2]) : nullptr);
                 } else if (p.M == 1u) {
                     kiri_cuda_e8_gemv_m1<<<(p.N + 3u) / 4u, 128, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, b.w_scale_row, p);
                 } else if ((tf32_ || (mma_ && p.x_dt == KIRI_DTYPE_F16)) &&
@@ -2874,7 +2898,8 @@ private:
                     constexpr int n = decltype(width)::value;
                     const dim3 grid((p.D + n * 128 - 1) / (n * 128), std::min(65535u, p.M));
                     kiri_cuda_embedding<n><<<grid, 128, 0, stream_>>>(
-                        d_ptr(sess, op.in_tensor_idx[0]), b.w[0], b.w[1], d_ptr(sess, op.out_tensor_idx), p);
+                        d_ptr(sess, op.in_tensor_idx[0]), b.w[0], b.w[1], d_ptr(sess, op.out_tensor_idx),
+                        p, b.embedding_rows(op));
                 };
                 if (p.has_scales && (p.w_dt == KIRI_DTYPE_I8 || p.w_dt == KIRI_DTYPE_U8) &&
                     p.out_dt == KIRI_DTYPE_F32 && p.group_size && (p.D | p.group_size) % 4 == 0)

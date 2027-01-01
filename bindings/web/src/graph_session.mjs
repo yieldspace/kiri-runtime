@@ -161,6 +161,10 @@ function canExecuteOnWebGPU(rawGraph) {
     if (!WEBGPU_SUPPORTED_OPS.has(opName)) return false;
     const inputs = (op.inputs || []).map(id => tensors.get(id) || id);
     const attrs = op.attrs || op;
+    if (opName === "trellis_linear") {
+      const w = op.weights || op.params;
+      if ((attrs.codebook_mode ?? op.codebook_mode ?? "ih4") !== "ih4" || w?.lrq_u || w?.lrq_v) return false;
+    }
     const rank = t => (t?.shape || t?.sym_shape || []).length;
     if (["transpose", "permute", "add", "sub", "mul", "div", "pow", "where", "gather", "matmul"].includes(opName) &&
         inputs.some(t => rank(t) > 4)) {

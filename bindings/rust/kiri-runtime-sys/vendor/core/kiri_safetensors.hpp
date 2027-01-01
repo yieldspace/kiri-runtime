@@ -212,7 +212,7 @@ private:
              | (static_cast<uint64_t>(p[7]) << 56);
     }
 
-    bool parse_header(Str& err) {
+    KIRI_LOAD_ONLY bool parse_header(Str& err) {
         if (total_size_ < 8) {
             err = "Safetensors truncated (< 8 bytes)";
             return false;

@@ -1244,6 +1244,7 @@ bool build_fft_plan(int n_fft, int win_length, const TensorView* custom_win, Fft
 // A plan owns a snapshot of its window and transform coefficients. The
 // hop and normalization affect frame I/O only. Execution writes session
 // scratch, so forward and inverse transforms can share an immutable plan.
+KIRI_LOAD_ONLY
 int prepare_fft_plan(KiriSession& sess, CompiledOp& op) {
     for (const auto& prev : sess.ops) {
         if (prev.fft_plan_idx >= 0 && prev.stft_n_fft == op.stft_n_fft &&
@@ -2354,6 +2355,7 @@ bool has_weight_key(const OpDesc& od, std::initializer_list<const char*> keys) {
     return false;
 }
 
+KIRI_LOAD_ONLY
 void parse_pair_attr(
     const json::Value& attrs,
     const char* key_h, const char* key_w, const char* key_pair,
@@ -2912,6 +2914,10 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
         case OpKind::LicmLinear: {
             if (s0.ndim < 1 || s0.dims[s0.ndim - 1] != cop.K) return false;
             cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
+            if (cop.fused_residual && cop.in_numels[1] != size_t(cop.M) * cop.N) {
+                error = "Fused residual size does not match projection output";
+                return false;
+            }
             if (cop.horiz_count > 0) {
                 for (int k = 0; k < cop.horiz_count; ++k) {
                     const size_t htid = cop.horiz_out_tidx[k];
@@ -3660,6 +3666,7 @@ bool fwht_layout(const TensorView* signs, int k, int block) {
            block >= 16 && block <= 1024 && !(block & (block - 1)) && k % block == 0;
 }
 
+KIRI_LOAD_ONLY
 bool validate_op_layout(const CompiledOp& op) {
     // Element-wise floating kernels must never silently consume an integer
     // tensor as zero. Layout-only and index operators have their own contracts.
@@ -3745,6 +3752,7 @@ bool validate_op_layout(const CompiledOp& op) {
     }
 }
 
+KIRI_LOAD_ONLY
 bool valid_arity(const Str& name, int n) {
     if (name == "constant") return n == 0;
     if (name == "concat") return n > 0;
@@ -3758,6 +3766,7 @@ bool valid_arity(const Str& name, int n) {
     return n == 1;
 }
 
+KIRI_LOAD_ONLY
 bool parse_fused_epilogue(
     const OpDesc& od,
     const TensorDesc* out_td,
@@ -4686,6 +4695,7 @@ void fill_rope_table(RopeTable& tab, int64_t offset, int rows) {
     tab.cached_t = rows;
 }
 
+KIRI_LOAD_ONLY
 bool compile_session(KiriSession& sess, kiri::Str& err) {
     const bool paged = uses_paged_kv(sess.options);
     if (paged) {
@@ -4978,35 +4988,6 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
             }
 
-            if (cop.w3 && cop.w4) {
-                if (cop.w4->shape.size() != 2 || cop.w3->shape.size() != 2) {
-                    err = "e8_linear LRQ u/v weights must be 2D"; return false;
-                }
-                cop.R = static_cast<int>(cop.w4->shape[0]);
-                cop.flag1 = (cop.w3->dtype == KIRI_DTYPE_I8);
-                cop.group_size = static_cast<int>(od.attrs.get_int("lrq_u_group_size", od.attrs.get_int("lrq_group_size", 0)));
-                cop.group_size_2 = static_cast<int>(od.attrs.get_int("lrq_v_group_size", od.attrs.get_int("lrq_group_size", 0)));
-                if (!valid_lrank(cop.w3, cop.w5, cop.N, cop.R, cop.group_size) ||
-                    !valid_lrank(cop.w4, cop.w6, cop.R, cop.K, cop.group_size_2)) {
-                    err = "Invalid LRQ factor or scale shape"; return false;
-                }
-                track_dense_weight(cop.w4, cop.K);
-#if KIRI_EXEC_CBLAS
-                // The quantized V projection shares the BLAS dequantization
-                // buffer with E8, but has R output rows instead of N.
-                if (cop.w6 && cop.M >= 16)
-                    plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, cop.R)) * cop.K);
-#endif
-                uint64_t need = uint64_t(cop.M) * uint64_t(cop.R) * sizeof(float);
-                if (cop.in_dtypes[0] != KIRI_DTYPE_F32) {
-                    need += uint64_t(cop.M) * uint64_t(cop.K) * sizeof(float);
-                }
-                max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
-                if (cop.w6) reserve_quant(cop.M, cop.R, cop.K, group_count(cop.K, cop.group_size_2),
-                                          cop.w4->dtype == KIRI_DTYPE_U8 && gemv_split(cop.M), false, false, false);
-                if (cop.w5) reserve_quant(cop.M, cop.N, cop.R, group_count(cop.R, cop.group_size),
-                                          cop.w3->dtype == KIRI_DTYPE_U8 ? cop.M : 0, false, false, false);
-            }
             if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
         else if (name == "trellis_linear") {
@@ -5051,8 +5032,11 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 !is_float_dtype(cop.in_dtypes[0]) || !is_float_dtype(cop.out_dtype)) {
                 err = "Invalid trellis_linear parameters or activation dtypes"; return false;
             }
-            const size_t expected_codes = kiri::trellis::code_bytes(cop.N, cop.K, cop.trellis_L, cop.trellis_k_bits, cop.trellis_tile_n);
-            const int n_g = (cop.K + cop.group_size - 1) / cop.group_size;
+            const uint64_t expected_codes = kiri::trellis::code_bytes(cop.N, cop.K, cop.trellis_L, cop.trellis_k_bits, cop.trellis_tile_n);
+            if (expected_codes > max_buffer_bytes()) {
+                err = "trellis_linear bitstream exceeds target address space"; return false;
+            }
+            const int n_g = 1 + (cop.K - 1) / cop.group_size;
             const bool valid_u8_scales = (cop.w1->dtype == KIRI_DTYPE_U8) &&
                                          matrix_shape(cop.w1, cop.N, n_g) &&
                                          cop.w_scale_row && is_float_dtype(cop.w_scale_row->dtype) &&
@@ -5066,34 +5050,44 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                            cop.w_sp_col_idx->numel() != cop.w_sp_vals->numel())) {
                 err = "Invalid trellis_linear sparse CSR outlier tensors"; return false;
             }
+            if (all_sp) {
+                // All backends consume these indices directly. Validate bounds
+                // once, before scheduling a device read or a captured replay.
+                const auto* rp = reinterpret_cast<const int32_t*>(cop.w_sp_row_ptr->ptr);
+                const auto* ci = cop.w_sp_col_idx->ptr;
+                const size_t nnz = cop.w_sp_vals->numel();
+                if (rp[0] != 0 || size_t(rp[cop.N]) != nnz) {
+                    err = "trellis_linear CSR row offsets do not cover the values"; return false;
+                }
+                for (int r = 0; r < cop.N; ++r) {
+                    if (rp[r] > rp[r + 1]) {
+                        err = "trellis_linear CSR row offsets must be nondecreasing"; return false;
+                    }
+                }
+                for (size_t j = 0; j < nnz; ++j) {
+                    const int col = cop.w_sp_col_idx->dtype == KIRI_DTYPE_U16
+                        ? reinterpret_cast<const uint16_t*>(ci)[j] : reinterpret_cast<const int32_t*>(ci)[j];
+                    if (col < 0 || col >= cop.K) {
+                        err = "trellis_linear CSR column exceeds input width"; return false;
+                    }
+                }
+            }
             if (cop.w0->dtype != KIRI_DTYPE_U8 || static_cast<size_t>(cop.w0->numel()) != expected_codes ||
                 (!scale_matrix(cop.w1, cop.N, n_g) && !valid_u8_scales) || !optional_vector(cop.w7, cop.N) ||
                 (cop.w2 && !fwht_layout(cop.w2, cop.K, cop.block_size)) ||
                 (!!cop.w3 != !!cop.w4) || (!cop.w3 && (cop.w5 || cop.w6))) {
                 err = "Invalid trellis_linear codes, scales, signs, bias or LRQ pair"; return false;
             }
-            plan.uses_e8 = true;
-            const bool rotate = cop.w2 && !cop.flag0;
-            const bool half_kernel = cop.in_dtypes[0] == cop.out_dtype && cop.out_dtype != KIRI_DTYPE_F32;
+            plan.trellis_lut = max_val(plan.trellis_lut, uint64_t(kiri::trellis::cpu_lut_elements(
+                cop.trellis_L, cop.trellis_k_bits, cop.trellis_codebook)));
             const uint64_t mk = uint64_t(cop.M) * cop.K;
-            if (rotate) plan.rotated = max_val(plan.rotated, mk);
-            else if (half_kernel) plan.input = max_val(plan.input, mk);
-            if (half_kernel) plan.output = max_val(plan.output, uint64_t(cop.M) * cop.N);
+            if (cop.w2 && !cop.flag0) plan.rotated = max_val(plan.rotated, mk);
+            else if (cop.in_dtypes[0] != KIRI_DTYPE_F32) plan.input = max_val(plan.input, mk);
+            if (cop.out_dtype != KIRI_DTYPE_F32) plan.output = max_val(plan.output, uint64_t(cop.M) * cop.N);
             if (cop.w7 && cop.w7->dtype != KIRI_DTYPE_F32) plan.bias = max_val(plan.bias, uint64_t(cop.N));
-            if (cop.M >= 16) plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, cop.N)) * cop.K);
-            if (cop.in_dtypes[0] != cop.out_dtype) {
-                uint64_t need = (uint64_t(cop.M) * cop.K + uint64_t(cop.M) * cop.N) * sizeof(float);
-                max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
-            }
-            if (cop.w3 && cop.w4) {
-                if (cop.w4->shape.size() != 2 || cop.w3->shape.size() != 2) {
-                    err = "trellis_linear LRQ u/v weights must be 2D"; return false;
-                }
-                cop.R = static_cast<int>(cop.w4->shape[0]);
-                cop.flag1 = (cop.w3->dtype == KIRI_DTYPE_I8);
-                uint64_t need = uint64_t(cop.M) * uint64_t(cop.R) * sizeof(float);
-                if (cop.in_dtypes[0] != KIRI_DTYPE_F32) need += uint64_t(cop.M) * uint64_t(cop.K) * sizeof(float);
-                max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
+            if (cop.M >= 16) {
+                const int rows = min_val(min_val(256, cop.trellis_tile_n), cop.N);
+                plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(rows) * cop.K);
             }
             if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
@@ -5157,7 +5151,8 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.block_size = static_cast<int>(od.attrs.get_int("block_size", od.attrs.get_int("fwht_block_size", 128)));
             cop.n_head = static_cast<int>(od.attrs.get_int("n_head", cop.K));
             if (cop.n_head <= 0 || cop.n_head > cop.K || !fwht_layout(cop.w0, cop.n_head, cop.block_size) ||
-                cop.in_dtypes[0] != cop.out_dtype || !is_float_dtype(cop.out_dtype)) {
+                !is_float_dtype(cop.in_dtypes[0]) ||
+                (cop.in_dtypes[0] != cop.out_dtype && cop.out_dtype != KIRI_DTYPE_F32)) {
                 err = "shared_fwht invalid signs, block size, n_head or dtype"; return false;
             }
             cop.flag0 = od.attrs.get_bool("inverse", false);
@@ -5680,18 +5675,23 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.k_level = static_cast<int>(od.attrs.get_int("k_level", 4));
             cop.group_blocks = static_cast<int>(od.attrs.get_int("group_blocks", 0));
             cop.block_size = static_cast<int>(od.attrs.get_int("fwht_block_size", 128));
-            if (cop.k_level < 2 || cop.k_level > 6 || cop.K <= 0) {
-                err = "Invalid e8_embedding k_level or embedding_dim"; return false;
+            if (cop.k_level < 2 || cop.k_level > 6 || cop.K <= 0 || cop.K > max_index / 4 ||
+                cop.group_blocks < 0) {
+                err = "Invalid e8_embedding k_level, embedding_dim or group_blocks"; return false;
             }
             int B_blk = (cop.K + 7) / 8;
             int g_blk = (cop.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, cop.group_blocks);
             int n_g = (B_blk + g_blk - 1) / g_blk;
             int row_bytes = (B_blk * 4 * cop.k_level + 7) / 8;
+            if (!is_float_dtype(cop.w1->dtype) && cop.w1->dtype != KIRI_DTYPE_U8) {
+                err = "e8_embedding scales must be floating point or U8"; return false;
+            }
             if (cop.w0->shape[1] != row_bytes || cop.w1->shape.size() != 2 ||
                 cop.w1->shape[0] != cop.N || cop.w1->shape[1] != n_g) {
                 err = "e8_embedding codes or scales shape mismatch"; return false;
             }
-            if (cop.w1->dtype == KIRI_DTYPE_U8 && (!cop.w3 || cop.w3->numel() != static_cast<size_t>(cop.N))) {
+            if (cop.w1->dtype == KIRI_DTYPE_U8 && (!cop.w3 || !is_float_dtype(cop.w3->dtype) ||
+                    cop.w3->numel() != static_cast<size_t>(cop.N))) {
                 err = "e8_embedding U8 scales require scale_row [V]"; return false;
             }
             if (cop.w2 && !fwht_layout(cop.w2, cop.K, cop.block_size)) {
@@ -6406,10 +6406,63 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             return false;
         }
 
+        if ((cop.kind == OpKind::TrellisLinear || cop.kind == OpKind::E8Linear) && cop.w3 && cop.w4) {
+            if (cop.w4->shape.size() != 2 || cop.w3->shape.size() != 2 ||
+                cop.w4->shape[0] <= 0 || cop.w4->shape[0] > max_index) {
+                err = name + " LRQ u/v weights must be 2D with a valid rank"; return false;
+            }
+            cop.R = static_cast<int>(cop.w4->shape[0]);
+            cop.flag1 = (cop.w3->dtype == KIRI_DTYPE_I8);
+            cop.lrq_u_group_size = static_cast<int>(od.attrs.get_int("lrq_u_group_size", od.attrs.get_int("lrq_group_size", 0)));
+            cop.group_size_2 = static_cast<int>(od.attrs.get_int("lrq_v_group_size", od.attrs.get_int("lrq_group_size", 0)));
+            if (!valid_lrank(cop.w3, cop.w5, cop.N, cop.R, cop.lrq_u_group_size) ||
+                !valid_lrank(cop.w4, cop.w6, cop.R, cop.K, cop.group_size_2)) {
+                err = "Invalid LRQ factor or scale shape"; return false;
+            }
+            track_dense_weight(cop.w4, cop.K);
+#if KIRI_EXEC_CBLAS
+            // The quantized V projection shares the BLAS dequantization
+            // buffer with the main projection, but has R output rows instead of N.
+            if (cop.w6 && cop.M >= 16)
+                plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, cop.R)) * cop.K);
+#endif
+            uint64_t need = uint64_t(cop.M) * uint64_t(cop.R) * sizeof(float);
+            if (cop.in_dtypes[0] != KIRI_DTYPE_F32) {
+                need += uint64_t(cop.M) * uint64_t(cop.K) * sizeof(float);
+            }
+            max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
+            if (cop.w6) reserve_quant(cop.M, cop.R, cop.K, group_count(cop.K, cop.group_size_2),
+                                      cop.w4->dtype == KIRI_DTYPE_U8 && gemv_split(cop.M), false, false, false);
+            if (cop.w5) reserve_quant(cop.M, cop.N, cop.R, group_count(cop.R, cop.lrq_u_group_size),
+                                      cop.w3->dtype == KIRI_DTYPE_U8 ? cop.M : 0, false, false, false);
+        }
+
         if (int64_t(cop.M) * cop.R > max_index || int64_t(cop.M) * cop.R2 > max_index ||
             (cop.kind != OpKind::Embedding && cop.kind != OpKind::E8Embedding && int64_t(cop.M) * cop.N > max_index)) {
             err = "Op #" + to_str(oi) + " (" + name + ") matrix size overflow";
             return false;
+        }
+        if (cop.kind == OpKind::Embedding || cop.kind == OpKind::E8Embedding) {
+            if (!optional_weight({"row_map"}, cop.w_row_map)) return false;
+            const Str part = od.attrs.get_string("zipf_part", "");
+            if (cop.w_row_map || !part.empty()) {
+                const auto* map = cop.w_row_map;
+                if (!map || map->dtype != KIRI_DTYPE_I32 || map->shape.size() != 1 ||
+                    map->shape[0] <= 0 || map->shape[0] > max_index || (part != "hot" && part != "cold")) {
+                    err = "Zipf embedding requires an I32 row_map [V] and zipf_part hot or cold";
+                    return false;
+                }
+                cop.zipf_cold = part == "cold";
+                // Validate this partition once, including the INT_MIN complement.
+                const auto* rows = reinterpret_cast<const int32_t*>(map->ptr);
+                for (int64_t j = 0; j < map->shape[0]; ++j) {
+                    const int32_t row = cop.zipf_cold ? ~rows[j] : rows[j];
+                    if (row >= cop.N) {
+                        err = "Zipf embedding row_map index exceeds partition size";
+                        return false;
+                    }
+                }
+            }
         }
         if (!validate_op_layout(cop)) {
             err = "Op #" + to_str(oi) + " (" + name + ") has an incompatible weight, bias or dtype";
@@ -6426,6 +6479,18 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
 
     if (sess.options.enable_fusion != 0) {
         if (!apply_runtime_fusion(sess, err)) return false;
+        if (sess.fusion_stats.fused_horiz_linears) {
+            for (const auto& op : sess.ops) {
+                if (op.kind != OpKind::TrellisLinear || !op.horiz_count) continue;
+                if (op.out_dtype != KIRI_DTYPE_F32)
+                    plan.output = max_val(plan.output, uint64_t(op.M) * op.N);
+                for (int h = 0; h < op.horiz_count; ++h) {
+                    const auto* bias = sess.ops[op.horiz_ops[h]].w7;
+                    if (bias && bias->dtype != KIRI_DTYPE_F32)
+                        plan.bias = max_val(plan.bias, uint64_t(op.N));
+                }
+            }
+        }
     } else {
         sess.fusion_stats = {};
         sess.fusion_stats.ops_before = static_cast<uint32_t>(sess.ops.size());
@@ -6676,6 +6741,23 @@ void run_dense_linear_typed(
 // Op Execution (Strictly Zero Heap Allocations)
 // =========================================================================
 
+// ZipfMixedEmbedding clamps the token before looking up its signed row.
+// A negative result belongs to the other partition and contributes zero.
+inline int64_t embedding_row(const CompiledOp& op, int m) {
+    const int64_t id = op.in_dtypes[0] == KIRI_DTYPE_I64
+        ? reinterpret_cast<const int64_t*>(op.in_ptrs[0])[m]
+        : reinterpret_cast<const int32_t*>(op.in_ptrs[0])[m];
+    if (!op.w_row_map) return id;
+    const int64_t token = max_val<int64_t>(0, min_val(id, op.w_row_map->shape[0] - 1));
+    const int32_t entry = reinterpret_cast<const int32_t*>(op.w_row_map->ptr)[token];
+    const int32_t row = op.zipf_cold ? ~entry : entry;
+    if (row < 0 && !op.zipf_scatter) {
+        const size_t bytes = size_t(op.K) * dtype_nbytes(op.out_dtype);
+        mem_set(op.out_ptr + size_t(m) * bytes, 0, bytes);
+    }
+    return row;
+}
+
 inline void apply_fused_epilogue(const CompiledOp& op) {
     if (op.fused_act == ActKind::None && !op.fused_residual) return;
     const size_t n = op.out_numel;
@@ -6739,6 +6821,60 @@ static const void* linear_scales(KiriSession& sess, const CompiledOp& op, int& d
     return sess.e8_u8_scale_scratch;
 }
 
+static int add_low_rank_correction(KiriSession& sess, const CompiledOp& op) {
+    if (!op.w3 || !op.w4 || op.R <= 0) return KIRI_OK;
+    int rc = KIRI_OK;
+    float* h = sess.scratch;
+    const float* x_f32 = nullptr;
+    if (op.in_dtypes[0] == KIRI_DTYPE_F32) {
+        x_f32 = reinterpret_cast<const float*>(op.in_ptrs[0]);
+    } else {
+        float* x_buf = sess.scratch + static_cast<size_t>(op.M) * op.R;
+        unpack_float16(op.in_dtypes[0], reinterpret_cast<const uint16_t*>(op.in_ptrs[0]),
+                       x_buf, static_cast<size_t>(op.M) * op.K);
+        x_f32 = x_buf;
+    }
+
+    if (op.w4->dtype == KIRI_DTYPE_I8 && op.w6) {
+        rc = kiri_cpu_w8_linear(
+            op.M, op.R, op.K,
+            x_f32, KIRI_DTYPE_F32,
+            reinterpret_cast<const int8_t*>(op.w4->ptr),
+            op.w6->ptr, static_cast<int>(op.w6->dtype),
+            nullptr, KIRI_DT_NONE,
+            nullptr, KIRI_DT_NONE,
+            h, op.group_size_2, 1
+        );
+    } else if (op.w4->dtype == KIRI_DTYPE_U8 && op.w6) {
+        rc = kiri_cpu_w4_linear(
+            op.M, op.R, op.K,
+            x_f32, KIRI_DTYPE_F32,
+            op.w4->ptr,
+            op.w6->ptr, static_cast<int>(op.w6->dtype),
+            nullptr, KIRI_DT_NONE,
+            nullptr, KIRI_DT_NONE,
+            h, op.group_size_2, 1
+        );
+    } else {
+        dense_linear_f32(x_f32, op.w4, nullptr, h, op.M, op.R, op.K, false, sess.w_chunk);
+        rc = 0;
+    }
+    if (rc != 0) return rc;
+
+    int u_is_int8 = op.flag1 ? 1 : 0;
+    const void* us_ptr = op.w5 ? op.w5->ptr : nullptr;
+    int us_dtype = op.w5 ? static_cast<int>(op.w5->dtype) : static_cast<int>(op.w3->dtype);
+    rc = kiri_cpu_lrq_u_add(
+        op.M, op.N, op.R,
+        h, KIRI_DTYPE_F32,
+        op.w3->ptr, u_is_int8,
+        us_ptr, us_dtype,
+        op.out_ptr, static_cast<int>(op.out_dtype),
+        op.lrq_u_group_size
+    );
+    return rc;
+}
+
 int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt = false) {
     // Empty slices and zero-duration expansions have no elements to write.
     // Only these two operations determine their output length during execution.
@@ -6772,7 +6908,7 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
         return KIRI_OK;
     }
 #endif
-    if (op.horiz_count > 0) {
+    if (op.horiz_count > 0 && op.kind != OpKind::TrellisLinear) {
         kiri_cpu::LinearWeights slices[3];
         for (int i = 0; i < op.horiz_count; ++i) {
             const auto& part = sess.ops[op.horiz_ops[i]];
@@ -6856,164 +6992,50 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
             }
 
             // Optional LRQ residual branch: y += (x @ V^T) @ U^T
-            if (op.w3 && op.w4 && op.R > 0) {
-                float* h = sess.scratch;
-                const float* x_f32 = nullptr;
-                if (op.in_dtypes[0] == KIRI_DTYPE_F32) {
-                    x_f32 = reinterpret_cast<const float*>(op.in_ptrs[0]);
-                } else {
-                    float* x_buf = sess.scratch + static_cast<size_t>(op.M) * op.R;
-                    unpack_float16(op.in_dtypes[0], reinterpret_cast<const uint16_t*>(op.in_ptrs[0]),
-                                   x_buf, static_cast<size_t>(op.M) * op.K);
-                    x_f32 = x_buf;
-                }
-
-                if (op.w4->dtype == KIRI_DTYPE_I8 && op.w6) {
-                    rc = kiri_cpu_w8_linear(
-                        op.M, op.R, op.K,
-                        x_f32, KIRI_DTYPE_F32,
-                        reinterpret_cast<const int8_t*>(op.w4->ptr),
-                        op.w6->ptr, static_cast<int>(op.w6->dtype),
-                        nullptr, KIRI_DT_NONE,
-                        nullptr, KIRI_DT_NONE,
-                        h, op.group_size_2, 1
-                    );
-                } else if (op.w4->dtype == KIRI_DTYPE_U8 && op.w6) {
-                    rc = kiri_cpu_w4_linear(
-                        op.M, op.R, op.K,
-                        x_f32, KIRI_DTYPE_F32,
-                        op.w4->ptr,
-                        op.w6->ptr, static_cast<int>(op.w6->dtype),
-                        nullptr, KIRI_DT_NONE,
-                        nullptr, KIRI_DT_NONE,
-                        h, op.group_size_2, 1
-                    );
-                } else {
-                    dense_linear_f32(x_f32, op.w4, nullptr, h, op.M, op.R, op.K, false, sess.w_chunk);
-                    rc = 0;
-                }
-                if (rc != 0) return rc;
-
-                int u_is_int8 = op.flag1 ? 1 : 0;
-                const void* us_ptr = op.w5 ? op.w5->ptr : nullptr;
-                int us_dtype = op.w5 ? static_cast<int>(op.w5->dtype) : static_cast<int>(op.w3->dtype);
-                rc = kiri_cpu_lrq_u_add(
-                    op.M, op.N, op.R,
-                    h, KIRI_DTYPE_F32,
-                    op.w3->ptr, u_is_int8,
-                    us_ptr, us_dtype,
-                    op.out_ptr, static_cast<int>(op.out_dtype),
-                    op.group_size
-                );
-                if (rc != 0) return rc;
-            }
+            rc = add_low_rank_correction(sess, op);
+            if (rc != KIRI_OK) return rc;
             apply_fused_epilogue(op);
             return KIRI_OK;
         }
 
         case OpKind::TrellisLinear: {
-            const void* bias_ptr = op.w7 ? op.w7->ptr : nullptr;
-            const int b_dtype = op.w7 ? static_cast<int>(op.w7->dtype) : KIRI_DT_NONE;
-            const bool direct_dt = (op.in_dtypes[0] == op.out_dtype) && is_float_dtype(op.in_dtypes[0]);
-            const void* x_in = op.in_ptrs[0];
-            void* y_out = op.out_ptr;
-            int exec_dt = static_cast<int>(op.in_dtypes[0]);
-
-            if (!direct_dt) {
-                const size_t mk = static_cast<size_t>(op.M) * static_cast<size_t>(op.K);
-                float* xf = sess.scratch;
-                if (op.in_dtypes[0] == KIRI_DTYPE_F32) {
-                    x_in = op.in_ptrs[0];
-                } else {
-                    unpack_float16(op.in_dtypes[0], reinterpret_cast<const uint16_t*>(op.in_ptrs[0]), xf, mk);
-                    x_in = xf;
-                }
-                y_out = (op.out_dtype == KIRI_DTYPE_F32) ? static_cast<void*>(op.out_ptr)
-                                                         : static_cast<void*>(sess.scratch + mk);
-                exec_dt = KIRI_DTYPE_F32;
+            const int count = op.horiz_count ? op.horiz_count : 1;
+            kiri_cpu::TrellisWeights slices[3];
+            for (int i = 0; i < count; ++i) {
+                const auto& part = i ? sess.ops[op.horiz_ops[i]] : op;
+                const auto* row = part.w_scale_row;
+                const auto* bias = part.w7;
+                slices[i] = {part.w0->ptr, part.w1->ptr, row ? row->ptr : nullptr,
+                             row ? int(row->dtype) : KIRI_DT_NONE, bias ? bias->ptr : nullptr,
+                             bias ? int(bias->dtype) : KIRI_DT_NONE};
             }
+            const auto* signs = op.w2 && !op.flag0 ? reinterpret_cast<const int8_t*>(op.w2->ptr) : nullptr;
+            int rc = kiri_cpu::horizontal_trellis(
+                op.M, op.K, op.in_ptrs[0], op.in_dtypes[0], op.out_dtype, op.w1->dtype,
+                op.trellis_L, op.trellis_k_bits, op.trellis_tile_n, op.group_size,
+                op.trellis_codebook, op.trellis_seed, count,
+                op.horiz_count ? op.horiz_N : &op.N, slices,
+                op.horiz_count ? op.horiz_out_ptrs : &op.out_ptr, signs, op.block_size);
+            if (rc != KIRI_OK || op.horiz_count) return rc;
+            rc = add_low_rank_correction(sess, op);
+            if (rc != KIRI_OK) return rc;
 
-            const int s_dtype = static_cast<int>(op.w1->dtype);
-            const void* sr_ptr = op.w_scale_row ? op.w_scale_row->ptr : nullptr;
-            const int sr_dtype = op.w_scale_row ? static_cast<int>(op.w_scale_row->dtype) : KIRI_DT_NONE;
-
-            int rc = 0;
-            if (op.w2 != nullptr && !op.flag0) {
-                rc = kiri_cpu_fwht_trellis_linear(
-                    op.M, op.N, op.K,
-                    x_in, exec_dt,
-                    reinterpret_cast<const int8_t*>(op.w2->ptr), op.block_size,
-                    op.w0->ptr,
-                    op.w1->ptr, s_dtype,
-                    sr_ptr, sr_dtype,
-                    bias_ptr, b_dtype,
-                    y_out,
-                    op.trellis_L, op.trellis_k_bits, op.trellis_tile_n, op.group_size,
-                    op.trellis_codebook, op.trellis_seed
-                );
-            } else {
-                rc = kiri_cpu_trellis_linear(
-                    op.M, op.N, op.K,
-                    x_in, exec_dt,
-                    op.w0->ptr,
-                    op.w1->ptr, s_dtype,
-                    sr_ptr, sr_dtype,
-                    bias_ptr, b_dtype,
-                    y_out,
-                    op.trellis_L, op.trellis_k_bits, op.trellis_tile_n, op.group_size,
-                    op.trellis_codebook, op.trellis_seed
-                );
-            }
-            if (rc != 0) return rc;
-
-            if (!direct_dt && op.out_dtype != KIRI_DTYPE_F32) {
-                pack_float16(op.out_dtype, static_cast<const float*>(y_out),
-                             reinterpret_cast<uint16_t*>(op.out_ptr),
-                             static_cast<size_t>(op.M) * static_cast<size_t>(op.N));
-            }
-
-            // Optional CSR sparse outlier residual (uses unrotated input x!)
-            if (op.w_sp_row_ptr && op.w_sp_col_idx && op.w_sp_vals && op.w_sp_vals->numel() > 0) {
-                const int32_t* rp = reinterpret_cast<const int32_t*>(op.w_sp_row_ptr->ptr);
-                const bool col_u16 = (op.w_sp_col_idx->dtype == KIRI_DTYPE_U16);
-                const uint16_t* ci16 = col_u16 ? reinterpret_cast<const uint16_t*>(op.w_sp_col_idx->ptr) : nullptr;
-                const int32_t* ci32 = !col_u16 ? reinterpret_cast<const int32_t*>(op.w_sp_col_idx->ptr) : nullptr;
-                const int v_dt = static_cast<int>(op.w_sp_vals->dtype);
-                const KiriDType x_dt = op.in_dtypes[0];
-                const KiriDType o_dt = op.out_dtype;
-                auto load_elem = [&](const uint8_t* p, KiriDType dt, size_t idx) -> float {
-                    if (dt == KIRI_DTYPE_F32) return reinterpret_cast<const float*>(p)[idx];
-                    if (dt == KIRI_DTYPE_F16) return kiri::trellis::f16_to_f32(reinterpret_cast<const uint16_t*>(p)[idx]);
-                    if (dt == KIRI_DTYPE_BF16) return kiri::trellis::bf16_to_f32(reinterpret_cast<const uint16_t*>(p)[idx]);
-                    return 0.0f;
-                };
-                auto store_elem = [&](uint8_t* p, KiriDType dt, size_t idx, float v) {
-                    if (dt == KIRI_DTYPE_F32) {
-                        reinterpret_cast<float*>(p)[idx] = v;
-                    } else if (dt == KIRI_DTYPE_F16) {
-                        reinterpret_cast<uint16_t*>(p)[idx] = kiri::trellis::f32_to_f16_rne(v);
-                    } else if (dt == KIRI_DTYPE_BF16) {
-                        uint32_t bits; std::memcpy(&bits, &v, 4);
-                        reinterpret_cast<uint16_t*>(p)[idx] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
-                    }
-                };
+            // Sparse outlier weights apply to the original, unrotated input.
+            if (op.w_sp_row_ptr) {
+                const auto* rp = reinterpret_cast<const int32_t*>(op.w_sp_row_ptr->ptr);
+                const auto* ci = op.w_sp_col_idx->ptr;
                 for (int m = 0; m < op.M; ++m) {
-                    const size_t x_off = static_cast<size_t>(m) * static_cast<size_t>(op.K);
-                    const size_t y_off = static_cast<size_t>(m) * static_cast<size_t>(op.N);
                     for (int r = 0; r < op.N; ++r) {
-                        const int32_t p0 = rp[r], p1 = rp[r + 1];
-                        if (p0 == p1) continue;
-                        float acc = load_elem(op.out_ptr, o_dt, y_off + static_cast<size_t>(r));
-                        for (int32_t p = p0; p < p1; ++p) {
-                            const size_t c = col_u16 ? static_cast<size_t>(ci16[p]) : static_cast<size_t>(ci32[p]);
-                            const float sv = (v_dt == KIRI_DTYPE_F16)
-                                ? kiri::trellis::f16_to_f32(reinterpret_cast<const uint16_t*>(op.w_sp_vals->ptr)[p])
-                                : (v_dt == KIRI_DTYPE_BF16
-                                    ? kiri::trellis::bf16_to_f32(reinterpret_cast<const uint16_t*>(op.w_sp_vals->ptr)[p])
-                                    : reinterpret_cast<const float*>(op.w_sp_vals->ptr)[p]);
-                            acc += sv * load_elem(op.in_ptrs[0], x_dt, x_off + c);
+                        if (rp[r] == rp[r + 1]) continue;
+                        const size_t out = size_t(m) * op.N + r;
+                        float acc = read_act_f32(op.out_ptr, op.out_dtype, out);
+                        for (int32_t j = rp[r]; j < rp[r + 1]; ++j) {
+                            const int col = op.w_sp_col_idx->dtype == KIRI_DTYPE_U16
+                                ? reinterpret_cast<const uint16_t*>(ci)[j] : reinterpret_cast<const int32_t*>(ci)[j];
+                            acc += read_weight_f32(op.w_sp_vals->ptr, op.w_sp_vals->dtype, j) *
+                                   read_act_f32(op.in_ptrs[0], op.in_dtypes[0], size_t(m) * op.K + col);
                         }
-                        store_elem(op.out_ptr, o_dt, y_off + static_cast<size_t>(r), acc);
+                        write_act_f32(op.out_ptr, op.out_dtype, out, acc);
                     }
                 }
             }
@@ -7159,15 +7181,23 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
         }
 
         case OpKind::SharedFwht: {
+            // A widened transform can use the result buffer for both the
+            // conversion and the in-place butterflies, including any tail.
+            const void* src = op.in_ptrs[0];
+            if (op.in_dtypes[0] != op.out_dtype) {
+                unpack_float16(op.in_dtypes[0], reinterpret_cast<const uint16_t*>(src),
+                               reinterpret_cast<float*>(op.out_ptr), op.in_numels[0]);
+                src = op.out_ptr;
+            }
             int rc = kiri_cpu_fwht_block(
-                op.in_ptrs[0],
+                src,
                 reinterpret_cast<const int8_t*>(op.w0->ptr),
                 op.out_ptr,
                 op.M, op.K, op.K, op.n_head,
-                op.block_size, op.flag0 ? 1 : 0, static_cast<int>(op.in_dtypes[0])
+                op.block_size, op.flag0 ? 1 : 0, static_cast<int>(op.out_dtype)
             );
             if (rc != 0) return rc;
-            if (op.n_head < op.K) {
+            if (op.n_head < op.K && src != op.out_ptr) {
                 const size_t elem_sz = dtype_nbytes(op.out_dtype);
                 const size_t tail = static_cast<size_t>(op.K - op.n_head) * elem_sz;
                 const size_t row_bytes = static_cast<size_t>(op.K) * elem_sz;
@@ -8382,14 +8412,8 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
             const KiriDType ydt = op.out_dtype;
 
             for (int m = 0; m < op.M; ++m) {
-                int64_t idx = 0;
-                if (op.in_dtypes[0] == KIRI_DTYPE_I64) {
-                    idx = reinterpret_cast<const int64_t*>(op.in_ptrs[0])[m];
-                } else if (op.in_dtypes[0] == KIRI_DTYPE_I32) {
-                    idx = static_cast<int64_t>(reinterpret_cast<const int32_t*>(op.in_ptrs[0])[m]);
-                } else {
-                    return KIRI_ERR_INVALID_ARG;
-                }
+                const int64_t idx = embedding_row(op, m);
+                if (idx < 0 && op.w_row_map) continue;
                 if (idx < 0 || idx >= V) return KIRI_ERR_INVALID_ARG;
                 const size_t y_row = static_cast<size_t>(m) * D;
                 const size_t row_off = static_cast<size_t>(idx) * D;
@@ -8447,21 +8471,18 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
             float* sc_buf = row_buf + D;
 
             for (int m = 0; m < op.M; ++m) {
-                int64_t idx = 0;
-                if (op.in_dtypes[0] == KIRI_DTYPE_I64) {
-                    idx = reinterpret_cast<const int64_t*>(op.in_ptrs[0])[m];
-                } else if (op.in_dtypes[0] == KIRI_DTYPE_I32) {
-                    idx = static_cast<int64_t>(reinterpret_cast<const int32_t*>(op.in_ptrs[0])[m]);
-                } else {
-                    return KIRI_ERR_INVALID_ARG;
-                }
+                const int64_t idx = embedding_row(op, m);
+                if (idx < 0 && op.w_row_map) continue;
                 if (idx < 0 || idx >= V) return KIRI_ERR_INVALID_ARG;
                 int rc = KIRI_OK;
                 if (op.w1->dtype == KIRI_DTYPE_U8 && op.w3) {
                     const float rmax = read_weight_f32(op.w3->ptr, op.w3->dtype, static_cast<size_t>(idx));
                     const uint8_t* sq = op.w1->ptr + static_cast<size_t>(idx) * static_cast<size_t>(n_g);
                     for (int g = 0; g < n_g; ++g) {
-                        sc_buf[g] = rmax * (static_cast<float>(sq[g]) * (1.0f / 255.0f));
+                        // The Zipf codec rounds effective row scales to FP16.
+                        sc_buf[g] = op.w_row_map
+                            ? f16_to_f32(kiri::trellis::f32_to_f16_rne(rmax * (float(sq[g]) / 255.f)))
+                            : rmax * (float(sq[g]) * (1.0f / 255.0f));
                     }
                     rc = kiri_cpu_e8_dequant_rows(
                         cptr + static_cast<size_t>(idx) * row_bytes,

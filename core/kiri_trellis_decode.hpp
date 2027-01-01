@@ -16,9 +16,13 @@
  *   total_bytes     = full_region + K * tile_bytes(rem) + 4   (4 trailing zero pad bytes)
  */
 
+#if defined(__wasm__)
+#include "kiri_wasm_compat.hpp"
+#else
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#endif
 
 #if defined(__CUDACC__)
 #define KIRI_TRELLIS_HD __host__ __device__ __forceinline__
@@ -39,19 +43,31 @@ KIRI_TRELLIS_HD bool is_supported_L(int L) noexcept {
     return (L == 10 || L == 11 || L == 12 || L == 14);
 }
 
-KIRI_TRELLIS_HD int tile_bytes(int tile_rows, int L, int k_bits) noexcept {
-    if (tile_rows <= 0) return 0;
-    const int n_steps = (tile_rows + 1) / 2;
-    return ((L - k_bits) + n_steps * k_bits + 7) / 8;
+// CPU scratch in 32-bit words. Adjacent windows share L-k_bits bits, so
+// the small ih4 alphabets can decode four rows with one (L+k_bits)-bit key.
+inline bool cpu_pair_windows(int L, int k_bits) noexcept {
+    return k_bits <= 3 && L + k_bits <= 15;
 }
 
-KIRI_TRELLIS_HD size_t code_bytes(int N, int K, int L, int k_bits, int tile_n) noexcept {
+inline size_t cpu_lut_elements(int L, int k_bits, int mode) noexcept {
+    if (mode == kCodebookGaussInv) return size_t(2) << L;
+    return size_t(1) << (L + (cpu_pair_windows(L, k_bits) ? k_bits : 0));
+}
+
+KIRI_TRELLIS_HD int tile_bytes(int tile_rows, int L, int k_bits) noexcept {
+    if (tile_rows <= 0) return 0;
+    const uint64_t n_steps = (uint64_t(tile_rows) + 1) / 2;
+    return int(((L - k_bits) + n_steps * k_bits + 7) / 8);
+}
+
+KIRI_TRELLIS_HD uint64_t code_bytes(int N, int K, int L, int k_bits, int tile_n) noexcept {
     if (N <= 0 || K <= 0 || tile_n <= 0) return 0;
     const int n_full = N / tile_n;
     const int rem = N % tile_n;
-    const size_t tb_full = static_cast<size_t>(tile_bytes(tile_n, L, k_bits));
-    const size_t tb_last = static_cast<size_t>(rem > 0 ? tile_bytes(rem, L, k_bits) : 0);
-    return (static_cast<size_t>(n_full) * tb_full + tb_last) * static_cast<size_t>(K) + 4u;
+    // Keep the logical byte count even when size_t is 32-bit (WASM).
+    const uint64_t tb_full = tile_bytes(tile_n, L, k_bits);
+    const uint64_t tb_last = tile_bytes(rem, L, k_bits);
+    return (n_full * tb_full + tb_last) * uint64_t(K) + 4;
 }
 
 KIRI_TRELLIS_HD uint32_t hash32(uint32_t x, uint32_t seed) noexcept {
@@ -63,6 +79,10 @@ KIRI_TRELLIS_HD uint32_t hash32(uint32_t x, uint32_t seed) noexcept {
 
 // Peter J. Acklam rational approximation of Phi^{-1}(p), max rel error < 1.15e-9.
 KIRI_TRELLIS_HD double norm_ppf_acklam(double p) noexcept {
+#if defined(__wasm__)
+    using kiri::math::log;
+    using kiri::math::sqrt;
+#endif
     constexpr double a1 = -3.969683028665376e+01;
     constexpr double a2 =  2.209460984245205e+02;
     constexpr double a3 = -2.759285104469687e+02;
@@ -107,14 +127,19 @@ KIRI_TRELLIS_HD double norm_ppf_acklam(double p) noexcept {
             ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
 }
 
-KIRI_TRELLIS_HD void decode_ih4(uint32_t w, uint32_t seed, float& u0, float& u1) noexcept {
+KIRI_TRELLIS_HD void decode_ih4_int(uint32_t w, uint32_t seed, int& s0, int& s1) noexcept {
     const uint32_t h = hash32(w, seed);
-    const int s0 = int((h >> 0) & 0xFu) + int((h >> 4) & 0xFu) +
-                   int((h >> 8) & 0xFu) + int((h >> 12) & 0xFu);
-    const int s1 = int((h >> 16) & 0xFu) + int((h >> 20) & 0xFu) +
-                   int((h >> 24) & 0xFu) + int((h >> 28) & 0xFu);
-    u0 = (float(s0) - 30.0f) * kIh4Scale;
-    u1 = (float(s1) - 30.0f) * kIh4Scale;
+    s0 = int((h >> 0) & 0xFu) + int((h >> 4) & 0xFu) +
+         int((h >> 8) & 0xFu) + int((h >> 12) & 0xFu) - 30;
+    s1 = int((h >> 16) & 0xFu) + int((h >> 20) & 0xFu) +
+         int((h >> 24) & 0xFu) + int((h >> 28) & 0xFu) - 30;
+}
+
+KIRI_TRELLIS_HD void decode_ih4(uint32_t w, uint32_t seed, float& u0, float& u1) noexcept {
+    int s0, s1;
+    decode_ih4_int(w, seed, s0, s1);
+    u0 = float(s0) * kIh4Scale;
+    u1 = float(s1) * kIh4Scale;
 }
 
 KIRI_TRELLIS_HD void decode_gauss_inv(uint32_t w, uint32_t seed, float& u0, float& u1) noexcept {
@@ -173,6 +198,8 @@ KIRI_TRELLIS_HD float f16_to_f32(uint16_t h) noexcept {
     }
 #if defined(__CUDA_ARCH__)
     return __uint_as_float(bits);
+#elif defined(__wasm__)
+    return __builtin_bit_cast(float, bits);
 #else
     float out;
     std::memcpy(&out, &bits, sizeof(float));
@@ -183,6 +210,8 @@ KIRI_TRELLIS_HD float f16_to_f32(uint16_t h) noexcept {
 KIRI_TRELLIS_HD uint16_t f32_to_f16_rne(float f) noexcept {
 #if defined(__CUDA_ARCH__)
     uint32_t x = __float_as_uint(f);
+#elif defined(__wasm__)
+    uint32_t x = __builtin_bit_cast(uint32_t, f);
 #else
     uint32_t x;
     std::memcpy(&x, &f, sizeof(uint32_t));
@@ -223,6 +252,8 @@ KIRI_TRELLIS_HD float bf16_to_f32(uint16_t b) noexcept {
     const uint32_t bits = uint32_t(b) << 16;
 #if defined(__CUDA_ARCH__)
     return __uint_as_float(bits);
+#elif defined(__wasm__)
+    return __builtin_bit_cast(float, bits);
 #else
     float out;
     std::memcpy(&out, &bits, sizeof(float));
@@ -254,7 +285,7 @@ KIRI_TRELLIS_HD float load_scale(
         else if (sr_dtype == 1) rs = f16_to_f32(static_cast<const uint16_t*>(scale_row)[row]);
         else if (sr_dtype == 2) rs = bf16_to_f32(static_cast<const uint16_t*>(scale_row)[row]);
         const uint8_t q = static_cast<const uint8_t*>(scales)[idx];
-        return f16_to_f32(f32_to_f16_rne(rs * (static_cast<float>(q) * (1.0f / 255.0f))));
+        return f16_to_f32(f32_to_f16_rne(rs * (static_cast<float>(q) / 255.0f)));
     }
     return 0.0f;
 }

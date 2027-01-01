@@ -7,7 +7,7 @@
  * Zero runtime overhead and zero heap allocations during `kiri_session_run()`:
  *   - Pass B: Vertical `SiLU(gate) * up` -> `FusedSwiglu`
  *   - Pass C: Vertical `Add(a, b) + RMSNorm` -> `FusedResidualRmsNorm`
- *   - Pass D: Horizontal `QKV` / `Gate+Up` fusion for `W4Linear` / `W8Linear`
+ *   - Pass D: Horizontal `QKV` / `Gate+Up` fusion for `W4Linear` / `W8Linear` / `TrellisLinear`
  *   - Pass A: Zero-copy `Reshape` aliasing (Union-Find, eliminates redundant memcpy ops)
  *   - Step E: Exact static arena re-planning over fused active ops & alias roots
  */
@@ -31,6 +31,30 @@ inline bool op_writes_tensor(const CompiledOp& op, size_t tidx) noexcept {
     if (op.out_tensor_idx == tidx) return true;
     if (op.kind == OpKind::FusedResidualRmsNorm && op.aux_out_tensor_idx == tidx) return true;
     return false;
+}
+
+// Trellis projections keep their original compressed streams and per-row scales.
+// LRQ and sparse corrections also read the unrotated input and cannot be hoisted.
+inline bool horizontal_candidate(const CompiledOp& op) noexcept {
+    if (op.horiz_count || op.fused_act != ActKind::None || op.fused_residual ||
+        !op.w0 || !op.w1 || op.out_tensor_idx == op.in_tensor_idx[0]) return false;
+    if (op.kind == OpKind::TrellisLinear) return !op.w3 && !op.w_sp_row_ptr;
+    return (op.kind == OpKind::W4Linear || op.kind == OpKind::W8Linear) &&
+           !op.w2 && !op.w3 && op.w0->shape.size() == 2 && op.w1->shape.size() == 2 &&
+           (op.w0->dtype == KIRI_DTYPE_U8 || op.w0->dtype == KIRI_DTYPE_I8);
+}
+
+inline bool same_projection_layout(const CompiledOp& a, const CompiledOp& b) noexcept {
+    if (a.w0->dtype != b.w0->dtype || a.w1->dtype != b.w1->dtype) return false;
+    if (a.kind != OpKind::TrellisLinear)
+        return a.w0->shape[1] == b.w0->shape[1] && a.w1->shape[1] == b.w1->shape[1];
+    if (a.trellis_L != b.trellis_L || a.trellis_k_bits != b.trellis_k_bits ||
+        a.trellis_tile_n != b.trellis_tile_n || a.trellis_seed != b.trellis_seed ||
+        a.trellis_codebook != b.trellis_codebook) return false;
+    if (a.flag0 || (!a.w2 && !b.w2)) return true;
+    // Exporters sometimes give identical signs different weight names.
+    return a.w2 && b.w2 && a.block_size == b.block_size &&
+           (a.w2 == b.w2 || mem_cmp(a.w2->ptr, b.w2->ptr, size_t(a.K)) == 0);
 }
 
 inline bool op_reads_tensor(const CompiledOp& op, size_t tidx) noexcept {
@@ -96,6 +120,7 @@ struct PinnedRange {
 };
 
 template <typename SessionT>
+KIRI_LOAD_ONLY
 inline bool replan_arena_for_compiled_ops(
     SessionT& sess,
     Vec<size_t>& alias_parent,
@@ -272,6 +297,7 @@ inline bool replan_arena_for_compiled_ops(
 } // namespace detail
 
 template <typename SessionT>
+KIRI_LOAD_ONLY
 inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
     const GraphIR& g = sess.graph;
     const size_t n_ops = sess.ops.size();
@@ -346,6 +372,34 @@ inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
         stats.fused_swiglu++;
     }
 
+    // The hot and cold maps partition the vocabulary. Both lookups can
+    // scatter directly into the sum when neither partial result escapes.
+    bool zipf_scatter = false;
+    for (size_t i = 0; i + 2 < n_ops; ++i) {
+        CompiledOp& a = sess.ops[i];
+        if (!a.w_row_map) continue;
+        CompiledOp& b = sess.ops[i + 1];
+        CompiledOp& sum = sess.ops[i + 2];
+        if (sum.kind != OpKind::Add || sum.num_inputs != 2 || sum.f0 != 1.f ||
+            a.w_row_map != b.w_row_map || a.zipf_cold == b.zipf_cold ||
+            a.in_tensor_idx[0] != b.in_tensor_idx[0] || a.K != b.K ||
+            a.out_dtype != b.out_dtype || a.out_dtype != sum.out_dtype) continue;
+        const size_t x = a.out_tensor_idx, y = b.out_tensor_idx, dst = sum.out_tensor_idx;
+        if (!((sum.in_tensor_idx[0] == x && sum.in_tensor_idx[1] == y) ||
+              (sum.in_tensor_idx[0] == y && sum.in_tensor_idx[1] == x))) continue;
+        if (use_count[x] != 1 || use_count[y] != 1 || write_count[x] != 1 || write_count[y] != 1 ||
+            write_count[dst] != 1 || sess.kv_by_tensor[x] >= 0 || sess.kv_by_tensor[y] >= 0 ||
+            sess.kv_by_tensor[dst] >= 0 || detail::is_graph_output(g, x) || detail::is_graph_output(g, y) ||
+            !detail::same_shape(g.tensors[x], g.tensors[y]) || !detail::same_shape(g.tensors[x], g.tensors[dst]))
+            continue;
+        a.out_tensor_idx = b.out_tensor_idx = dst;
+        a.zipf_scatter = b.zipf_scatter = true;
+        sum.kind = OpKind::Nop;
+        write_count[dst] = 2;
+        zipf_scatter = true;
+        i += 2;
+    }
+
     // ------------------------------------------------------------------
     // Pass C: Vertical Add(a, b) + RMSNorm -> FusedResidualRmsNorm
     // ------------------------------------------------------------------
@@ -385,17 +439,13 @@ inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
     }
 
     // ------------------------------------------------------------------
-    // Pass D: Horizontal Linear Fusion (QKV / Gate+Up) for W4Linear / W8Linear
+    // Pass D: Horizontal Linear Fusion (QKV / Gate+Up), including shared FWHT
     // ------------------------------------------------------------------
     if (sess.options.enable_repack != 0) {
         for (size_t i0 = 0; i0 < n_ops; ++i0) {
             CompiledOp& base = sess.ops[i0];
-            if (base.kind != OpKind::W4Linear && base.kind != OpKind::W8Linear) continue;
-            if (base.horiz_count != 0) continue;
-            if (base.w2 != nullptr || base.w3 != nullptr) continue;
-            if (base.fused_act != ActKind::None || base.fused_residual) continue;
-            if (!base.w0 || !base.w1 || base.w0->shape.size() != 2 || base.w1->shape.size() != 2) continue;
-            if (base.w0->dtype != KIRI_DTYPE_U8 && base.w0->dtype != KIRI_DTYPE_I8) continue;
+            if (!detail::horizontal_candidate(base)) continue;
+            if (base.kind == OpKind::TrellisLinear && sess.active_backend == KIRI_BACKEND_METAL) continue;
             if (sess.kv_by_tensor[base.out_tensor_idx] >= 0 || write_count[base.out_tensor_idx] != 1) continue;
 
             const size_t x_tid = base.in_tensor_idx[0];
@@ -410,7 +460,7 @@ inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
                 if (detail::op_writes_tensor(cand, x_tid)) break;
 
                 if (cand.kind == base.kind &&
-                    cand.horiz_count == 0 &&
+                    detail::horizontal_candidate(cand) &&
                     cand.in_tensor_idx[0] == x_tid &&
                     cand.in_dtypes[0] == base.in_dtypes[0] &&
                     cand.out_dtype == base.out_dtype &&
@@ -418,14 +468,7 @@ inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
                     cand.K == base.K &&
                     cand.group_size == base.group_size &&
                     cand.flag0 == base.flag0 &&
-                    cand.w2 == nullptr && cand.w3 == nullptr &&
-                    cand.fused_act == ActKind::None && !cand.fused_residual &&
-                    cand.w0 && cand.w1 &&
-                    cand.w0->dtype == base.w0->dtype &&
-                    cand.w1->dtype == base.w1->dtype &&
-                    cand.w0->shape.size() == 2 && cand.w1->shape.size() == 2 &&
-                    cand.w0->shape[1] == base.w0->shape[1] &&
-                    cand.w1->shape[1] == base.w1->shape[1] &&
+                    detail::same_projection_layout(base, cand) &&
                     sess.kv_by_tensor[cand.out_tensor_idx] < 0 &&
                     write_count[cand.out_tensor_idx] == 1) {
                     // Verify hoisting cand from j to i0 preserves all dependencies on cand.out_tensor_idx
@@ -509,7 +552,7 @@ inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
     // ------------------------------------------------------------------
     // Step E: Exact Static Arena Re-Planning for Fused Active Ops
     // ------------------------------------------------------------------
-    const bool any_fusion = (stats.zero_copy_reshapes > 0 ||
+    const bool any_fusion = (zipf_scatter || stats.zero_copy_reshapes > 0 ||
                              stats.fused_swiglu > 0 ||
                              stats.fused_residual_rms > 0 ||
                              stats.fused_horiz_linears > 0);

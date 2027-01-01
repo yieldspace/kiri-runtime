@@ -240,6 +240,16 @@ cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_ti
 - **`model.safetensors`**: KIRI ファミリーモデルの標準 `safetensors` 重みファイル
 - **`kiri_graph.json`**: KIRI Graph IR マニフェスト（`functions`, `default_function`, `pipeline`, `metadata`）による入出力・パイプライン設定・実行グラフ記述
 
+### Trellis の射影と Zipf 埋め込み
+
+[KIRI](https://github.com/yieldspace/kiri) の `TrellisVQLinear` と `ZipfMixedEmbedding` は `export_kiri_graph` または `export_kiri_bundle` で書き出せます。古いランタイムでは Zipf の行マップを無視する場合があるため、書き出しと実行には同じバージョンを使用してください。
+
+- 入力と回転が共通の射影は、FP32 の高速 Walsh–Hadamard 変換を共有できます。CPU、WASM、CUDA では互換性のある射影をまとめて実行します。疎な外れ値と内蔵の低ランク補正には回転前の入力を使います。
+- Zipf は圧縮された 2 つのテーブルと `int32[V]` の行マップを保持します。マップの値が非負なら高頻度側の行、負なら低頻度側の `~entry` 行を参照します。和だけを使う場合は両方のテーブルから出力の各行に直接書き込み、語彙全体を展開しません。
+- ネイティブ CPU は既定で浮動小数点の活性値を使います。Arm の内積命令または x86 の AVX-VNNI を使える場合、初回実行前に `KIRI_TRELLIS_INT8=1` を設定すると、条件を満たす 1 行の ih4 射影でグループごとの **近似 INT8 量子化** を有効にできます。生成トークンが変わる場合があるため、使用するモデルで精度を確認してください。対象外の形状では浮動小数点で計算します。
+
+PyTorch と KIRI をインストール後、`python tools/bench_trellis_backends.py --devices cpu,cuda --ms 1,64` で参照出力や速度を比較できます。Apple Silicon では `--devices cpu,metal` を指定します。測定時間にはホストとの入出力コピーを含みます。
+
 ## テストの実行
 
 ```bash

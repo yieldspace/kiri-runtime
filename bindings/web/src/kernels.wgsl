@@ -1495,7 +1495,7 @@ fn e8_linear_lut(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) 
 // ---------------------------------------------------------------------------
 // 4. fwht_block: In-workgroup butterfly block-FWHT, dispatch (ceil(n_head / max(256, bs)), M, 1)
 //    Params: m=M, n=n_head, k=block_size (1..4096),
-//            p0=stride_in, p1=stride_out, p2=inverse, p3=x_dt
+//            p0=stride_in, p1=stride_out, p2=0 forward, 1 inverse, 2 inverse + add, p3=x_dt
 //    Bindings: 0=P, 1=x, 2=signs(i8), 6=out(f32)
 // ---------------------------------------------------------------------------
 override FWHT_SIZE: u32 = 0u;
@@ -1547,6 +1547,15 @@ fn fwht_prepare(in_base: u32, j0: u32, count: u32, bs: u32, dt: u32, inv: bool, 
     return h;
 }
 
+fn fwht_store(dst: u32, j: u32, value: f32, inv: bool) {
+    var v = value;
+    if (inv) {
+        v *= f32(ld_b_i8(j));
+        if (P.p2 == 2u) { v += buf_out[dst]; }
+    }
+    buf_out[dst] = v;
+}
+
 @compute @workgroup_size(128)
 fn fwht_block(
     @builtin(workgroup_id) wg_id: vec3<u32>,
@@ -1578,21 +1587,13 @@ fn fwht_block(
             let i = ((p & ~mask) << 1u) | (p & mask);
             let a = wg_fwht[i];
             let b = wg_fwht[i + h];
-            var lo = (a + b) * inv_sq;
-            var hi = (a - b) * inv_sq;
-            if (inv) {
-                lo *= f32(ld_b_i8(j0 + i));
-                hi *= f32(ld_b_i8(j0 + i + h));
-            }
-            buf_out[out_base + i] = lo;
-            buf_out[out_base + i + h] = hi;
+            fwht_store(out_base + i, j0 + i, (a + b) * inv_sq, inv);
+            fwht_store(out_base + i + h, j0 + i + h, (a - b) * inv_sq, inv);
         }
         return;
     }
     for (var i = tid; i < count; i += 128u) {
-        var v = wg_fwht[i] * inv_sq;
-        if (inv) { v *= f32(ld_b_i8(j0 + i)); }
-        buf_out[out_base + i] = v;
+        fwht_store(out_base + i, j0 + i, wg_fwht[i] * inv_sq, inv);
     }
 }
 
@@ -2135,15 +2136,94 @@ fn gemm_tail(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid
              @builtin(local_invocation_index) tid: u32) {
     unaligned_product(id, grid, tid, TAIL_MODE, true);
 }
-// #endregion full-only
+
+// Embedding weights, scales, optional E8 LUT and signed Zipf map use B..E.
+// P: tokens, width, group size, format, row start, row count, vocab, map start.
+// The owning map shard and weight shard write once. Only the first weight
+// shard clears unselected rows, so later shards cannot overwrite a lookup.
+fn embedding_row(i: u32) -> i32 {
+    let dt = (P.p0 >> 4u) & 3u;
+    let part = (P.p0 >> 6u) & 3u;
+    let index = i + (P.p0 >> 16u);
+    var id: u32;
+    if (dt == 3u) {
+        let hi = bitcast<i32>(buf_a[index * 2u + 1u]);
+        id = buf_a[index * 2u];
+        if (hi != 0) { id = select(0xffffffffu, 0u, hi < 0 && part != 0u); }
+    } else {
+        var token = bitcast<i32>(buf_a[index]);
+        if (dt < 2u) { token = i32(ld_a_scalar(index, dt)); }
+        id = u32(select(token, max(0, token), part != 0u));
+    }
+    if (part != 0u) {
+        let pos = min(id, P.p3 - 1u) - P.p4;
+        if (pos >= arrayLength(&buf_e)) { return -1; }
+        let mapped = buf_e[pos];
+        id = select(mapped, ~mapped, part == 2u);
+    }
+    if (id - P.p1 < P.p2) { return i32(id - P.p1); }
+    return select(-1, -2, P.p1 == 0u && id >= P.p3 && (P.p0 & 1024u) == 0u);
+}
+
+@compute @workgroup_size(64)
+fn embedding(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let idx = gid.x + gid.z * grid.x * 64u;
+    let blocks = (P.n + 7u) / 8u;
+    let token = idx / blocks;
+    if (token >= P.m) { return; }
+    let row = embedding_row(token);
+    if (row == -1) { return; }
+    let b = idx % blocks;
+    let col = b * 8u;
+    let dst = token * P.n + col;
+    let width = min(8u, P.n - col);
+    let mode = P.p0 & 15u;
+    let scale_dt = (P.p0 >> 9u) & 1u;
+    var values: array<f32, 8>;
+    if (row >= 0 && mode >= 8u) {
+        let level = mode - 8u;
+        let stride = (blocks * level + 1u) / 2u;
+        let code = unpack_e8_code(u32(row) * stride, b, level, false);
+        let ng = (blocks + P.k - 1u) / P.k;
+        let scale = ld_c_scalar(u32(row) * ng + b / P.k, scale_dt);
+        if ((P.p0 & 256u) != 0u) {
+            let factor = select(0.25, E8_K2_I10_SCALE, level == 2u);
+            for (var j = 0u; j < 8u; j++) {
+                values[j] = f32(i8_from_word(buf_d[code * 2u + (j >> 2u)], j)) * factor;
+            }
+        } else {
+            values = e8_decode(code, level);
+        }
+        for (var j = 0u; j < 8u; j++) { values[j] *= scale; }
+    } else if (row >= 0) {
+        let ng = (P.n + P.k - 1u) / P.k;
+        for (var j = 0u; j < width; j++) {
+            let d = col + j;
+            let i = u32(row) * P.n + d;
+            if (mode < 2u) {
+                values[j] = ld_b_scalar(i, mode);
+            } else {
+                var q: i32;
+                if (mode == 4u) {
+                    let pair = ld_b_u8(u32(row) * ((P.n + 1u) / 2u) + (d >> 1u));
+                    q = i32((pair >> ((d & 1u) * 4u)) & 15u) - 8;
+                } else {
+                    q = ld_b_i8(i);
+                }
+                values[j] = f32(q) * ld_c_scalar(u32(row) * ng + d / P.k, scale_dt);
+            }
+        }
+    }
+    for (var j = 0u; j < width; j++) { buf_out[dst + j] = values[j]; }
+}
 
 // ============================================================================
 // KIRI-Trellis v1 (Output-Axis Bitshift-Trellis, V=2, zero-LUT inline ih4)
 //   Bindings: buf_a=x, buf_b=codes, buf_c=scales, buf_d=scale_row, buf_e=bias, buf_out=out
 //   Uniforms: P.m=M, P.n=N, P.k=K,
-//             P.p0=L | (k_bits<<8) | (codebook_mode<<16) | (has_scale_row<<17) | (has_bias<<18),
-//             P.p1=tile_n, P.p2=group_size,
-//             P.p3=x_dt | (s_dt<<4) | (sr_dt<<8) | (b_dt<<12), P.p4=trellis_seed
+//             P.p0=L | (k_bits<<4) | (x_dt<<8) | (s_dt<<10) | (sr_dt<<12) | (b_dt<<14)
+//                   | (has_scale_row<<16) | (has_bias<<17)
+//             P.p1=tile_n, P.p2=group_size, P.p3=first_tile, P.p4=trellis_seed
 // ============================================================================
 
 fn trellis_hash32(x: u32, seed: u32) -> u32 {
@@ -2155,117 +2235,147 @@ fn trellis_hash32(x: u32, seed: u32) -> u32 {
 
 fn trellis_decode_ih4(w: u32, seed: u32) -> vec2<f32> {
     let h = trellis_hash32(w, seed);
-    let s0 = ((h >>  0u) & 0xFu) + ((h >>  4u) & 0xFu) + ((h >>  8u) & 0xFu) + ((h >> 12u) & 0xFu);
-    let s1 = ((h >> 16u) & 0xFu) + ((h >> 20u) & 0xFu) + ((h >> 24u) & 0xFu) + ((h >> 28u) & 0xFu);
-    let sc = 0.10846522890932808;
-    return vec2<f32>((f32(s0) - 30.0) * sc, (f32(s1) - 30.0) * sc);
+    let pairs = (h & 0x0f0f0f0fu) + ((h >> 4u) & 0x0f0f0f0fu);
+    let sums = (pairs & 0x00ff00ffu) + ((pairs >> 8u) & 0x00ff00ffu);
+    let s0 = sums & 255u;
+    let s1 = sums >> 16u;
+    return vec2<f32>(f32(s0) - 30.0, f32(s1) - 30.0);
 }
 
-fn trellis_load_u32_unaligned(byte_pos: u32) -> u32 {
-    let w_idx = byte_pos >> 2u;
-    let shift = (byte_pos & 3u) * 8u;
-    let lo = buf_b[w_idx];
-    if (shift == 0u) {
-        return lo;
-    }
-    let hi = buf_b[w_idx + 1u];
-    return (lo >> shift) | (hi << (32u - shift));
-}
-
-fn trellis_round_f16(v: f32) -> f32 {
-    return unpack2x16float(pack2x16float(vec2<f32>(v, 0.0))).x;
+fn trellis_window(start: u32, bit: u32, L: u32) -> u32 {
+    let pos = start + (bit >> 3u);
+    let word = pos >> 2u;
+    let shift = (pos & 3u) * 8u + (bit & 7u);
+    var w = buf_b[word] >> shift;
+    if (shift + L > 32u) { w |= buf_b[word + 1u] << (32u - shift); }
+    return w & ((1u << L) - 1u);
 }
 
 fn trellis_load_scale(row: u32, grp: u32, n_groups: u32, s_dt: u32, sr_dt: u32, has_scale_row: u32) -> f32 {
     let idx = row * n_groups + grp;
     if (has_scale_row != 0u) {
-        let rs = scalar_from_word(buf_d[word_idx(row, sr_dt)], row, sr_dt);
+        let rs = ld_d_scalar(row, sr_dt);
         let q = f32(u8_from_word(buf_c[idx >> 2u], idx));
-        return trellis_round_f16(rs * (q * (1.0 / 255.0)));
+        return quantizeToF16(rs * (q / 255.0));
     }
-    return scalar_from_word(buf_c[word_idx(idx, s_dt)], idx, s_dt);
+    return ld_c_scalar(idx, s_dt);
 }
 
 @compute @workgroup_size(128)
 fn trellis_linear(
     @builtin(workgroup_id) tgid: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
-    let M = P.m;
     let N = P.n;
     let K = P.k;
-    let tile_p = tgid.x;
-    let m = tgid.y;
-    if (m >= M) { return; }
+    // Four independent scale groups, eight K lanes and four adjacent
+    // windows per workgroup. Each decoded pair feeds four input rows.
+    let bands = (min(P.p1, N) + 7u) / 8u;
+    let group = tgid.y + tgid.z * grid.y;
+    let m = (group / bands) * 4u;
+    let nr = (group % bands) * 8u;
+    if (m >= P.m) { return; }
 
-    let L = P.p0 & 0xFFu;
-    let k_bits = (P.p0 >> 8u) & 0xFFu;
-    let has_scale_row = (P.p0 >> 17u) & 1u;
-    let has_bias = (P.p0 >> 18u) & 1u;
+    let L = P.p0 & 15u;
+    let k_bits = (P.p0 >> 4u) & 15u;
+    let has_scale_row = (P.p0 >> 16u) & 1u;
+    let has_bias = (P.p0 >> 17u) & 1u;
     let tile_n = P.p1;
     let group_size = P.p2;
-    let x_dt = P.p3 & 0xFu;
-    let s_dt = (P.p3 >> 4u) & 0xFu;
-    let sr_dt = (P.p3 >> 8u) & 0xFu;
-    let b_dt = (P.p3 >> 12u) & 0xFu;
+    let x_dt = (P.p0 >> 8u) & 3u;
+    let s_dt = (P.p0 >> 10u) & 3u;
+    let sr_dt = (P.p0 >> 12u) & 3u;
+    let b_dt = (P.p0 >> 14u) & 3u;
     let seed = P.p4;
 
-    let r0 = tile_p * tile_n;
-    if (r0 >= N) { return; }
-    let r1 = min(N, r0 + tile_n);
+    let r0 = tgid.x * tile_n;
+    let first = P.p3 * tile_n;
+    let r1 = min(N - first, r0 + tile_n);
     let tile_rows = r1 - r0;
     let tile_steps = (tile_rows + 1u) >> 1u;
-    let n_full = N / tile_n;
-    let rem = N % tile_n;
     let state_bits = L - k_bits;
     let tb_full = (state_bits + ((tile_n + 1u) >> 1u) * k_bits + 7u) >> 3u;
-    let tb_last = select(0u, (state_bits + ((rem + 1u) >> 1u) * k_bits + 7u) >> 3u, rem > 0u);
-    let tb = select(tb_last, tb_full, tile_p < n_full);
-    let tile_base = select(n_full * K * tb_full, tile_p * K * tb_full, tile_p < n_full);
+    let tb = (state_bits + tile_steps * k_bits + 7u) >> 3u;
+    let tile_base = tgid.x * K * tb_full;
     let n_groups = (K + group_size - 1u) / group_size;
-    let w_mask = (1u << L) - 1u;
-    let x_row = m * K;
-    let y_row = m * N;
-
-    for (var t = tid; t < tile_steps; t += 128u) {
-        let row0 = r0 + (t << 1u);
-        let row1 = row0 + 1u;
-        let has1 = row1 < r1;
-        let bit_pos = t * k_bits;
-        let byte_off = bit_pos >> 3u;
-        let bit_off = bit_pos & 7u;
-
-        var acc0 = 0.0;
-        var acc1 = 0.0;
-        for (var g = 0u; g < n_groups; g += 1u) {
-            let k0 = g * group_size;
-            let k1 = min(K, k0 + group_size);
-            var gacc0 = 0.0;
-            var gacc1 = 0.0;
-            for (var k = k0; k < k1; k += 1u) {
-                let word = trellis_load_u32_unaligned(tile_base + k * tb + byte_off);
-                let w = (word >> bit_off) & w_mask;
-                let u = trellis_decode_ih4(w, seed);
-                let xk = ld_a_scalar(x_row + k, x_dt);
-                gacc0 = fma(xk, u.x, gacc0);
-                if (has1) {
-                    gacc1 = fma(xk, u.y, gacc1);
+    if (nr >= tile_rows) { return; }
+    let t = (nr >> 1u) + (tid & 3u);
+    let row = r0 + (t << 1u);
+    var even = vec4<f32>(0.0);
+    var odd = vec4<f32>(0.0);
+    if (row < r1) {
+        let bit = t * k_bits;
+        let xbase = min(vec4<u32>(m) + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(P.m - 1u)) * K;
+        for (var g = tid / 32u; g < n_groups; g += 4u) {
+            let first_k = g * group_size;
+            let end = min(K, first_k + group_size);
+            var a = vec4<f32>(0.0);
+            var b = vec4<f32>(0.0);
+            for (var k = first_k + (tid % 32u) / 4u; k < end; k += 8u) {
+                let v = trellis_decode_ih4(trellis_window(tile_base + k * tb, bit, L), seed);
+                let j = xbase + vec4<u32>(k);
+                var x: vec4<f32>;
+                if (x_dt == 0u) {
+                    x = bitcast<vec4<f32>>(vec4<u32>(buf_a[j.x], buf_a[j.y], buf_a[j.z], buf_a[j.w]));
+                } else {
+                    x = vec4<f32>(ld_a_scalar(j.x, x_dt), ld_a_scalar(j.y, x_dt),
+                                  ld_a_scalar(j.z, x_dt), ld_a_scalar(j.w, x_dt));
                 }
+                a = fma(x, vec4<f32>(v.x), a);
+                b = fma(x, vec4<f32>(v.y), b);
             }
-            acc0 = fma(gacc0, trellis_load_scale(row0, g, n_groups, s_dt, sr_dt, has_scale_row), acc0);
-            if (has1) {
-                acc1 = fma(gacc1, trellis_load_scale(row1, g, n_groups, s_dt, sr_dt, has_scale_row), acc1);
+            even = fma(a, vec4<f32>(trellis_load_scale(row, g, n_groups, s_dt, sr_dt, has_scale_row)), even);
+            if (row + 1u < r1) {
+                odd = fma(b, vec4<f32>(trellis_load_scale(row + 1u, g, n_groups, s_dt, sr_dt, has_scale_row)), odd);
             }
-        }
-        if (has_bias != 0u) {
-            acc0 += scalar_from_word(buf_e[word_idx(row0, b_dt)], row0, b_dt);
-            if (has1) {
-                acc1 += scalar_from_word(buf_e[word_idx(row1, b_dt)], row1, b_dt);
-            }
-        }
-        buf_out[y_row + row0] = acc0;
-        if (has1) {
-            buf_out[y_row + row1] = acc1;
         }
     }
+    wg_tA[tid] = even;
+    wg_tA[tid + 128u] = odd;
+    workgroupBarrier();
+    let n = r0 + nr + tid;
+    if (tid >= 8u || n >= r1) { return; }
+    let pair = (tid >> 1u) + (tid & 1u) * 128u;
+    var y = wg_tA[pair];
+    for (var j = 4u; j < 128u; j += 4u) {
+        y += wg_tA[pair + j];
+    }
+    y *= 0.10846522890932808;
+    if (has_bias != 0u) {
+        y += vec4<f32>(ld_e_scalar(n, b_dt));
+    }
+    for (var i = 0u; i < min(4u, P.m - m); i++) {
+        buf_out[(m + i) * N + first + n] = y[i];
+    }
 }
+
+// The dense projection already wrote buf_out. A thread owns one output
+// element and applies the portion of its sparse row in the current page.
+@compute @workgroup_size(64)
+fn trellis_csr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.x + gid.z * grid.x * 64u;
+    let m = i / P.p2;
+    if (m >= P.m) { return; }
+    let r = i % P.p2;
+    let row_start = buf_b[r];
+    let begin = max(row_start, P.p3);
+    let end = min(buf_b[r + 1u], P.p3 + P.p4);
+    if (begin >= end) { return; }
+    let y = m * P.n + P.p1 + r;
+    var sum = buf_out[y];
+    // Match the stored dense result once, then retain FP32 across CSR pages.
+    if ((P.p0 & 4u) != 0u && begin == row_start) { sum = quantizeToF16(sum); }
+    for (var j = begin - P.p3; j < end - P.p3; j++) {
+        var k: u32;
+        if ((P.p0 & 2u) != 0u) {
+            k = extractBits(buf_c[j >> 1u], (j & 1u) * 16u, 16u);
+        } else {
+            k = buf_c[j];
+        }
+        sum = fma(ld_a_scalar(m * P.k + k, P.p0 & 1u), ld_d_scalar(j, P.p0 >> 3u), sum);
+    }
+    buf_out[y] = sum;
+}
+
+// #endregion full-only

@@ -5,6 +5,19 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Export `ZipfMixedEmbedding` as two compressed lookups with a shared row map. Fuse their sum when the partial results are private.
+- Support optional `KIRI_TRELLIS_INT8=1` activation quantization for single-row ih4 projections on compatible native CPUs.
+
+### Changed
+
+- Share Trellis rotations and group compatible projections. Use CUDA Tensor Cores, Metal SIMD-group matrices and vectorized CPU and WASM decoding where supported.
+- Keep Trellis rotations in FP32. Apply embedded low-rank and sparse corrections before the activation and residual on CPU and CUDA.
+- Split WebGPU projections and their temporary buffers at device binding limits. Reduce WASM code size by optimizing graph loading for size.
+
 ## [0.4.0] - 2027-01-02
 
 ### Breaking Changes

@@ -2,7 +2,8 @@
 
 Traces a PyTorch `nn.Module` (sequential, branching, residual, Transformer, Conformer,
 CNN, TTS, or vocoder) containing KIRI inference layers (`SeedVQLinear`, `QuantizedLinear`,
-`LRQLinear`, `SharedBasisLinear`, `AffineBypassFFN`, `LICMCachedLinear`, `QuantizedEmbedding`,
+`TrellisVQLinear`, `LRQLinear`, `SharedBasisLinear`, `AffineBypassFFN`, `LICMCachedLinear`,
+`QuantizedEmbedding`, `SeedVQEmbedding`, `ZipfMixedEmbedding`,
 `RoPE`, `SubBlockBypass`, `ResidualBypassBlock`, `RelShift`, `STFT`, `ISTFT`, `LengthRegulate`,
 `KVCacheUpdate`) and standard PyTorch ops (`nn.Linear`, `nn.LayerNorm`, `RMSNorm`,
 `nn.BatchNorm1d/2d`, `nn.GroupNorm`, `nn.Conv1d`, `nn.Conv2d`, `nn.ConvTranspose1d`,
@@ -118,6 +119,15 @@ def _is_seed_vq_embedding(mod: nn.Module) -> bool:
         and hasattr(mod, "codes")
         and hasattr(mod, "scales")
         and hasattr(mod, "spec")
+    )
+
+
+def _is_zipf_mixed_embedding(mod: nn.Module) -> bool:
+    return (
+        mod.__class__.__name__ == "ZipfMixedEmbedding"
+        and hasattr(mod, "row_map")
+        and hasattr(mod, "hot_emb")
+        and hasattr(mod, "cold_emb")
     )
 
 
@@ -590,22 +600,17 @@ class _GraphBuilder:
         return final_key
 
     def add_weight(self, key: str, tensor: torch.Tensor, *, force_f32: bool = False) -> str:
-        t_exp = _to_export_weight(tensor, force_f32=force_f32)
+        # Check tied weights before copying to the host or materializing a contiguous view.
+        export_dtype = torch.float32 if force_f32 and tensor.is_floating_point() else tensor.dtype
         dedup_k = (
-            tensor.device, tensor.data_ptr(), tensor.dtype, t_exp.dtype,
+            tensor.device, tensor.data_ptr(), tensor.dtype, export_dtype,
             tuple(tensor.shape), tuple(tensor.stride()), tensor.is_conj(), tensor.is_neg(),
         )
         if dedup_k in self._weight_dedup:
             return self._weight_dedup[dedup_k]
+        final_key = self.add_unique_weight(key, tensor, force_f32=force_f32)
         # Pin source tensor reference so its data_ptr cannot be recycled during export
         self._dedup_refs.append(tensor)
-        base_key = self._prefixed_key(key)
-        final_key = base_key
-        suffix = 1
-        while final_key in self.weights:
-            final_key = f"{base_key}_{suffix}"
-            suffix += 1
-        self.weights[final_key] = t_exp
         self._weight_dedup[dedup_k] = final_key
         return final_key
 
@@ -1429,55 +1434,22 @@ class _GraphBuilder:
             "add", [y_nl.kiri_tid, y_lin.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=out_sym
         )
 
-    def _emit_quantized_embedding(
-        self,
-        mod: Any,
-        x_t: "_TracedTensor",
-        prefix: str,
-        out_raw: torch.Tensor,
-        in_sym: List[SymDim],
-    ) -> "_TracedTensor":
+    def _quantized_embedding_params(self, mod: Any, prefix: str) -> Tuple[Dict[str, str], Dict[str, Any]]:
         bits = int(getattr(mod, "bits", 4 if getattr(mod, "qweight_packed", None) is not None else 8))
-        out_sym = list(in_sym) + [int(mod.embedding_dim)]
-        g_size = int(getattr(mod, "group_size", mod.embedding_dim))
+        attrs = {"group_size": int(getattr(mod, "group_size", mod.embedding_dim))}
+        weight = getattr(mod, "qweight_packed", None) if bits == 4 else None
+        if weight is None:
+            weight = mod.qweight
+        key = "qweight_packed" if bits == 4 else "qweight"
+        weights = {
+            "weight": self.add_weight(f"{prefix}.{key}", weight),
+            "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+        }
         if bits == 4:
-            qw_tensor = getattr(mod, "qweight_packed", None)
-            if qw_tensor is None:
-                qw_tensor = mod.qweight
-            w_map = {
-                "weight": self.add_weight(f"{prefix}.qweight_packed", qw_tensor),
-                "scales": self.add_weight(f"{prefix}.scales", mod.scales),
-            }
-            attrs: Dict[str, Any] = {
-                "group_size": g_size,
-                "bits": 4,
-                "embedding_dim": int(mod.embedding_dim),
-            }
-        else:
-            w_map = {
-                "weight": self.add_weight(f"{prefix}.qweight", mod.qweight),
-                "scales": self.add_weight(f"{prefix}.scales", mod.scales),
-            }
-            attrs = {"group_size": g_size}
-        return self.emit_op(
-            "embedding",
-            [x_t.kiri_tid],
-            out_raw,
-            weights=w_map,
-            attrs=attrs,
-            out_name=f"{prefix}.out",
-            sym_exprs=out_sym,
-        )
+            attrs.update(bits=4, embedding_dim=int(mod.embedding_dim))
+        return weights, attrs
 
-    def _emit_seed_vq_embedding(
-        self,
-        mod: Any,
-        x_t: "_TracedTensor",
-        prefix: str,
-        out_raw: torch.Tensor,
-        in_sym: List[SymDim],
-    ) -> "_TracedTensor":
-        out_sym = list(in_sym) + [int(mod.embedding_dim)]
+    def _seed_vq_embedding_params(self, mod: Any, prefix: str) -> Tuple[Dict[str, str], Dict[str, Any]]:
         spec = mod.spec
         n_blocks = (int(mod.embedding_dim) + 7) // 8
         g_blk = n_blocks if int(spec.group_size) <= 0 else max(1, int(spec.group_size) // 8)
@@ -1496,14 +1468,50 @@ class _GraphBuilder:
             eff_bs = int(spec.fwht_block_size) if int(spec.fwht_block_size) > 0 else int(mod.embedding_dim)
             w_map["fwht_signs"] = self.add_fwht_signs(int(mod.embedding_dim), int(spec.fwht_seed))
             attrs["fwht_block_size"] = eff_bs
+        return w_map, attrs
+
+    def _emit_embedding(
+        self,
+        mod: Any,
+        x_t: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+        in_sym: List[SymDim],
+        *,
+        zipf: Optional[Tuple[str, str]] = None,
+    ) -> "_TracedTensor":
+        out_sym = [*in_sym, int(mod.embedding_dim)]
+        if zipf is None and _is_zipf_mixed_embedding(mod):
+            # Both partitions reference the same signed map. Each kernel
+            # decodes only its own rows and writes zero for the other rows.
+            if mod.row_map.dtype != torch.int32 or mod.row_map.shape != (mod.num_embeddings,):
+                raise ValueError("ZipfMixedEmbedding requires an int32 row_map[num_embeddings]")
+            row_map = self.add_weight(f"{prefix}.row_map", mod.row_map)
+            parts = []
+            for part, emb in (("hot", mod.hot_emb), ("cold", mod.cold_emb)):
+                if emb.embedding_dim != mod.embedding_dim:
+                    raise ValueError(f"ZipfMixedEmbedding {part} embedding dimension mismatch")
+                child = self._emit_embedding(
+                    emb, x_t, f"{prefix}.{part}_emb", out_raw, in_sym, zipf=(row_map, part)
+                )
+                parts.append(child.kiri_tid)
+            return self.emit_op("add", parts, out_raw, out_name=f"{prefix}.out", sym_exprs=out_sym)
+
+        op = "embedding"
+        if _is_seed_vq_embedding(mod):
+            op = "e8_embedding"
+            weights, attrs = self._seed_vq_embedding_params(mod, prefix)
+        elif _is_quantized_embedding(mod):
+            weights, attrs = self._quantized_embedding_params(mod, prefix)
+        elif isinstance(mod, nn.Embedding):
+            weights = {"weight": self.add_weight(f"{prefix}.weight", mod.weight, force_f32=True)}
+            attrs = {}
+        else:
+            raise TypeError(f"Unsupported embedding module {prefix}: {type(mod)!r}")
+        if zipf is not None:
+            weights["row_map"], attrs["zipf_part"] = zipf
         return self.emit_op(
-            "e8_embedding",
-            [x_t.kiri_tid],
-            out_raw,
-            weights=w_map,
-            attrs=attrs,
-            out_name=f"{prefix}.out",
-            sym_exprs=out_sym,
+            op, [x_t.kiri_tid], out_raw, weights=weights, attrs=attrs, out_name=f"{prefix}.out", sym_exprs=out_sym
         )
 
     def _emit_const_1d(
@@ -1668,20 +1676,8 @@ class _GraphBuilder:
         out_raw: torch.Tensor,
         in_sym: List[SymDim],
     ) -> "_TracedTensor":
-        def _emit_emb(em: nn.Module, ep: str, raw: torch.Tensor) -> "_TracedTensor":
-            if _is_seed_vq_embedding(em):
-                return self._emit_seed_vq_embedding(em, x_t, ep, raw, in_sym)
-            if _is_quantized_embedding(em):
-                return self._emit_quantized_embedding(em, x_t, ep, raw, in_sym)
-            if isinstance(em, nn.Embedding):
-                wm = {"weight": self.add_weight(f"{ep}.weight", em.weight, force_f32=True)}
-                return self.emit_op(
-                    "embedding", [x_t.kiri_tid], raw, weights=wm, out_name=f"{ep}.out", sym_exprs=list(in_sym) + [int(em.embedding_dim)]
-                )
-            raise TypeError(f"Unsupported embedding sub-module in CrossResidualEmbedding: {type(em)!r}")
-
-        base_t = _emit_emb(mod.base, f"{prefix}.base", out_raw.clone())
-        delta_t = _emit_emb(mod.delta, f"{prefix}.delta", out_raw.clone())
+        base_t = self._emit_embedding(mod.base, x_t, f"{prefix}.base", out_raw, in_sym)
+        delta_t = self._emit_embedding(mod.delta, x_t, f"{prefix}.delta", out_raw, in_sym)
         alpha_shape = [1] * (out_raw.ndim - 1) + [int(mod.alpha.numel())]
         alpha_raw = mod.alpha.detach().to(device=out_raw.device, dtype=torch.float32).reshape(alpha_shape).contiguous()
         alpha_key = self.add_weight(f"{prefix}.alpha", alpha_raw, force_f32=True)
@@ -1847,18 +1843,9 @@ class _GraphBuilder:
                 sym_exprs=out_sym,
             )
 
-        if isinstance(mod, nn.Embedding):
-            w_map = {"weight": self.add_weight(f"{prefix}.weight", mod.weight, force_f32=True)}
-            out_sym = list(in_sym) + [int(mod.embedding_dim)]
-            return self.emit_op(
-                "embedding", [x_t.kiri_tid], out_raw, weights=w_map, out_name=f"{prefix}.out", sym_exprs=out_sym
-            )
-
-        if _is_quantized_embedding(mod):
-            return self._emit_quantized_embedding(mod, x_t, prefix, out_raw, in_sym)
-
-        if _is_seed_vq_embedding(mod):
-            return self._emit_seed_vq_embedding(mod, x_t, prefix, out_raw, in_sym)
+        if (isinstance(mod, nn.Embedding) or _is_quantized_embedding(mod)
+                or _is_seed_vq_embedding(mod) or _is_zipf_mixed_embedding(mod)):
+            return self._emit_embedding(mod, x_t, prefix, out_raw, in_sym)
 
         if _is_snake1d(mod):
             w_map = {"alpha": self.add_weight(f"{prefix}.alpha", mod.alpha.detach().reshape(-1), force_f32=True)}
@@ -2311,6 +2298,7 @@ def _is_leaf_module(mod: nn.Module) -> bool:
         or _is_seed_vq_linear(mod)
         or _is_seed_vq_conv1d(mod)
         or _is_seed_vq_embedding(mod)
+        or _is_zipf_mixed_embedding(mod)
         or _is_snake1d(mod)
         or _is_quantized_linear(mod)
         or _is_quantized_conv1d(mod)
@@ -3407,15 +3395,15 @@ def _fold_conv_batch_norm(builder: _GraphBuilder) -> int:
 def _fuse_shared_fwht(builder: _GraphBuilder) -> int:
     """Shared-FWHT Graph Fusion Pass.
 
-    When 2+ `e8_linear` ops share the exact same input tensor ID AND identical
+    When 2+ E8 or Trellis projections share the same input tensor ID and identical
     `(fwht_signs_bytes, fwht_block_size)`, insert ONE `shared_fwht` op before the
-    first consumer and mark all downstream `e8_linear` ops with `pre_rotated=True`.
+    first consumer and mark those projections with `pre_rotated=True`.
     """
     groups: Dict[Tuple[int, int, str], List[int]] = {}
     sign_key_for_group: Dict[Tuple[int, int, str], str] = {}
 
     for idx, op in enumerate(builder.ops):
-        if op.get("op") != "e8_linear":
+        if op.get("op") not in ("e8_linear", "trellis_linear"):
             continue
         attrs = op.get("attrs") or {}
         weights = op.get("weights") or {}
@@ -3424,7 +3412,8 @@ def _fuse_shared_fwht(builder: _GraphBuilder) -> int:
         sign_key = weights.get("fwht_signs")
         if not sign_key or sign_key not in builder.weights:
             continue
-        if "lrq_v" in weights or "lrq_u" in weights:
+        # LRQ and sparse outlier corrections need the original, unrotated input.
+        if "lrq_v" in weights or "lrq_u" in weights or "sp_vals" in weights:
             continue
         bs = int(attrs.get("fwht_block_size", 0))
         if bs <= 0:
@@ -3449,14 +3438,17 @@ def _fuse_shared_fwht(builder: _GraphBuilder) -> int:
         if n_head <= 0:
             continue
 
+        # Match the internal Trellis butterfly. Its normalized result may
+        # exceed the FP16 range even when the input and projection fit.
+        dtype = "f32" if any(builder.ops[i]["op"] == "trellis_linear" for i in op_indices) else in_td["dtype"]
         rot_tid = len(builder.tensors)
         rot_td: Dict[str, Any] = {
             "id": rot_tid,
             "name": f"{in_td['name']}_fwht_{fused_count}",
-            "dtype": in_td["dtype"],
+            "dtype": dtype,
             "shape": list(in_td["shape"]),
             "arena_offset": -1,
-            "bytes": int(in_td["bytes"]),
+            "bytes": tensor_nbytes(dtype, in_td["shape"]),
         }
         if "sym_shape" in in_td:
             rot_td["sym_shape"] = list(in_td["sym_shape"])
@@ -3602,7 +3594,7 @@ def _build_function_graph(
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             if builder.paused:
                 return orig_fn(*args, **kwargs)
-            traced_args = args or (kwargs.get("input", kwargs.get("x")),)
+            traced_args = args or (kwargs.get("input", kwargs.get("x", kwargs.get("input_ids"))),)
             if isinstance(m, (nn.ReLU, nn.SiLU)) and m.inplace and isinstance(traced_args[0], _TracedTensor):
                 return builder.inplace_activation(traced_args[0], "relu" if isinstance(m, nn.ReLU) else "silu")
             raw_args = _unwrap(args)
