@@ -100,7 +100,7 @@ struct TrellisTile {
     bool packed;
 
     __device__ __forceinline__ TrellisTile(const TrellisLaunch& p, const TrellisSlice& w, unsigned block,
-                                              bool full = false) {
+                                           bool full = false) {
         packed = full || w.packed;
         const unsigned tile = block / p.blocks_per_tile;
         start = tile * p.tile_n;
@@ -160,8 +160,9 @@ __device__ __forceinline__ float trellis_scale(const TrellisLaunch& p, const Tre
     const float scale = ByteHalf ? __half2float(reinterpret_cast<const __half*>(w.scale_row)[row])
                                  : load_f32_d(w.scale_row, row, w.sr_dt);
     const float q = float(w.scales[g]);
-    // With FP32 row scales, multiplying by a rounded reciprocal can cross a half ULP.
-    const float fraction = !ByteHalf && w.sr_dt == KIRI_DTYPE_F32 ? __fdiv_rn(q, 255.f) : q * (1.f / 255.f);
+    // Wider exponent ranges can place a BF16 or FP32 row at a half
+    // rounding boundary. Only FP16 row scales admit the reciprocal shortcut.
+    const float fraction = ByteHalf || w.sr_dt == KIRI_DTYPE_F16 ? q * (1.f / 255.f) : __fdiv_rn(q, 255.f);
     return __half2float(__float2half_rn(scale * fraction));
 }
 
@@ -358,6 +359,24 @@ __device__ __forceinline__ float4 trellis_remainder(float4 a) {
     return a;
 }
 
+// A short last scale group may end in the middle of an MMA fragment.
+// Zero-fill its activations and preserve the bits of FP16/BF16 elements.
+template<int DT, bool Packed64>
+__device__ __forceinline__ auto trellis_input4(const TrellisLaunch& p, unsigned m, unsigned k, unsigned count) {
+    const size_t i = size_t(Packed64 ? m : min(m, p.M - 1)) * p.K + k;
+    if constexpr (DT == KIRI_DTYPE_F32) {
+        if (Packed64 || (count == 4 && i % 4 == 0)) return reinterpret_cast<const float4*>(p.x)[i / 4];
+        const auto* x = reinterpret_cast<const float*>(p.x);
+        return make_float4(count ? x[i] : 0.f, count > 1 ? x[i + 1] : 0.f,
+                           count > 2 ? x[i + 2] : 0.f, count > 3 ? x[i + 3] : 0.f);
+    } else {
+        if (Packed64 || (count == 4 && i % 4 == 0)) return reinterpret_cast<const uint2*>(p.x)[i / 4];
+        const auto* x = reinterpret_cast<const uint16_t*>(p.x);
+        return make_uint2((count ? x[i] : 0u) | (count > 1 ? unsigned(x[i + 1]) << 16 : 0u),
+                          (count > 2 ? x[i + 2] : 0u) | (count > 3 ? unsigned(x[i + 3]) << 16 : 0u));
+    }
+}
+
 template<int DT, int Warps, bool Packed64 = false>
 __global__ void __launch_bounds__(32 * Warps, 6) kiri_cuda_trellis_mma(const TrellisLaunch p) {
     unsigned block = blockIdx.x;
@@ -382,11 +401,16 @@ __global__ void __launch_bounds__(32 * Warps, 6) kiri_cuda_trellis_mma(const Tre
             sc[i] = trellis_scale<Packed64>(p, w, tile.start + r, g);
         }
         float4 dot[2]{};
-        const unsigned group_size = Packed64 ? 64u : p.group_size;
+        const unsigned k0 = g * (Packed64 ? 64u : p.group_size);
+        const unsigned group_size = Packed64 ? 64u : min(p.K - k0, p.group_size);
         #pragma unroll (Packed64 ? 4 : 1)
         for (unsigned t = 0; t < group_size; t += 16) {
-            const unsigned k = g * group_size + t + 4 * col;
-            const uint4 code = tile.indices(bit, k, p.mask);
+            const unsigned k = k0 + t + 4 * col;
+            const unsigned count = Packed64 ? 4u : min(4u, p.K - min(k, p.K));
+            const uint4 code = count == 4 ? tile.indices(bit, k, p.mask) :
+                make_uint4(count ? tile.index(bit, k, p.mask) : 0u,
+                           count > 1 ? tile.index(bit, k + 1, p.mask) : 0u,
+                           count > 2 ? tile.index(bit, k + 2, p.mask) : 0u, 0u);
             unsigned q[4] = {code.x, code.y, code.z, code.w};
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -395,11 +419,9 @@ __global__ void __launch_bounds__(32 * Warps, 6) kiri_cuda_trellis_mma(const Tre
             }
             const uint2 even = make_uint2(__byte_perm(q[0], q[1], 0x5410), __byte_perm(q[2], q[3], 0x5410));
             const uint2 odd  = make_uint2(__byte_perm(q[0], q[1], 0x7632), __byte_perm(q[2], q[3], 0x7632));
-            const size_t a0 = (size_t(Packed64 ? m : min(m, p.M - 1)) * p.K + k) / 4;
-            const size_t a1 = (size_t(Packed64 ? m + 8 : min(m + 8, p.M - 1)) * p.K + k) / 4;
+            auto x = trellis_input4<DT, Packed64>(p, m, k, count);
+            auto y = trellis_input4<DT, Packed64>(p, m + 8, k, count);
             if constexpr (DT == KIRI_DTYPE_F32) {
-                float4 x = reinterpret_cast<const float4*>(p.x)[a0];
-                float4 y = reinterpret_cast<const float4*>(p.x)[a1];
                 #pragma unroll
                 for (int i = 0; i < 3; ++i) {
                     const uint2 a = trellis_fragment(x), b = trellis_fragment(y);
@@ -409,10 +431,8 @@ __global__ void __launch_bounds__(32 * Warps, 6) kiri_cuda_trellis_mma(const Tre
                     y = trellis_remainder(y);
                 }
             } else {
-                const uint2 a = reinterpret_cast<const uint2*>(p.x)[a0];
-                const uint2 b = reinterpret_cast<const uint2*>(p.x)[a1];
-                mma_16x8x16<DT == KIRI_DTYPE_BF16>(dot[0], a, b, even);
-                mma_16x8x16<DT == KIRI_DTYPE_BF16>(dot[1], a, b, odd);
+                mma_16x8x16<DT == KIRI_DTYPE_BF16>(dot[0], x, y, even);
+                mma_16x8x16<DT == KIRI_DTYPE_BF16>(dot[1], x, y, odd);
             }
         }
         #pragma unroll
@@ -2770,12 +2790,12 @@ private:
                         kiri_cuda_trellis_gemv<4><<<dim3(blocks, 4), 256, 0, stream_>>>(p);
                     else
                         kiri_cuda_trellis_gemv<1><<<blocks, 256, 0, stream_>>>(p);
-                } else if (ih4 && p.M >= 16 && (p.K | p.group_size) % 16 == 0 && p.K % p.group_size == 0 &&
+                } else if (ih4 && p.M >= 16 && p.group_size % 16 == 0 &&
                     (tf32_ || (mma_ && p.x_dt == KIRI_DTYPE_F16))) {
                     const auto grid = row_grid(blocks, (p.M + 15) / 16);
                     auto run = [&](auto type) {
                         constexpr int dt = decltype(type)::value;
-                        if (p.group_size == 64 && p.groups >= 4 && p.M % 16 == 0 && byte_half)
+                        if (p.group_size == 64 && p.K % 64 == 0 && p.groups >= 4 && p.M % 16 == 0 && byte_half)
                             kiri_cuda_trellis_mma<dt, 4, true><<<grid, 128, 0, stream_>>>(p);
                         else if (p.groups >= 4)
                             kiri_cuda_trellis_mma<dt, 4><<<grid, 128, 0, stream_>>>(p);

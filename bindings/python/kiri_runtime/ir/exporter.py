@@ -41,7 +41,7 @@ from kiri_runtime.layers.compiled import (
     LICMCachedLinear,
     SharedBasisLinear,
 )
-from kiri_runtime.layers.lrq import LRQConv1d, LRQLinear
+from kiri_runtime.layers.lrq import LRQConv1d, LRQLinear, _apply_lrq_branch
 from kiri_runtime.layers.ops import ISTFT, STFT, KVCacheUpdate, LengthRegulate, RelShift
 from kiri_runtime.layers.quant import QuantizedConv1d, QuantizedEmbedding, QuantizedLinear
 from kiri_runtime.layers.rope import RoPE
@@ -1085,8 +1085,8 @@ class _GraphBuilder:
         with torch.no_grad():
             base_raw = mod.base(x_raw)
             x_t_raw = x_raw.transpose(1, 2)
-            h_raw = mod.lrq_v(x_t_raw)
-            res_t_raw = mod.lrq_u(h_raw)
+            h_raw = _apply_lrq_branch(mod.lrq_v, x_t_raw)
+            res_t_raw = _apply_lrq_branch(mod.lrq_u, h_raw)
             res_raw = res_t_raw.transpose(1, 2)
         base_t = self._emit_conv1d_like(mod.base, x_traced, f"{prefix}.base", base_raw)
         in_sym = self.get_sym_exprs(x_traced.kiri_tid)
@@ -1301,8 +1301,8 @@ class _GraphBuilder:
         x_raw = x_traced._raw
         with torch.no_grad():
             base_raw = mod.base(x_raw)
-            h_raw = mod.lrq_v(x_raw)
-            res_raw = mod.lrq_u(h_raw)
+            h_raw = _apply_lrq_branch(mod.lrq_v, x_raw)
+            res_raw = _apply_lrq_branch(mod.lrq_u, h_raw)
         base_t = self._emit_linear_like(mod.base, x_traced, f"{prefix}.base", base_raw)
         h_t = self._emit_linear_like(mod.lrq_v, x_traced, f"{prefix}.lrq_v", h_raw)
         res_t = self._emit_linear_like(mod.lrq_u, h_t, f"{prefix}.lrq_u", res_raw)

@@ -14,9 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Share Trellis rotations and group compatible projections. Use CUDA Tensor Cores, Metal SIMD-group matrices and vectorized CPU and WASM decoding where supported.
+- Share Trellis rotations and group compatible projections. Pack code streams for coalesced CUDA loads, specialize Metal kernels by bit width and vectorize CPU and WASM decoding.
 - Keep Trellis rotations in FP32. Apply embedded low-rank and sparse corrections before the activation and residual on CPU and CUDA.
-- Split WebGPU projections and their temporary buffers at device binding limits. Reduce WASM code size by optimizing graph loading for size.
+- Run ih4 Trellis projections on WebGPU and split weights and temporary buffers at device binding limits. Reduce WASM code size by optimizing graph loading for size.
+
+### Fixed
+
+- Export low-rank corrections with FP16 factors and FP32 inputs using the same dtype conversion as the layer.
 
 ## [0.4.0] - 2027-01-02
 

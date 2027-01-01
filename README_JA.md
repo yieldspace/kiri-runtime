@@ -246,9 +246,10 @@ cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_ti
 
 - 入力と回転が共通の射影は、FP32 の高速 Walsh–Hadamard 変換を共有できます。CPU、WASM、CUDA では互換性のある射影をまとめて実行します。疎な外れ値と内蔵の低ランク補正には回転前の入力を使います。
 - Zipf は圧縮された 2 つのテーブルと `int32[V]` の行マップを保持します。マップの値が非負なら高頻度側の行、負なら低頻度側の `~entry` 行を参照します。和だけを使う場合は両方のテーブルから出力の各行に直接書き込み、語彙全体を展開しません。
+- WebGPU は疎な外れ値を含む `ih4` 射影を実行できます。`backend: "auto"` では `gauss_inv` または `trellis_linear` 内に低ランク補正の重みを持つグラフに WASM を使います。補正を独立した線形演算として書き出した場合は WebGPU でも実行できます。
 - ネイティブ CPU は既定で浮動小数点の活性値を使います。Arm の内積命令または x86 の AVX-VNNI を使える場合、初回実行前に `KIRI_TRELLIS_INT8=1` を設定すると、条件を満たす 1 行の ih4 射影でグループごとの **近似 INT8 量子化** を有効にできます。生成トークンが変わる場合があるため、使用するモデルで精度を確認してください。対象外の形状では浮動小数点で計算します。
 
-PyTorch と KIRI をインストール後、`python tools/bench_trellis_backends.py --devices cpu,cuda --ms 1,64` で参照出力や速度を比較できます。Apple Silicon では `--devices cpu,metal` を指定します。測定時間にはホストとの入出力コピーを含みます。
+PyTorch と KIRI 0.9 をインストール後、`python tools/bench_trellis_backends.py --devices cpu,cuda --ms 1,64` で参照出力や速度を比較できます。Apple Silicon では `--devices cpu,metal` を指定します。測定時間にはホストとの入出力コピーを含みます。
 
 ## テストの実行
 
