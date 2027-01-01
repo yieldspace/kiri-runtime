@@ -1,6 +1,6 @@
 {
   "name": "@yieldspace/kiri-runtime",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browser-first WebAssembly (SIMD128) and WebGPU inference runtime with quantized kernels and a static-arena Graph IR executor.",
   "type": "module",
   "license": "Apache-2.0",

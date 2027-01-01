@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "kiri-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kiri-runtime-sys",
 ]
 
 [[package]]
 name = "kiri-runtime-sys"
-version = "0.1.0"
+version = "0.2.0"

@@ -36,7 +36,7 @@ NVIDIA RTX 5090（ネイティブ CUDA Graph、`sm_120`、CUDA 13.2）および 
 
 | ワークロード | モデルバンドル | バックエンド構成 | 実行速度 | Static Arena | `run()` ヒープ確保 |
 |---|---|---|---|---:|---:|
-| **自己回帰 LLM** | **Qwen3-0.6B**（`1.2 GB FP16 → 309 MB`, **3.9× 圧縮**・151,936 語彙・[HF バンドル](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)） | ネイティブ CUDA（`RTX 5090`・`878 → 586 fused ops`・CUDA Graph） | **2,556 tok/s**（`0.374 ms/step`・`generate(64)` prefill 込み / `step_loop` 中央値 `2,379 tok/s`） | `28.0 MB` | **`0`** |
+| **自己回帰 LLM** | **Qwen3-0.6B**（`1.2 GB FP16 → 309 MB`, **3.9× 圧縮**・151,936 語彙・[HF バンドル](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)） | ネイティブ CUDA（`RTX 5090`）/ Core WebGPU（ブラウザ） | **2,556 tok/s**（RTX 5090 CUDA Graph, `0.374 ms/step`）・**~100 tok/s**（Chrome WebGPU） | `28.0 MB` | **`0`** |
 | **ストリーミング音声認識** | **Haas-ja v1.5**（日本語＆日英コードスイッチング） | Chrome ハイブリッド WebGPU Encoder + WASM Decoder（`Apple M4`） | **RTF 0.360×**（2.78× リアルタイム超え・415 ms/チャンク） | `47.1 MB` | **`0`** |
 
 ---

@@ -17,4 +17,4 @@ include = [
 ]
 
 [dependencies]
-kiri-runtime-sys = { version = "0.1.0", path = "../kiri-runtime-sys" }
+kiri-runtime-sys = { version = "0.2.0", path = "../kiri-runtime-sys" }

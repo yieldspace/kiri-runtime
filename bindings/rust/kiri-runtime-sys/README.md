@@ -1,6 +1,6 @@
 # kiri-runtime-sys
 
-Low-level C11/C++20 FFI bindings to `libkiri_runtime` (`kiri_runtime.h`, ABI v1).
+Low-level C11/C++20 FFI bindings to `libkiri_runtime` (`kiri_runtime.h`, ABI v2).
 
 Most users should depend on the safe, ergonomic [`kiri-runtime`](https://crates.io/crates/kiri-runtime) crate instead.
 

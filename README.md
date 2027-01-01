@@ -36,7 +36,7 @@ Measured on NVIDIA RTX 5090 (Native CUDA Graph, `sm_120`, CUDA 13.2) and Chrome 
 
 | Workload | Model Bundle | Backends | Speed | Static Arena | `run()` Heap Allocs |
 |---|---|---|---|---:|---:|
-| **Autoregressive LLM** | **Qwen3-0.6B** (`1.2 GB FP16 → 309 MB`, **3.9× smaller** · 151,936 vocab · [HF Bundle](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)) | Native CUDA (`RTX 5090` · `878 → 586 fused ops` · CUDA Graph) | **2,556 tok/s** (`0.374 ms/step` · `generate(64)` incl. prefill; `2,379 tok/s` med `step_loop`) | `28.0 MB` | **`0`** |
+| **Autoregressive LLM** | **Qwen3-0.6B** (`1.2 GB FP16 → 309 MB`, **3.9× smaller** · 151,936 vocab · [HF Bundle](https://huggingface.co/yieldspace/qwen3-0.6b-kiri)) | Native CUDA (`RTX 5090`) / Core WebGPU (Browser) | **2,556 tok/s** (RTX 5090 CUDA Graph, `0.374 ms/step`) · **~100 tok/s** (Chrome WebGPU) | `28.0 MB` | **`0`** |
 | **Streaming Speech ASR** | **Haas-ja v1.5** (Japanese & JA/EN code-switching) | Chrome Hybrid WebGPU Encoder + WASM Decoder (`Apple M4`) | **RTF 0.360×** (2.78× real-time · 415 ms/chunk) | `47.1 MB` | **`0`** |
 
 ---

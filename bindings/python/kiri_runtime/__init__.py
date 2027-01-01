@@ -19,7 +19,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, Tuple
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from kiri_runtime.ir.arena import plan_static_arena
 from kiri_runtime.ir.bundle import BundleSession

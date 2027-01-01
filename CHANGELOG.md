@@ -5,6 +5,29 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2027-01-01
+
+### Breaking Changes
+
+- **C ABI v2 (`KIRI_RUNTIME_ABI_VERSION == 2`)**: Unified device selection (`cpu` / `cuda` / `metal`), expanded session stats, and native `generate()` API across C, Rust, Python, and Web bindings.
+
+### Added
+
+- **Native GPU Backends**:
+  - Apple Silicon Metal Graph Executor with native E8 (`k=2..6`), `e8_embedding`, `snake1d`, `concat`, `pad`, and `constant` kernels.
+  - NVIDIA CUDA Graph Executor (`sm_120` CUDA 13.2 verified on RTX 5090; Qwen3-0.6B `2,556 tok/s`, `0` fallbacks, `0` runtime allocations).
+- **Quantized & Graph Ops**:
+  - E8 `k=5/6` zero-LUT decode and `uint8_row` (`scale_row`) per-row scales across CPU, Metal, and CUDA.
+  - Native `e8_embedding`, `snake1d`, `pad` (all 4 modes), `sin`/`cos`, and `constant` ops, plus dynamic reshape, `>8`-input concat, and static slice-1 fixes.
+- **Performance & Tooling**:
+  - SSA load-time fusion & arena replan, quantized weight sharing across backends, batched CBLAS FP32 `Conv1d`, fused WebGPU graph ops with streaming bundle weights, and updated `WASM32+SIMD128` binary.
+  - LLM kernel optimization harness (`benchmarks/bench_llm_kernels.py`) and PyPI Trusted Publishing.
+
+### Fixed
+
+- Unified Python, Rust, and Web/WASM bindings (including C11 example) on ABI v2.
+- Fixed Metal BF16 scales, alignment, zero-scale root-shell handling, partial E8 blocks, integer KV data, orthogonal broadcasts, and fused epilogue ordering (`fused_act` before `fused_res` with `res_alpha`).
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
