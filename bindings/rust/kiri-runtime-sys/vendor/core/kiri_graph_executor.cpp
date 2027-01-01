@@ -3427,6 +3427,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
     // 3. Compile every op and compute max scratch + weight chunk + kernel scratch needs
     uint64_t max_scratch_bytes = 0;
     size_t max_dense_chunk_k = 0;
+    size_t max_e8_u8_scale_elems = 0;
     kiri_cpu::ScratchPlan plan;
 
     sess.ops.clear();
@@ -3577,6 +3578,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (!optional_weight({"lrq_u_scales"}, cop.w5)) return false;
             if (!optional_weight({"lrq_v_scales"}, cop.w6)) return false;
             if (!optional_weight({"bias"}, cop.w7)) return false;
+            if (!optional_weight({"scale_row"}, cop.w_scale_row)) return false;
 
             cop.K = static_cast<int>(in0_td->shape.back());
             cop.N = static_cast<int>(out_td->shape.back());
@@ -3594,11 +3596,18 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             int g_blk = (cop.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, cop.group_blocks);
             int n_g = (B_blk + g_blk - 1) / g_blk;
             int row_bytes = (B_blk * 4 * cop.k_level + 7) / 8;
+            const bool valid_u8_scales = (cop.w1->dtype == KIRI_DTYPE_U8) &&
+                                         matrix_shape(cop.w1, cop.N, n_g) &&
+                                         cop.w_scale_row && is_float_dtype(cop.w_scale_row->dtype) &&
+                                         cop.w_scale_row->numel() == static_cast<size_t>(cop.N);
             if (cop.w0->dtype != KIRI_DTYPE_U8 || !matrix_shape(cop.w0, cop.N, row_bytes) ||
-                !scale_matrix(cop.w1, cop.N, n_g) || !optional_vector(cop.w7, cop.N) ||
+                (!scale_matrix(cop.w1, cop.N, n_g) && !valid_u8_scales) || !optional_vector(cop.w7, cop.N) ||
                 (cop.w2 && !fwht_layout(cop.w2, cop.K, cop.block_size)) ||
                 (!!cop.w3 != !!cop.w4) || (!cop.w3 && (cop.w5 || cop.w6))) {
                 err = "Invalid E8 codes, scales, signs, bias or LRQ pair"; return false;
+            }
+            if (valid_u8_scales) {
+                max_e8_u8_scale_elems = kiri::max_val(max_e8_u8_scale_elems, static_cast<size_t>(cop.N) * static_cast<size_t>(n_g));
             }
             plan.uses_e8 = true;
             const bool rotate = cop.w2 && !cop.flag0;
@@ -5074,6 +5083,15 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
     }
 
+    if (max_e8_u8_scale_elems > 0) {
+        sess.e8_u8_scale_scratch_bytes = align_up(max_e8_u8_scale_elems * sizeof(float));
+        sess.e8_u8_scale_scratch = static_cast<float*>(alloc_aligned64(sess.e8_u8_scale_scratch_bytes));
+        if (!sess.e8_u8_scale_scratch) {
+            err = "Failed to allocate E8 uint8_row scale scratch buffer";
+            return false;
+        }
+    }
+
     if (!kiri_cpu::prepare_scratch(sess.kernel_scratch, plan)) {
         err = "Failed to allocate CPU kernel scratch";
         return false;
@@ -5259,6 +5277,29 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 exec_dt = KIRI_DTYPE_F32;
             }
 
+            const void* sc_ptr = op.w1->ptr;
+            int sc_dtype = static_cast<int>(op.w1->dtype);
+            if (op.w1->dtype == KIRI_DTYPE_U8 && op.w_scale_row) {
+                const int B_blk = (op.K + 7) / 8;
+                const int g_blk = (op.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, op.group_blocks);
+                const int n_g = (B_blk + g_blk - 1) / g_blk;
+                float* dst_sc = sess.e8_u8_scale_scratch;
+                const uint8_t* sq = op.w1->ptr;
+                const uint8_t* sr_ptr = op.w_scale_row->ptr;
+                const KiriDType sr_dt = op.w_scale_row->dtype;
+                for (int r = 0; r < op.N; ++r) {
+                    const float rmax = read_weight_f32(sr_ptr, sr_dt, static_cast<size_t>(r));
+                    const uint8_t* srow = sq + static_cast<size_t>(r) * static_cast<size_t>(n_g);
+                    float* drow = dst_sc + static_cast<size_t>(r) * static_cast<size_t>(n_g);
+                    const float scale_fac = rmax * (1.0f / 255.0f);
+                    for (int g = 0; g < n_g; ++g) {
+                        drow[g] = scale_fac * static_cast<float>(srow[g]);
+                    }
+                }
+                sc_ptr = dst_sc;
+                sc_dtype = KIRI_DTYPE_F32;
+            }
+
             int rc = 0;
             if (op.w2 != nullptr && !op.flag0) {
                 rc = kiri_cpu_fwht_e8_linear(
@@ -5266,7 +5307,7 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                     x_in, exec_dt,
                     reinterpret_cast<const int8_t*>(op.w2->ptr), op.block_size,
                     op.w0->ptr,
-                    op.w1->ptr, static_cast<int>(op.w1->dtype),
+                    sc_ptr, sc_dtype,
                     bias_ptr, b_dtype,
                     y_out,
                     op.k_level, op.group_blocks
@@ -5276,7 +5317,7 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                     op.M, op.N, op.K,
                     x_in, exec_dt,
                     op.w0->ptr,
-                    op.w1->ptr, static_cast<int>(op.w1->dtype),
+                    sc_ptr, sc_dtype,
                     bias_ptr, b_dtype,
                     y_out,
                     op.k_level, op.group_blocks
@@ -8476,7 +8517,7 @@ KIRI_RT_API int kiri_session_stats(
     out_stats->arena_bytes         = sess->arena_bytes;
     out_stats->naive_bytes         = sess->graph.naive_bytes;
     out_stats->weight_mmap_bytes   = sess->weights.total_bytes();
-    out_stats->scratch_bytes       = sess->scratch_bytes + sess->w_chunk_bytes +
+    out_stats->scratch_bytes       = sess->scratch_bytes + sess->w_chunk_bytes + sess->e8_u8_scale_scratch_bytes +
                                      (sess->backend ? sess->backend->device_scratch_bytes() : 0) +
                                      (sess->kernel_scratch ? kiri_cpu::scratch_bytes(*sess->kernel_scratch) : 0);
     out_stats->repacked_bytes      = sess->fusion_stats.repacked_bytes;

@@ -327,6 +327,7 @@ struct CompiledOp {
     const TensorView* w5 = nullptr;
     const TensorView* w6 = nullptr;
     const TensorView* w7 = nullptr;
+    const TensorView* w_scale_row = nullptr;
 
     // Dimensions & integer attributes
     int M = 0;
@@ -500,6 +501,10 @@ struct KiriSession {
     float*   w_chunk = nullptr;
     size_t   w_chunk_bytes = 0;
 
+    // Pre-allocated scratch buffer for E8 U8 row-scaled dequantization
+    float*   e8_u8_scale_scratch = nullptr;
+    size_t   e8_u8_scale_scratch_bytes = 0;
+
     kiri::Vec<kiri::CompiledOp> ops;
     kiri::Vec<kiri::LicmSlot>   licm_slots;
     kiri::Vec<kiri::RopeTable>  rope_tables;
@@ -538,5 +543,6 @@ struct KiriSession {
         kiri::free_aligned64(scratch);
         kiri_cpu::free_scratch(kernel_scratch);
         kiri::free_aligned64(w_chunk);
+        kiri::free_aligned64(e8_u8_scale_scratch);
     }
 };

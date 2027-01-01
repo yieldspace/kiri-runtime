@@ -697,21 +697,213 @@ kernel void kiri_dense_gemm_tiled(
 }
 
 // ============================================================================
-// 5. E8 Lattice Linear (k=2, 3, 4 LUT) & Shared FWHT
+// 5. E8 Lattice Linear (k=2..4 LUT, k=5..6 zero-LUT ALU) & Shared FWHT
 // ============================================================================
+
+constant float KIRI_E8_A_TIE_ROT_K5[8] = {
+       2.0f / 4194304.0f,    -4.0f / 4194304.0f,
+      18.0f / 4194304.0f,   -36.0f / 4194304.0f,
+     162.0f / 4194304.0f,  -324.0f / 4194304.0f,
+    1458.0f / 4194304.0f, -2916.0f / 4194304.0f
+};
+
+constant float KIRI_E8_A_TIE_ROT_K6[8] = {
+       3.0f / 4194304.0f,    -1.0f / 4194304.0f,
+      27.0f / 4194304.0f,    -9.0f / 4194304.0f,
+     243.0f / 4194304.0f,   -81.0f / 4194304.0f,
+    2187.0f / 4194304.0f,  -729.0f / 4194304.0f
+};
+
+inline int floor_div32_m(int num, thread int& rem_out) {
+    int rem = num & 31;
+    rem_out = rem;
+    return (num - rem) / 32;
+}
+
+inline void cvp_d8_split_m(const thread int iy[8], const thread float fy[8], thread int z[8]) {
+    int r[8];
+    int parity = 0;
+    for (int i = 0; i < 8; ++i) {
+        r[i] = int(rint(fy[i]));
+        parity ^= ((iy[i] + r[i]) & 1);
+    }
+    float best_a = -1.0f;
+    int best_i = 0;
+    int best_step = 1;
+    for (int i = 0; i < 8; ++i) {
+        float diff = fy[i] - float(r[i]);
+        float ad = fabs(diff);
+        if (ad > best_a) {
+            best_a = ad;
+            best_i = i;
+            best_step = (diff >= 0.0f) ? 1 : -1;
+        }
+    }
+    if (parity != 0) r[best_i] += best_step;
+    for (int i = 0; i < 8; ++i) z[i] = r[i];
+}
+
+inline void decode_e8_k5_u4_m(uint code, thread float4& lo, thread float4& hi) {
+    const int d0 = int( code        & 3u);
+    const int d1 = int((code >>  2) & 3u);
+    const int d2 = int((code >>  4) & 3u);
+    const int d3 = int((code >>  6) & 3u);
+    const int d4 = int((code >>  8) & 7u);
+    const int d5 = int((code >> 11) & 7u);
+    const int d6 = int((code >> 14) & 7u);
+    const int d7 = int((code >> 17) & 7u);
+
+    const int x4[8] = {
+        2 * (-2*d1 + d6) + 1,
+        2 * ( 4*d0 + 2*d1 - 4*d2 - 2*d3 + d6) + 1,
+        2 * ( 2*d1 + 2*d2 + 2*d3 + d6) + 1,
+        2 * (-2*d1 + 2*d2 - 4*d3 + 8*d4 - 6*d5 - 3*d6 - 2*d7) + 1,
+        2 * (-2*d2 + 4*d3 - 10*d4 + 6*d5 + 5*d6 + 2*d7) + 1,
+        2 * ( 2*d2 - 2*d3 + 6*d4 - 2*d5 + d6) + 1,
+        2 * ( 2*d3 - 4*d4 + 2*d5 + d6) + 1,
+        2 * ( d6) + 1
+    };
+
+    int iy[8];
+    float fy[8], fyh[8];
+    for (int p = 0; p < 4; ++p) {
+        int a = x4[2 * p], b = x4[2 * p + 1];
+        int rem0, rem1;
+        iy[2 * p]     = floor_div32_m(-a + b, rem0);
+        iy[2 * p + 1] = floor_div32_m(-a - b, rem1);
+        fy[2 * p]     = float(rem0) * (1.0f / 32.0f) - KIRI_E8_A_TIE_ROT_K5[2 * p];
+        fy[2 * p + 1] = float(rem1) * (1.0f / 32.0f) - KIRI_E8_A_TIE_ROT_K5[2 * p + 1];
+        fyh[2 * p]     = fy[2 * p] - 0.5f;
+        fyh[2 * p + 1] = fy[2 * p + 1] - 0.5f;
+    }
+
+    int z0[8], z1r[8];
+    cvp_d8_split_m(iy, fy, z0);
+    cvp_d8_split_m(iy, fyh, z1r);
+
+    float d_diff = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        float e0 = fy[i] - float(z0[i]);
+        float e1 = fy[i] - (float(z1r[i]) + 0.5f);
+        d_diff = fma(e0 - e1, e0 + e1, d_diff);
+    }
+    bool pick0 = (d_diff <= 0.0f);
+
+    int q2[8];
+    for (int i = 0; i < 8; ++i) q2[i] = pick0 ? (2 * (iy[i] + z0[i])) : (2 * (iy[i] + z1r[i]) + 1);
+
+    float u[8];
+    for (int p = 0; p < 4; ++p) {
+        int q0 = q2[2 * p], q1 = q2[2 * p + 1];
+        u[2 * p]     = float(x4[2 * p]     + 8 * (q0 + q1)) * 0.25f;
+        u[2 * p + 1] = float(x4[2 * p + 1] - 8 * (q0 - q1)) * 0.25f;
+    }
+    lo = float4(u[0], u[1], u[2], u[3]);
+    hi = float4(u[4], u[5], u[6], u[7]);
+}
+
+inline void decode_e8_k6_u4_m(uint code, thread float4& lo, thread float4& hi) {
+    const int d0 = int( code        & 7u);
+    const int d1 = int((code >>  3) & 7u);
+    const int d2 = int((code >>  6) & 7u);
+    const int d3 = int((code >>  9) & 7u);
+    const int d4 = int((code >> 12) & 7u);
+    const int d5 = int((code >> 15) & 7u);
+    const int d6 = int((code >> 18) & 7u);
+    const int d7 = int((code >> 21) & 7u);
+
+    const int x4[8] = {
+        2 * ( 4*d0 - 2*d1 + d7) + 1,
+        2 * ( 2*d1 - 2*d2 + d7) + 1,
+        2 * ( 2*d2 - 2*d3 + d7) + 1,
+        2 * ( 2*d3 - 2*d4 + d7) + 1,
+        2 * ( 2*d4 - 2*d5 + d7) + 1,
+        2 * ( 2*d5 - 2*d6 + d7) + 1,
+        2 * ( 2*d6 + d7) + 1,
+        2 * ( d7) + 1
+    };
+
+    int iy[8];
+    float fy[8], fyh[8];
+    for (int p = 0; p < 4; ++p) {
+        int a = x4[2 * p], b = x4[2 * p + 1];
+        int rem0, rem1;
+        iy[2 * p]     = floor_div32_m( b, rem0);
+        iy[2 * p + 1] = floor_div32_m(-a, rem1);
+        fy[2 * p]     = float(rem0) * (1.0f / 32.0f) - KIRI_E8_A_TIE_ROT_K6[2 * p];
+        fy[2 * p + 1] = float(rem1) * (1.0f / 32.0f) - KIRI_E8_A_TIE_ROT_K6[2 * p + 1];
+        fyh[2 * p]     = fy[2 * p] - 0.5f;
+        fyh[2 * p + 1] = fy[2 * p + 1] - 0.5f;
+    }
+
+    int z0[8], z1r[8];
+    cvp_d8_split_m(iy, fy, z0);
+    cvp_d8_split_m(iy, fyh, z1r);
+
+    float d_diff = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        float e0 = fy[i] - float(z0[i]);
+        float e1 = fy[i] - (float(z1r[i]) + 0.5f);
+        d_diff = fma(e0 - e1, e0 + e1, d_diff);
+    }
+    bool pick0 = (d_diff <= 0.0f);
+
+    int q2[8];
+    for (int i = 0; i < 8; ++i) q2[i] = pick0 ? (2 * (iy[i] + z0[i])) : (2 * (iy[i] + z1r[i]) + 1);
+
+    float u[8];
+    for (int p = 0; p < 4; ++p) {
+        int q0 = q2[2 * p], q1 = q2[2 * p + 1];
+        u[2 * p]     = float(x4[2 * p]     + 16 * q1) * 0.25f;
+        u[2 * p + 1] = float(x4[2 * p + 1] - 16 * q0) * 0.25f;
+    }
+    lo = float4(u[0], u[1], u[2], u[3]);
+    hi = float4(u[4], u[5], u[6], u[7]);
+}
 
 inline uint unpack_e8_code(device const uchar* row_ptr, uint b, uint k_level) {
     if (k_level == 4u) {
         return uint(((device const ushort*)row_ptr)[b]);
     } else if (k_level == 2u) {
         return uint(row_ptr[b]);
-    } else {
+    } else if (k_level == 3u) {
         uint off = (b >> 1u) * 3u;
         if ((b & 1u) == 0u) {
             return uint(row_ptr[off]) | (uint(row_ptr[off + 1u] & 0x0Fu) << 8u);
         }
         return (uint(row_ptr[off + 1u]) >> 4u) | (uint(row_ptr[off + 2u]) << 4u);
+    } else if (k_level == 5u) {
+        uint off = (b >> 1u) * 5u;
+        if ((b & 1u) == 0u) {
+            return uint(row_ptr[off]) | (uint(row_ptr[off + 1u]) << 8u) | (uint(row_ptr[off + 2u] & 0x0Fu) << 16u);
+        }
+        return (uint(row_ptr[off + 2u]) >> 4u) | (uint(row_ptr[off + 3u]) << 4u) | (uint(row_ptr[off + 4u]) << 12u);
+    } else { // k_level == 6u
+        uint off = b * 3u;
+        return uint(row_ptr[off]) | (uint(row_ptr[off + 1u]) << 8u) | (uint(row_ptr[off + 2u]) << 16u);
     }
+}
+
+inline void decode_e8_vec(uint code, uint k_level, device const float4* lut_f4, thread float4& lo, thread float4& hi) {
+    if (k_level <= 4u) {
+        lo = lut_f4[code * 2u];
+        hi = lut_f4[code * 2u + 1u];
+    } else if (k_level == 5u) {
+        decode_e8_k5_u4_m(code, lo, hi);
+    } else {
+        decode_e8_k6_u4_m(code, lo, hi);
+    }
+}
+
+inline float load_e8_scale(
+    device const uchar* scales, uint64_t idx, uint s_dt,
+    device const uchar* scale_row, uint64_t row, uint sr_dt, uint has_scale_row
+) {
+    if (has_scale_row != 0u && s_dt == 4u) {
+        float rmax = load_scale_clamped(scale_row, row, sr_dt);
+        return rmax * (float(scales[idx]) * (1.0f / 255.0f));
+    }
+    return load_scale_clamped(scales, idx, s_dt);
 }
 
 struct E8Params {
@@ -732,6 +924,8 @@ struct E8Params {
     uint fused_act;
     uint fused_res;
     float res_alpha;
+    uint sr_dt;
+    uint has_scale_row;
 };
 
 kernel void kiri_e8_gemv_m1(
@@ -742,7 +936,8 @@ kernel void kiri_e8_gemv_m1(
     device const float4* lut_f4 [[buffer(4)]],
     device uchar* y [[buffer(5)]],
     device const uchar* res_ptr [[buffer(6)]],
-    constant E8Params& p [[buffer(7)]],
+    device const uchar* scale_row [[buffer(7)]],
+    constant E8Params& p [[buffer(8)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint sg_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
@@ -754,9 +949,9 @@ kernel void kiri_e8_gemv_m1(
     for (uint b = lane; b < p.B_blk; b += 32u) {
         uint code = unpack_e8_code(row_ptr, b, p.k_level);
         uint gi = b / p.g_blk;
-        float s = load_scale_clamped(scales, uint64_t(n) * p.n_g + gi, p.s_dt);
-        float4 lo = lut_f4[code * 2u];
-        float4 hi = lut_f4[code * 2u + 1u];
+        float s = load_e8_scale(scales, uint64_t(n) * p.n_g + gi, p.s_dt, scale_row, n, p.sr_dt, p.has_scale_row);
+        float4 lo, hi;
+        decode_e8_vec(code, p.k_level, lut_f4, lo, hi);
         uint k = b * 8u;
         float4 x0 = float4(load_f32(x, k + 0u, p.x_dt), load_f32(x, k + 1u, p.x_dt), load_f32(x, k + 2u, p.x_dt), load_f32(x, k + 3u, p.x_dt));
         float4 x1 = float4(load_f32(x, k + 4u, p.x_dt), load_f32(x, k + 5u, p.x_dt), load_f32(x, k + 6u, p.x_dt), load_f32(x, k + 7u, p.x_dt));
@@ -779,7 +974,8 @@ kernel void kiri_e8_gemm_tiled(
     device const float4* lut_f4 [[buffer(4)]],
     device uchar* y [[buffer(5)]],
     device const uchar* res_ptr [[buffer(6)]],
-    constant E8Params& p [[buffer(7)]],
+    device const uchar* scale_row [[buffer(7)]],
+    constant E8Params& p [[buffer(8)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]])
@@ -810,9 +1006,10 @@ kernel void kiri_e8_gemm_tiled(
                 device const uchar* row_ptr = codes + uint64_t(gn) * p.row_bytes;
                 uint code = unpack_e8_code(row_ptr, gb, p.k_level);
                 uint gi = gb / p.g_blk;
-                float s = load_scale_clamped(scales, uint64_t(gn) * p.n_g + gi, p.s_dt);
-                lo = lut_f4[code * 2u] * s;
-                hi = lut_f4[code * 2u + 1u] * s;
+                float s = load_e8_scale(scales, uint64_t(gn) * p.n_g + gi, p.s_dt, scale_row, gn, p.sr_dt, p.has_scale_row);
+                decode_e8_vec(code, p.k_level, lut_f4, lo, hi);
+                lo *= s;
+                hi *= s;
             }
             uint off = ln * 32u + lb * 8u;
             Bs[off + 0u] = lo.x; Bs[off + 1u] = lo.y; Bs[off + 2u] = lo.z; Bs[off + 3u] = lo.w;
@@ -1774,6 +1971,195 @@ kernel void kiri_matmul(
         acc = fma(load_f32(A, uint64_t(oa + ai), p.a_dt), load_f32(B, uint64_t(ob + bi), p.b_dt), acc);
     }
     store_f32(O, (uint64_t(bc) * p.M + m) * p.N + n, p.o_dt, acc * p.scale);
+}
+
+// ============================================================================
+// 13. E8Embedding, Snake1d, ConcatChunk, Pad, CopyCast
+// ============================================================================
+
+struct E8EmbedParams {
+    uint M, V, D, B_blk;
+    uint k_level, g_blk, n_g, row_bytes;
+    uint idx_dt, s_dt, sr_dt, out_dt;
+    uint has_scale_row;
+};
+
+kernel void kiri_e8_embedding(
+    device const uchar* indices [[buffer(0)]],
+    device const uchar* codes [[buffer(1)]],
+    device const uchar* scales [[buffer(2)]],
+    device const uchar* scale_row [[buffer(3)]],
+    device const float4* lut_f4 [[buffer(4)]],
+    device uchar* out [[buffer(5)]],
+    constant E8EmbedParams& p [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint b = gid.x;
+    uint m = gid.y;
+    if (b >= p.B_blk || m >= p.M) return;
+    long idx = (p.idx_dt == 6u) ? ((device const long*)indices)[m] : long(((device const int*)indices)[m]);
+    uint d0 = b * 8u;
+    uint64_t y_base = uint64_t(m) * p.D + d0;
+    if (idx < 0 || uint64_t(idx) >= uint64_t(p.V)) {
+        for (uint i = 0u; i < 8u && (d0 + i) < p.D; ++i) store_f32(out, y_base + i, p.out_dt, 0.0f);
+        return;
+    }
+    uint64_t urow = uint64_t(idx);
+    device const uchar* row_ptr = codes + urow * p.row_bytes;
+    uint code = unpack_e8_code(row_ptr, b, p.k_level);
+    uint gi = b / p.g_blk;
+    float s = load_e8_scale(scales, urow * p.n_g + gi, p.s_dt, scale_row, urow, p.sr_dt, p.has_scale_row);
+    float4 lo, hi;
+    decode_e8_vec(code, p.k_level, lut_f4, lo, hi);
+    lo *= s;
+    hi *= s;
+    if (d0 + 0u < p.D) store_f32(out, y_base + 0u, p.out_dt, lo.x);
+    if (d0 + 1u < p.D) store_f32(out, y_base + 1u, p.out_dt, lo.y);
+    if (d0 + 2u < p.D) store_f32(out, y_base + 2u, p.out_dt, lo.z);
+    if (d0 + 3u < p.D) store_f32(out, y_base + 3u, p.out_dt, lo.w);
+    if (d0 + 4u < p.D) store_f32(out, y_base + 4u, p.out_dt, hi.x);
+    if (d0 + 5u < p.D) store_f32(out, y_base + 5u, p.out_dt, hi.y);
+    if (d0 + 6u < p.D) store_f32(out, y_base + 6u, p.out_dt, hi.z);
+    if (d0 + 7u < p.D) store_f32(out, y_base + 7u, p.out_dt, hi.w);
+}
+
+struct Snake1dParams {
+    uint B, C, L;
+    uint x_dt, a_dt, y_dt;
+};
+
+kernel void kiri_snake1d(
+    device const uchar* x [[buffer(0)]],
+    device const uchar* alpha [[buffer(1)]],
+    device uchar* y [[buffer(2)]],
+    constant Snake1dParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint l = gid.x;
+    uint bc = gid.y;
+    if (l >= p.L || bc >= (p.B * p.C)) return;
+    uint c = bc % p.C;
+    float a = load_f32(alpha, c, p.a_dt);
+    float inv_a = 1.0f / (a + 1e-9f);
+    uint64_t idx = uint64_t(bc) * p.L + l;
+    float v = load_f32(x, idx, p.x_dt);
+    float s = sin(a * v);
+    store_f32(y, idx, p.y_dt, v + (s * s) * inv_a);
+}
+
+struct ConcatChunkParams {
+    uint64_t outer;
+    uint64_t chunk_bytes;
+    uint64_t out_outer_stride;
+    uint64_t dst_col_off;
+};
+
+kernel void kiri_concat_chunk(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant ConcatChunkParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint64_t total = p.outer * p.chunk_bytes;
+    if ((p.chunk_bytes & 3ul) == 0ul && (p.out_outer_stride & 3ul) == 0ul && (p.dst_col_off & 3ul) == 0ul) {
+        uint64_t cb4 = p.chunk_bytes >> 2u;
+        uint64_t total4 = p.outer * cb4;
+        if (uint64_t(gid) >= total4) return;
+        uint64_t o = uint64_t(gid) / cb4;
+        uint64_t col = uint64_t(gid) % cb4;
+        uint64_t dst_idx = o * (p.out_outer_stride >> 2u) + (p.dst_col_off >> 2u) + col;
+        ((device uint*)dst)[dst_idx] = ((device const uint*)src)[gid];
+    } else {
+        if (uint64_t(gid) >= total) return;
+        uint64_t o = uint64_t(gid) / p.chunk_bytes;
+        uint64_t col = uint64_t(gid) % p.chunk_bytes;
+        dst[o * p.out_outer_stride + p.dst_col_off + col] = src[gid];
+    }
+}
+
+struct PadParams {
+    uint64_t n;
+    uint ndim, pad_mode, elem_sz, out_dt;
+    float pad_fval;
+    uint pad0;
+    long pad_ival;
+    long in_shape[8];
+    long in_strides[8];
+    long out_strides[8];
+    long pad_before[8];
+};
+
+inline void store_pad_const(device uchar* ptr, uint64_t idx, uint dt, float fval, long ival) {
+    if (dt == 0u) ((device float*)ptr)[idx] = fval;
+    else if (dt == 1u) ((device half*)ptr)[idx] = half(fval);
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+    else if (dt == 2u) ((device bfloat*)ptr)[idx] = bfloat(fval);
+#endif
+    else if (dt == 3u) ((device char*)ptr)[idx] = char(ival);
+    else if (dt == 4u) ptr[idx] = uchar(ival);
+    else if (dt == 5u) ((device int*)ptr)[idx] = int(ival);
+    else ((device long*)ptr)[idx] = ival;
+}
+
+kernel void kiri_pad(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant PadParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint64_t idx = uint64_t(gid);
+    if (idx >= p.n) return;
+    long rem = long(idx);
+    long src_off = 0;
+    bool fill_const = false;
+    for (uint d = 0u; d < p.ndim; ++d) {
+        long ost = p.out_strides[d];
+        long c = rem / ost;
+        rem %= ost;
+        long sc = c - p.pad_before[d];
+        long ind = p.in_shape[d];
+        if (sc >= 0 && sc < ind) {
+            src_off += sc * p.in_strides[d];
+        } else if (p.pad_mode == 0u) {
+            fill_const = true;
+            break;
+        } else {
+            int mapped = conv_pad_idx(int(sc), int(ind), p.pad_mode);
+            src_off += long(mapped) * p.in_strides[d];
+        }
+    }
+    if (fill_const) {
+        store_pad_const(dst, idx, p.out_dt, p.pad_fval, p.pad_ival);
+    } else if (p.elem_sz == 4u) {
+        ((device uint*)dst)[idx] = ((device const uint*)src)[uint64_t(src_off)];
+    } else if (p.elem_sz == 2u) {
+        ((device ushort*)dst)[idx] = ((device const ushort*)src)[uint64_t(src_off)];
+    } else if (p.elem_sz == 8u) {
+        ((device ulong*)dst)[idx] = ((device const ulong*)src)[uint64_t(src_off)];
+    } else {
+        dst[idx] = src[uint64_t(src_off)];
+    }
+}
+
+kernel void kiri_copy_cast(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant uint64_t& n [[buffer(2)]],
+    constant uint& s_dt [[buffer(3)]],
+    constant uint& d_dt [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint64_t idx = uint64_t(gid);
+    if (idx >= n) return;
+    if (d_dt == 5u || d_dt == 6u) {
+        long iv = (s_dt == 6u) ? ((device const long*)src)[idx]
+                : (s_dt == 5u) ? long(((device const int*)src)[idx])
+                : long(load_f32(src, idx, s_dt));
+        if (d_dt == 5u) ((device int*)dst)[idx] = int(iv);
+        else ((device long*)dst)[idx] = iv;
+    } else {
+        store_f32(dst, idx, d_dt, load_f32(src, idx, s_dt));
+    }
 }
 )METAL";
 

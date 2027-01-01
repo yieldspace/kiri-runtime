@@ -61,6 +61,38 @@ struct E8Params {
     uint32_t x_dt, s_dt, b_dt, out_dt, res_dt;
     uint32_t has_bias, fused_act, fused_res;
     float res_alpha;
+    uint32_t sr_dt, has_scale_row;
+};
+
+struct E8EmbedParams {
+    uint32_t M, V, D, B_blk;
+    uint32_t k_level, g_blk, n_g, row_bytes;
+    uint32_t idx_dt, s_dt, sr_dt, out_dt;
+    uint32_t has_scale_row;
+};
+
+struct Snake1dParams {
+    uint32_t B, C, L;
+    uint32_t x_dt, a_dt, y_dt;
+};
+
+struct ConcatChunkParams {
+    uint64_t outer;
+    uint64_t chunk_bytes;
+    uint64_t out_outer_stride;
+    uint64_t dst_col_off;
+};
+
+struct PadParams {
+    uint64_t n;
+    uint32_t ndim, pad_mode, elem_sz, out_dt;
+    float pad_fval;
+    uint32_t pad0;
+    int64_t pad_ival;
+    int64_t in_shape[8];
+    int64_t in_strides[8];
+    int64_t out_strides[8];
+    int64_t pad_before[8];
 };
 
 struct EmbedParams {
@@ -202,6 +234,11 @@ struct MetalContext {
     id<MTLComputePipelineState> pso_sdpa_splitkv = nil;
     id<MTLComputePipelineState> pso_conv1d = nil;
     id<MTLComputePipelineState> pso_matmul = nil;
+    id<MTLComputePipelineState> pso_e8_embedding = nil;
+    id<MTLComputePipelineState> pso_snake1d = nil;
+    id<MTLComputePipelineState> pso_concat_chunk = nil;
+    id<MTLComputePipelineState> pso_pad = nil;
+    id<MTLComputePipelineState> pso_copy_cast = nil;
 
     id<MTLBuffer> e8_lut[7] = {nil, nil, nil, nil, nil, nil, nil};
 
@@ -286,6 +323,11 @@ struct MetalContext {
                 pso_sdpa_splitkv      = make_pso("kiri_sdpa_splitkv");
                 pso_conv1d            = make_pso("kiri_conv1d");
                 pso_matmul            = make_pso("kiri_matmul");
+                pso_e8_embedding      = make_pso("kiri_e8_embedding");
+                pso_snake1d           = make_pso("kiri_snake1d");
+                pso_concat_chunk      = make_pso("kiri_concat_chunk");
+                pso_pad               = make_pso("kiri_pad");
+                pso_copy_cast         = make_pso("kiri_copy_cast");
 
                 if (!init_error.empty()) return;
 
@@ -343,6 +385,7 @@ struct BufRef {
 
 struct MetalOpBinding {
     BufRef w[8];
+    BufRef w_scale_row;
     BufRef rope_inv_freq;
     bool gpu_supported = false;
 };
@@ -511,6 +554,7 @@ public:
             b.w[5] = resolve_weight(op.w5);
             b.w[6] = resolve_weight(op.w6);
             b.w[7] = resolve_weight(op.w7);
+            b.w_scale_row = resolve_weight(op.w_scale_row);
             if (op.rope_table_idx >= 0 && static_cast<size_t>(op.rope_table_idx) < rope_extra_off.size()) {
                 b.rope_inv_freq = {nil, rope_extra_off[static_cast<size_t>(op.rope_table_idx)]};
             }
@@ -521,10 +565,10 @@ public:
                 const auto& v = sess.graph.tensors[op.in_tensor_idx[2]].max_shape;
                 b.gpu_supported = b.gpu_supported && q.back() <= 256 && v.back() <= 256;
             }
-            if (op.kind == OpKind::E8Linear && b.gpu_supported) {
-                if (!ctx.ensure_e8_lut(op.k_level)) {
+            if ((op.kind == OpKind::E8Linear || op.kind == OpKind::E8Embedding) && b.gpu_supported) {
+                if (op.k_level <= 4 && !ctx.ensure_e8_lut(op.k_level)) {
                     b.gpu_supported = false;
-                } else if (op.w2 != nullptr && !op.flag0) {
+                } else if (op.kind == OpKind::E8Linear && op.w2 != nullptr && !op.flag0) {
                     const size_t need = size_t(sess.graph.tensors[op.in_tensor_idx[0]].numel()) *
                                         dtype_nbytes(op.in_dtypes[0]);
                     if (need > max_fwht_scratch) max_fwht_scratch = need;
@@ -548,6 +592,7 @@ public:
             for (int k = 0; k < 8; ++k) {
                 if (bindings_[i].w[k].buf == nil) bindings_[i].w[k].buf = extra_buf_;
             }
+            if (bindings_[i].w_scale_row.buf == nil) bindings_[i].w_scale_row.buf = extra_buf_;
             if (sess.ops[i].rope_table_idx >= 0 && bindings_[i].rope_inv_freq.buf == nil) {
                 bindings_[i].rope_inv_freq.buf = extra_buf_;
             }
@@ -667,10 +712,28 @@ private:
             case OpKind::Linear:
                 return op.w0 && is_gpu_float(op.w0->dtype) && is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
             case OpKind::E8Linear:
-                return op.w0 && op.w1 && (op.k_level >= 2 && op.k_level <= 4) &&
+                return op.w0 && op.w1 && (op.k_level >= 2 && op.k_level <= 6) &&
                        op.w3 == nullptr && op.w5 == nullptr &&
+                       (op.w1->dtype != KIRI_DTYPE_U8 || op.w_scale_row != nullptr) &&
                        (op.w2 == nullptr || op.flag0 || op.block_size <= 1024) &&
                        is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
+            case OpKind::E8Embedding:
+                return op.w0 && op.w1 && (op.k_level >= 2 && op.k_level <= 6) &&
+                       (op.w1->dtype != KIRI_DTYPE_U8 || op.w3 != nullptr) &&
+                       (op.w2 == nullptr || (op.block_size <= 1024 && (op.K % op.block_size) == 0)) &&
+                       is_gpu_float(op.out_dtype) &&
+                       (op.in_dtypes[0] == KIRI_DTYPE_I64 || op.in_dtypes[0] == KIRI_DTYPE_I32);
+            case OpKind::Snake1d:
+                return op.w0 && is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.w0->dtype) && is_gpu_float(op.out_dtype);
+            case OpKind::Concat:
+                if (op.num_inputs < 1 || op.inner_size <= 0) return false;
+                for (int j = 0; j < op.num_inputs; ++j)
+                    if (op.in_dtypes[j] != op.out_dtype) return false;
+                return true;
+            case OpKind::Pad:
+                return op.ndim <= KIRI_MAX_RANK;
+            case OpKind::Constant:
+                return op.w0 != nullptr;
             case OpKind::SharedFwht:
                 return op.w0 && op.n_head == op.K && op.block_size <= 1024 &&
                        is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
@@ -929,7 +992,7 @@ private:
                     x_buf = scratch_buf_;
                     x_off = 0;
                 }
-                id<MTLBuffer> lut = ctx.ensure_e8_lut(op.k_level);
+                id<MTLBuffer> lut = (op.k_level <= 4) ? ctx.ensure_e8_lut(op.k_level) : ctx.dummy_buf;
                 E8Params p{};
                 p.M = static_cast<uint32_t>(op.M);
                 p.N = static_cast<uint32_t>(op.N);
@@ -948,6 +1011,8 @@ private:
                 p.fused_act = static_cast<uint32_t>(op.fused_act);
                 p.fused_res = op.fused_residual ? 1u : 0u;
                 p.res_alpha = op.fused_residual_alpha;
+                p.sr_dt = op.w_scale_row ? static_cast<uint32_t>(op.w_scale_row->dtype) : 0u;
+                p.has_scale_row = (op.w1->dtype == KIRI_DTYPE_U8 && op.w_scale_row) ? 1u : 0u;
 
                 [enc setBuffer:x_buf offset:x_off atIndex:0];
                 [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
@@ -956,7 +1021,8 @@ private:
                 [enc setBuffer:lut offset:0 atIndex:4];
                 [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:5];
                 [enc setBuffer:arena_buf_ offset:(op.fused_residual ? arena_off(sess, op.in_tensor_idx[1]) : 0) atIndex:6];
-                [enc setBytes:&p length:sizeof(p) atIndex:7];
+                [enc setBuffer:b.w_scale_row.buf offset:b.w_scale_row.offset atIndex:7];
+                [enc setBytes:&p length:sizeof(p) atIndex:8];
 
                 if (p.M == 1u && (p.K & 7u) == 0u) {
                     [enc setComputePipelineState:ctx.pso_e8_gemv_m1];
@@ -1441,6 +1507,146 @@ private:
                 const NSUInteger gx = (p.N + 15u) / 16u;
                 const NSUInteger gy = (p.M + 7u) / 8u;
                 [enc dispatchThreadgroups:MTLSizeMake(gx, gy, p.batch_count) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+                return KIRI_OK;
+            }
+
+            case OpKind::E8Embedding: {
+                id<MTLBuffer> lut = (op.k_level <= 4) ? ctx.ensure_e8_lut(op.k_level) : ctx.dummy_buf;
+                E8EmbedParams p{};
+                p.M = static_cast<uint32_t>(op.M);
+                p.V = static_cast<uint32_t>(op.N);
+                p.D = static_cast<uint32_t>(op.K);
+                p.B_blk = static_cast<uint32_t>((op.K + 7) / 8);
+                p.k_level = static_cast<uint32_t>(op.k_level);
+                p.g_blk = static_cast<uint32_t>((op.group_blocks <= 0) ? p.B_blk : static_cast<uint32_t>(op.group_blocks));
+                p.n_g = (p.B_blk + p.g_blk - 1u) / p.g_blk;
+                p.row_bytes = static_cast<uint32_t>((p.B_blk * 4u * p.k_level + 7u) / 8u);
+                p.idx_dt = static_cast<uint32_t>(op.in_dtypes[0]);
+                p.s_dt = static_cast<uint32_t>(op.w1->dtype);
+                p.sr_dt = op.w3 ? static_cast<uint32_t>(op.w3->dtype) : 0u;
+                p.out_dt = static_cast<uint32_t>(op.out_dtype);
+                p.has_scale_row = (op.w1->dtype == KIRI_DTYPE_U8 && op.w3) ? 1u : 0u;
+                const size_t out_off = arena_off(sess, op.out_tensor_idx);
+                [enc setComputePipelineState:ctx.pso_e8_embedding];
+                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[0]) atIndex:0];
+                [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
+                [enc setBuffer:b.w[1].buf offset:b.w[1].offset atIndex:2];
+                [enc setBuffer:b.w[3].buf offset:b.w[3].offset atIndex:3];
+                [enc setBuffer:lut offset:0 atIndex:4];
+                [enc setBuffer:arena_buf_ offset:out_off atIndex:5];
+                [enc setBytes:&p length:sizeof(p) atIndex:6];
+                const NSUInteger gx = (p.B_blk + 31u) / 32u;
+                [enc dispatchThreadgroups:MTLSizeMake(gx, p.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                if (op.w2 != nullptr) {
+                    uint32_t M = p.M, K = p.D;
+                    uint32_t blk = static_cast<uint32_t>(op.block_size > 0 ? op.block_size : op.K);
+                    uint32_t dt = p.out_dt, has_s = 1u, inv = 1u;
+                    [enc setComputePipelineState:ctx.pso_shared_fwht];
+                    [enc setBuffer:arena_buf_ offset:out_off atIndex:0];
+                    [enc setBuffer:b.w[2].buf offset:b.w[2].offset atIndex:1];
+                    [enc setBuffer:arena_buf_ offset:out_off atIndex:2];
+                    [enc setBytes:&M length:4 atIndex:3];
+                    [enc setBytes:&K length:4 atIndex:4];
+                    [enc setBytes:&blk length:4 atIndex:5];
+                    [enc setBytes:&dt length:4 atIndex:6];
+                    [enc setBytes:&dt length:4 atIndex:7];
+                    [enc setBytes:&has_s length:4 atIndex:8];
+                    [enc setBytes:&inv length:4 atIndex:9];
+                    const NSUInteger n_tg = static_cast<NSUInteger>(M * (K / blk));
+                    const NSUInteger tg_sz = (blk < 256u) ? blk : 256u;
+                    [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_sz, 1, 1)];
+                }
+                return KIRI_OK;
+            }
+
+            case OpKind::Snake1d: {
+                const auto& sh = sess.runtime_shapes[op.in_tensor_idx[0]];
+                Snake1dParams p{};
+                p.B = static_cast<uint32_t>(sh.dims[0]);
+                p.C = static_cast<uint32_t>(sh.dims[1]);
+                p.L = static_cast<uint32_t>(sh.dims[2]);
+                p.x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
+                p.a_dt = static_cast<uint32_t>(op.w0->dtype);
+                p.y_dt = static_cast<uint32_t>(op.out_dtype);
+                [enc setComputePipelineState:ctx.pso_snake1d];
+                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[0]) atIndex:0];
+                [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
+                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:2];
+                [enc setBytes:&p length:sizeof(p) atIndex:3];
+                const NSUInteger gx = (p.L + 127u) / 128u;
+                [enc dispatchThreadgroups:MTLSizeMake(gx, p.B * p.C, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                return KIRI_OK;
+            }
+
+            case OpKind::Concat: {
+                const uint64_t elem_sz = dtype_nbytes(op.out_dtype);
+                const uint64_t inner_bytes = static_cast<uint64_t>(op.inner_size) * elem_sz;
+                const uint64_t out_outer_stride = static_cast<uint64_t>(op.out_axis_dim) * inner_bytes;
+                const size_t dst_base = arena_off(sess, op.out_tensor_idx);
+                uint64_t dst_col = 0;
+                for (int i = 0; i < op.num_inputs; ++i) {
+                    const uint64_t chunk_bytes = static_cast<uint64_t>(op.concat_dims[i]) * inner_bytes;
+                    if (chunk_bytes == 0 || op.outer_size <= 0) { dst_col += chunk_bytes; continue; }
+                    ConcatChunkParams p{};
+                    p.outer = static_cast<uint64_t>(op.outer_size);
+                    p.chunk_bytes = chunk_bytes;
+                    p.out_outer_stride = out_outer_stride;
+                    p.dst_col_off = dst_col;
+                    [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[i]) atIndex:0];
+                    [enc setBuffer:arena_buf_ offset:dst_base atIndex:1];
+                    [enc setBytes:&p length:sizeof(p) atIndex:2];
+                    uint64_t work = p.outer * p.chunk_bytes;
+                    if ((p.chunk_bytes & 3ul) == 0ul && (p.out_outer_stride & 3ul) == 0ul && (p.dst_col_off & 3ul) == 0ul) {
+                        work >>= 2u;
+                    }
+                    dispatch_1d(enc, ctx.pso_concat_chunk, work, 256);
+                    dst_col += chunk_bytes;
+                }
+                return KIRI_OK;
+            }
+
+            case OpKind::Pad: {
+                if (op.out_numel == 0) return KIRI_OK;
+                PadParams p{};
+                p.n = static_cast<uint64_t>(op.out_numel);
+                p.ndim = static_cast<uint32_t>(op.ndim);
+                p.pad_mode = static_cast<uint32_t>(op.pad_mode);
+                p.elem_sz = static_cast<uint32_t>(dtype_nbytes(op.out_dtype));
+                p.out_dt = static_cast<uint32_t>(op.out_dtype);
+                p.pad_fval = op.f0;
+                p.pad_ival = op.pad_int_value;
+                for (int d = 0; d < op.ndim; ++d) {
+                    p.in_shape[d] = op.shape[d];
+                    p.in_strides[d] = op.strides_a[d];
+                    p.out_strides[d] = op.out_strides[d];
+                    p.pad_before[d] = op.pad_before[d];
+                }
+                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[0]) atIndex:0];
+                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:1];
+                [enc setBytes:&p length:sizeof(p) atIndex:2];
+                dispatch_1d(enc, ctx.pso_pad, p.n, 256);
+                return KIRI_OK;
+            }
+
+            case OpKind::Constant: {
+                if (op.out_numel == 0) return KIRI_OK;
+                if (op.w0->dtype == op.out_dtype) {
+                    uint64_t nb = static_cast<uint64_t>(op.out_numel) * dtype_nbytes(op.out_dtype);
+                    [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:0];
+                    [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:1];
+                    [enc setBytes:&nb length:sizeof(nb) atIndex:2];
+                    dispatch_1d(enc, ctx.pso_copy_bytes, (nb + 3ul) >> 2u, 256);
+                } else {
+                    uint64_t n = static_cast<uint64_t>(op.out_numel);
+                    uint32_t s_dt = static_cast<uint32_t>(op.w0->dtype);
+                    uint32_t d_dt = static_cast<uint32_t>(op.out_dtype);
+                    [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:0];
+                    [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:1];
+                    [enc setBytes:&n length:sizeof(n) atIndex:2];
+                    [enc setBytes:&s_dt length:4 atIndex:3];
+                    [enc setBytes:&d_dt length:4 atIndex:4];
+                    dispatch_1d(enc, ctx.pso_copy_cast, n, 256);
+                }
                 return KIRI_OK;
             }
 

@@ -112,6 +112,7 @@ struct DeviceScope {
 
 struct CudaOpBinding {
     uint8_t* w[8] = {};
+    uint8_t* w_scale_row = nullptr;
     float* rope_inv_freq = nullptr;
     bool gpu_supported = false;
     bool packed_w4 = false;
@@ -286,6 +287,7 @@ public:
 
         // Collect offsets & track GPU support / scratch requirements
         std::vector<size_t> w_offs(sess.ops.size() * 8, SIZE_MAX);
+        std::vector<size_t> sr_offs(sess.ops.size(), SIZE_MAX);
         size_t max_splitk_floats = 0;
         size_t max_fwht_scratch = 0;
         std::unordered_map<size_t, size_t> invariant_inputs;
@@ -375,6 +377,7 @@ public:
                     w_offs[i * 8 + k] = stage_weight(tvs[k], l2_cand && k == 0);
                 }
             }
+            sr_offs[i] = stage_weight(op.w_scale_row, false);
             if (op.kind == OpKind::W4Linear || op.kind == OpKind::W8Linear) {
                 if (op.kind == OpKind::W4Linear && op.horiz_count == 2)
                     max_splitk_floats = std::max(max_splitk_floats, size_t(op.horiz_N[0]));
@@ -510,6 +513,7 @@ public:
                 const size_t off = w_offs[i * 8 + k];
                 bindings_[i].w[k] = (off != SIZE_MAX && d_weights_) ? (d_weights_ + off) : d_dummy_;
             }
+            bindings_[i].w_scale_row = (sr_offs[i] != SIZE_MAX && d_weights_) ? (d_weights_ + sr_offs[i]) : d_dummy_;
             bindings_[i].packed_w4 = sess.ops[i].w0 && pack_w4.count(sess.ops[i].w0->ptr);
             const auto& op = sess.ops[i];
             for (int h = 1; h < op.horiz_count; ++h) {
@@ -1024,6 +1028,7 @@ private:
             case OpKind::E8Linear:
                 return op.w0 && op.w1 && (op.k_level >= 2 && op.k_level <= 6) &&
                        op.w3 == nullptr && op.w5 == nullptr &&
+                       (op.w1->dtype != KIRI_DTYPE_U8 || op.w_scale_row != nullptr) &&
                        (op.w2 == nullptr || op.flag0 || op.block_size <= 1024) &&
                        is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
             case OpKind::SharedFwht:
@@ -2191,6 +2196,8 @@ private:
                 p.res_dt = op.fused_residual ? static_cast<uint32_t>(op.in_dtypes[1]) : 0u;
                 p.has_bias = op.w7 ? 1u : 0u; p.fused_act = static_cast<uint32_t>(op.fused_act);
                 p.fused_res = op.fused_residual ? 1u : 0u; p.res_alpha = op.fused_residual_alpha;
+                p.sr_dt = op.w_scale_row ? static_cast<uint32_t>(op.w_scale_row->dtype) : 0u;
+                p.has_scale_row = (!embedding && op.w1->dtype == KIRI_DTYPE_U8 && op.w_scale_row) ? 1u : 0u;
                 uint8_t* y = d_ptr(sess, op.out_tensor_idx);
                 uint8_t* res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : d_dummy_;
                 if (embedding) {
@@ -2204,7 +2211,7 @@ private:
                                     KIRI_DTYPE_F32, op.out_dtype, true);
                     }
                 } else if (p.M == 1u) {
-                    kiri_cuda_e8_gemv_m1<<<(p.N + 3u) / 4u, 128, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, p);
+                    kiri_cuda_e8_gemv_m1<<<(p.N + 3u) / 4u, 128, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, b.w_scale_row, p);
                 } else if ((tf32_ || (mma_ && p.x_dt == KIRI_DTYPE_F16)) &&
                            (p.k_level == 3 || p.k_level == 4) && p.g_blk == 16 &&
                            p.K % 128 == 0 && p.n_g >= 4) {
@@ -2215,7 +2222,7 @@ private:
                             if (!p.fused_res) overlap_immutable_reads();
                             auto dispatch = [&](auto half) {
                                 kiri_cuda_e8_mma<decltype(bits)::value,warps,decltype(half)::value>
-                                    <<<grid, warps * 32, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, p);
+                                    <<<grid, warps * 32, 0, stream_>>>(x, b.w[0], b.w[1], b.w[7], lut, y, res, b.w_scale_row, p);
                             };
                             if (p.x_dt == KIRI_DTYPE_F32) dispatch(std::false_type{});
                             else dispatch(std::true_type{});
@@ -2232,7 +2239,7 @@ private:
                         constexpr unsigned block = decltype(width)::value;
                         const dim3 grid((p.N + block - 1) / block, (p.M + block - 1) / block);
                         kiri_cuda_e8_gemm_f32<block><<<grid, 128, 0, stream_>>>(
-                            x, b.w[0], b.w[1], b.w[7], lut, y, res, p);
+                            x, b.w[0], b.w[1], b.w[7], lut, y, res, b.w_scale_row, p);
                     };
                     // Reuse each code over more rows once there are enough
                     // output tiles to keep all SMs busy.

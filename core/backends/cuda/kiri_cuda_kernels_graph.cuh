@@ -47,6 +47,7 @@ struct E8Params {
     uint32_t x_dt, s_dt, b_dt, out_dt, res_dt;
     uint32_t has_bias, fused_act, fused_res;
     float res_alpha;
+    uint32_t sr_dt, has_scale_row;
 };
 
 struct EmbedParams {
@@ -1556,6 +1557,16 @@ __device__ __forceinline__ float e8_dot(const uint8_t* x, uint64_t base, unsigne
          + hi.x * b.x + hi.y * b.y + hi.z * b.z + hi.w * b.w;
 }
 
+__device__ __forceinline__ float load_e8_scale_d(
+    const uint8_t* scales, uint64_t idx, uint32_t s_dt,
+    const uint8_t* scale_row, uint64_t row, uint32_t sr_dt, uint32_t has_scale_row
+) {
+    if (has_scale_row != 0u && s_dt == 4u) {
+        return load_scale_clamped_d(scale_row, row, sr_dt) * (float(scales[idx]) * (1.0f / 255.0f));
+    }
+    return load_scale_clamped_d(scales, idx, s_dt);
+}
+
 __global__ void kiri_cuda_e8_gemv_m1(
     const uint8_t* __restrict__ x,
     const uint8_t* __restrict__ codes,
@@ -1564,6 +1575,7 @@ __global__ void kiri_cuda_e8_gemv_m1(
     const uint32_t* __restrict__ lut,
     uint8_t* y,
     const uint8_t* __restrict__ res_ptr,
+    const uint8_t* __restrict__ scale_row,
     E8Params p
 ) {
     const uint32_t n = blockIdx.x * 4u + (threadIdx.x >> 5);
@@ -1574,7 +1586,7 @@ __global__ void kiri_cuda_e8_gemv_m1(
     for (uint32_t b = lane; b < p.B_blk; b += 32u) {
         uint32_t code = unpack_e8_code_d(row_ptr, b, p.k_level);
         uint32_t gi = b / p.g_blk;
-        float sc = load_scale_clamped_d(scales, uint64_t(n) * p.n_g + gi, p.s_dt);
+        float sc = load_e8_scale_d(scales, uint64_t(n) * p.n_g + gi, p.s_dt, scale_row, n, p.sr_dt, p.has_scale_row);
         float4 lo, hi;
         load_e8_code(lut, code, p.k_level, lo, hi);
         uint32_t k = b * 8u;
@@ -1665,7 +1677,7 @@ __global__ void kiri_cuda_dense_gemm_f32(
 template<int Level, int Warps, bool Half>
 __global__ void kiri_cuda_e8_mma(
     const uint8_t* x, const uint8_t* codes, const uint8_t* scales, const uint8_t* bias,
-    const uint32_t* lut, uint8_t* y, const uint8_t* res, E8Params p
+    const uint32_t* lut, uint8_t* y, const uint8_t* res, const uint8_t* scale_row, E8Params p
 ) {
     const unsigned warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned row = lane / 4, col = lane % 4;
@@ -1674,7 +1686,7 @@ __global__ void kiri_cuda_e8_mma(
     const uint8_t* rp = codes + size_t(source) * p.row_bytes;
     float4 result{};
     for (unsigned group = warp; group < p.n_g; group += Warps) {
-        const float sc = load_scale_clamped_d(scales, size_t(source) * p.n_g + group, p.s_dt);
+        const float sc = load_e8_scale_d(scales, size_t(source) * p.n_g + group, p.s_dt, scale_row, source, p.sr_dt, p.has_scale_row);
         // Four adjacent lanes cover one 16-code quantization group.
         // Read each code and look it up once, then share its coordinates.
         const auto* words = reinterpret_cast<const uint16_t*>(rp) + (group * 4 + col) * Level;
@@ -1767,6 +1779,7 @@ __global__ void kiri_cuda_e8_gemm_f32(
     const uint32_t* __restrict__ lut,
     uint8_t* y,
     const uint8_t* __restrict__ res_ptr,
+    const uint8_t* __restrict__ scale_row,
     E8Params p
 ) {
     // One code and eight input values per lane. Pad rows so the
@@ -1803,7 +1816,7 @@ __global__ void kiri_cuda_e8_gemm_f32(
             const auto* rp = codes + size_t(n0 + row) * p.row_bytes;
             const unsigned code = unpack_e8_code_d(rp, block, p.k_level);
             load_e8_code(lut, code, p.k_level, w0, w1);
-            sc = load_scale_clamped_d(scales, size_t(n0 + row) * p.n_g + block / p.g_blk, p.s_dt);
+            sc = load_e8_scale_d(scales, size_t(n0 + row) * p.n_g + block / p.g_blk, p.s_dt, scale_row, n0 + row, p.sr_dt, p.has_scale_row);
         }
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
