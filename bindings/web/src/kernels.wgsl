@@ -2251,12 +2251,25 @@ fn trellis_window(start: u32, bit: u32, L: u32) -> u32 {
     return w & ((1u << L) - 1u);
 }
 
+// SwiftShader may truncate quantizeToF16. Packing both scales together
+// gives the same conversion as storing an FP16 pair.
+fn trellis_round(v: vec2<f32>) -> vec2<f32> {
+    let normal = unpack2x16float(pack2x16float(v));
+    // Half subnormals have a fixed spacing of 2^-24. Some drivers
+    // flush the smallest results of pack2x16float to zero.
+    return select(normal, round(v * 0x1p24) * 0x1p-24, abs(v) < vec2<f32>(0x1p-14));
+}
+
 fn trellis_load_scale(row: u32, grp: u32, n_groups: u32, s_dt: u32, sr_dt: u32, has_scale_row: u32) -> f32 {
     let idx = row * n_groups + grp;
     if (has_scale_row != 0u) {
         let rs = ld_d_scalar(row, sr_dt);
-        let q = f32(u8_from_word(buf_c[idx >> 2u], idx));
-        return quantizeToF16(rs * (q / 255.0));
+        let q = u8_from_word(buf_c[idx >> 2u], idx);
+        // q / 255 repeats the byte in binary. Round the 32-bit prefix
+        // upward for interior values before converting to f32. This avoids
+        // reciprocal approximation at FP16 rounding boundaries.
+        let fraction = f32(q * 0x01010101u + u32(q > 0u && q < 255u)) * 0x1p-32;
+        return rs * fraction;
     }
     return ld_c_scalar(idx, s_dt);
 }
@@ -2325,10 +2338,12 @@ fn trellis_linear(
                 a = fma(x, vec4<f32>(v.x), a);
                 b = fma(x, vec4<f32>(v.y), b);
             }
-            even = fma(a, vec4<f32>(trellis_load_scale(row, g, n_groups, s_dt, sr_dt, has_scale_row)), even);
-            if (row + 1u < r1) {
-                odd = fma(b, vec4<f32>(trellis_load_scale(row + 1u, g, n_groups, s_dt, sr_dt, has_scale_row)), odd);
-            }
+            var s = vec2<f32>(
+                trellis_load_scale(row, g, n_groups, s_dt, sr_dt, has_scale_row),
+                trellis_load_scale(min(row + 1u, r1 - 1u), g, n_groups, s_dt, sr_dt, has_scale_row));
+            if (has_scale_row != 0u) { s = trellis_round(s); }
+            even = fma(a, vec4<f32>(s.x), even);
+            odd = fma(b, vec4<f32>(s.y), odd);
         }
     }
     wg_tA[tid] = even;
@@ -2365,7 +2380,7 @@ fn trellis_csr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
     let y = m * P.n + P.p1 + r;
     var sum = buf_out[y];
     // Match the stored dense result once, then retain FP32 across CSR pages.
-    if ((P.p0 & 4u) != 0u && begin == row_start) { sum = quantizeToF16(sum); }
+    if ((P.p0 & 4u) != 0u && begin == row_start) { sum = trellis_round(vec2<f32>(sum)).x; }
     for (var j = begin - P.p3; j < end - P.p3; j++) {
         var k: u32;
         if ((P.p0 & 2u) != 0u) {
