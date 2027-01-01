@@ -498,6 +498,27 @@ kernel void kiri_w8_gemv_mn(
     device const char* row = qw + uint64_t(n) * p.K;
     const uint gs = (p.group_size > 0u) ? p.group_size : p.K;
     const uint M = p.M;
+    // For short symmetric projections a quad can consume a row. Keep the
+    // four FP32 partial sums independent, as in the NEON panel kernel, and
+    // apply the common scale once after the pairwise reduction.
+    if (p.sym && p.n_g == 1u && p.x_dt == 0u && M >= 4u && p.K <= 128u && (p.K & 3u) == 0u) {
+        const uint m = lane >> 2u;
+        const uint col = lane & 3u;
+        float v = 0.0f;
+        if (m < M) {
+            device const float* input = (device const float*)x + m * p.K;
+            for (uint k = col; k < p.K; k += 4u) v = fma(float(row[k]), input[k], v);
+        }
+        v += simd_shuffle_xor(v, ushort(1));
+        v += simd_shuffle_xor(v, ushort(2));
+        if (col == 0u && m < M) {
+            float scale = load_scale_clamped(scales, n, p.s_dt);
+            float bv = p.has_bias ? load_f32(bias, n, p.b_dt) : 0.0f;
+            write_linear_out(y0, y1, y2, res_ptr, m, n, p.N0, p.N1, p.N, p.out_dt, p.res_dt,
+                             p.fused_act, p.fused_res, p.res_alpha, fma(v, scale, bv));
+        }
+        return;
+    }
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint gi = 0u; gi < p.n_g; ++gi) {
         uint c0 = gi * gs;
