@@ -164,7 +164,7 @@ def _build_and_load() -> Optional[ctypes.CDLL]:
                 _LOAD_ERROR = f"Failed to load prebuilt {prebuilt}: {exc}"
 
         # 2. Fall back to JIT-compiling core/kiri_cpu_kernels.cpp
-        hash_inputs = [_COMMON_HDR, _RUNTIME_HDR, _SRC_PATH]
+        hash_inputs = [_COMMON_HDR, _RUNTIME_HDR, _CORE_DIR / "kiri_e8_decode.hpp", _SRC_PATH]
         if not all(p.is_file() for p in hash_inputs):
             _LOAD_ERROR = f"Missing C++ core sources in {_CORE_DIR}"
             return None

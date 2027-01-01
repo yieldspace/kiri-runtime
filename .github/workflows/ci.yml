@@ -104,7 +104,7 @@ jobs:
           #[test]
           fn standalone_sys_abi_works() {
               unsafe {
-                  assert_eq!(kiri_runtime_sys::kiri_runtime_abi_version(), 1);
+                  assert_eq!(kiri_runtime_sys::kiri_runtime_abi_version(), kiri_runtime_sys::KIRI_RUNTIME_ABI_VERSION);
                   kiri_runtime_sys::kiri_cpu_init();
                   assert!(kiri_runtime_sys::kiri_cpu_num_threads() >= 1);
               }

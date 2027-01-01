@@ -51,6 +51,8 @@ _SDIST_CORE_FILES: Tuple[str, ...] = (
     "include/kiri_runtime.h",
     "core/kiri_common.hpp",
     "core/kiri_wasm_compat.hpp",
+    "core/kiri_e8_decode.hpp",
+    "core/kiri_wasm_simd.hpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
     "core/kiri_session_internal.hpp",
@@ -142,25 +144,7 @@ def _needs_rebuild(src_root: Path, out_lib: Path) -> bool:
     if not out_lib.is_file():
         return True
     lib_mtime = out_lib.stat().st_mtime
-    watched = [
-        src_root / "CMakeLists.txt",
-        src_root / "include" / "kiri_runtime.h",
-        src_root / "core" / "kiri_common.hpp",
-        src_root / "core" / "kiri_wasm_compat.hpp",
-        src_root / "core" / "kiri_safetensors.hpp",
-        src_root / "core" / "kiri_graph_ir.hpp",
-        src_root / "core" / "kiri_session_internal.hpp",
-        src_root / "core" / "hal" / "kiri_device.hpp",
-        src_root / "core" / "graph" / "kiri_runtime_fusion.hpp",
-        src_root / "core" / "kiri_cpu_kernels.cpp",
-        src_root / "core" / "kiri_graph_executor.cpp",
-        src_root / "core" / "backends" / "metal" / "kiri_metal_backend.hpp",
-        src_root / "core" / "backends" / "metal" / "kiri_metal_kernels_src.hpp",
-        src_root / "core" / "backends" / "metal" / "kiri_metal_executor.mm",
-        src_root / "core" / "backends" / "cuda" / "kiri_cuda_backend.hpp",
-        src_root / "core" / "backends" / "cuda" / "kiri_cuda_kernels_graph.cuh",
-        src_root / "core" / "backends" / "cuda" / "kiri_cuda_executor.cu",
-    ]
+    watched = (src_root / rel for rel in _SDIST_CORE_FILES)
     for p in watched:
         if p.is_file() and p.stat().st_mtime > lib_mtime:
             return True
