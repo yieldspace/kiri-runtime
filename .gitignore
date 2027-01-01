@@ -23,6 +23,7 @@ bindings/rust/target/
 # Node / Web
 node_modules/
 *.tgz
+/bindings/web/dist/package/
 
 # Generated examples & staging
 examples/tiny_model/
