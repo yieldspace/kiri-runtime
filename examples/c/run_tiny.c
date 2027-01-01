@@ -10,8 +10,6 @@
 #include "kiri_runtime.h"
 
 #include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
 int main(int argc, char** argv) {
     const char* model_dir = (argc > 1 && argv[1][0] != '\0') ? argv[1] : "examples/tiny_model";
@@ -25,7 +23,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    KiriSession* sess = kiri_session_load(graph_path, weights_path);
+    KiriSession* sess = kiri_session_load(graph_path, weights_path, NULL);
     if (!sess) {
         fprintf(stderr, "error: failed to load model from '%s'\n", model_dir);
         return 1;
@@ -34,9 +32,9 @@ int main(int argc, char** argv) {
     const float input_data[4] = {0.5f, -0.25f, 1.0f, -0.75f};
     const int64_t input_shape[2] = {1, 4};
 
-    int rc = kiri_session_set_input_f32(sess, "x", input_data, input_shape, 2);
+    int rc = kiri_session_set_input(sess, "x", input_data, KIRI_DTYPE_F32, input_shape, 2);
     if (rc != KIRI_OK) {
-        fprintf(stderr, "error: kiri_session_set_input_f32 failed (%d): %s\n",
+        fprintf(stderr, "error: kiri_session_set_input failed (%d): %s\n",
                 rc, kiri_session_last_error(sess));
         kiri_session_free(sess);
         return 1;
@@ -50,17 +48,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const float* out_ptr = NULL;
+    const void* out_data = NULL;
     int64_t out_shape[KIRI_MAX_RANK] = {0};
     int out_ndim = 0;
-    rc = kiri_session_get_output_f32(sess, "y", &out_ptr, out_shape, &out_ndim);
-    if (rc != KIRI_OK || !out_ptr) {
-        fprintf(stderr, "error: kiri_session_get_output_f32 failed (%d): %s\n",
+    rc = kiri_session_get_output(sess, "y", KIRI_DTYPE_F32, &out_data, out_shape, &out_ndim);
+    if (rc != KIRI_OK || !out_data) {
+        fprintf(stderr, "error: kiri_session_get_output failed (%d): %s\n",
                 rc, kiri_session_last_error(sess));
         kiri_session_free(sess);
         return 1;
     }
 
+    const float* out_ptr = out_data;
     size_t numel = 1;
     for (int i = 0; i < out_ndim; ++i) {
         numel *= (size_t)out_shape[i];
@@ -72,9 +71,8 @@ int main(int argc, char** argv) {
     }
     printf("]\n");
 
-    KiriArenaStats stats;
-    memset(&stats, 0, sizeof(stats));
-    if (kiri_session_arena_stats(sess, &stats) == KIRI_OK) {
+    KiriSessionStats stats = {0};
+    if (kiri_session_stats(sess, &stats) == KIRI_OK) {
         printf("arena_bytes=%zu run_alloc_count=%llu\n",
                stats.arena_bytes, (unsigned long long)stats.run_alloc_count);
     }
