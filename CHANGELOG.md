@@ -5,6 +5,21 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2027-01-01
+
+### Added
+
+- **Metal `simdgroup_float8x8` Trellis GEMM (`kiri_trellis_gemm_mma`)**: Accelerated `trellis_linear` (`ih4`) for `M >= 16` (`(tile_n & 31) == 0`), cutting `4096×1024 M=64` latency on Apple M4 from `1.984 ms` to `1.372–1.428 ms` (~1.4× speedup) with `0.000e+00` Graph IR parity (`Test N.3` `M=16`).
+- **CUDA Warp-Level Split-K Tensor Core Trellis GEMM (`kiri_cuda_trellis_gemm_mma`)**: Replaced shared-memory `BM=16, BN=64, BK=16` with warp-level split-K `BM=16, BN=16, BK=16` (zero K-loop `__syncthreads()`, zero weight shared memory, `__shfl_sync` redistribution, `float4`/`uint2` vector loads, and `__byte_perm`/`__hsub2` unpack). On RTX 5090 (`M=64`), `1024×1024` dropped to **`0.103 ms`** (vs E8 `0.131 ms`, **0.79×**, `err=1.97e-06`) and `4096×1024` dropped to **`0.212 ms`** (vs E8 `0.238 ms`, **0.89×**, `err=2.15e-06`).
+
+### Changed
+
+- **CPU `kiri_cpu_kernels.cpp`**: Removed unused `#if KIRI_AVX2` `use_m1_q15` block and kept the faster direct FP32 `vfmaq_f32` path on ARM64 NEON.
+
+### Fixed
+
+- **`tests/test_c_api.cpp` (`Test N.3`)**: Passed explicit `KIRI_BACKEND_CPU` session options for `s_cpu` so CPU-vs-direct parity tests never accidentally select Metal/CUDA.
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
