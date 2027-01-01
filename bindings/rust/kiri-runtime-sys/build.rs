@@ -188,6 +188,9 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=dylib=c++");
+            if target_os == "macos" && target_arch == "aarch64" {
+                link_macos_compiler_rt();
+            }
         }
         "linux" | "android" => {
             if linux_openblas.found {
@@ -326,6 +329,23 @@ fn detect_linux_openblas() -> LinuxOpenBlas {
     }
 
     cfg
+}
+
+// Rust links with -nodefaultlibs, so Clang omits the SME ABI helpers
+// (__arm_tpidr2_save/restore). Preserve the dependency for downstream
+// binaries without copying all of compiler-rt into the sys crate.
+fn link_macos_compiler_rt() {
+    let Ok(output) = Command::new(find_cxx()).arg("-print-resource-dir").output() else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).join("lib/darwin");
+    if dir.join("libclang_rt.osx.a").is_file() {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
+    }
 }
 
 fn find_cxx() -> String {
