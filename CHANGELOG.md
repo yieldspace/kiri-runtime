@@ -5,6 +5,23 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2027-01-01
+
+### Added
+
+- **KIRI-Trellis v1 Multi-Backend Runtime (`trellis_linear`)**:
+  - Portable procedural codebook & bitstream decoder (`core/kiri_trellis_decode.hpp`) supporting `ih4` (0-byte inline ALU) and `gauss_inv` (Acklam Φ⁻¹), `L ∈ {10, 11, 12, 14}`, `k_bits ∈ {2..6}`, `tile_n`, `uint8_row`/`f16` scales, FWHT rotation, and CSR sparse outliers.
+  - Added `KIRI_DTYPE_U16 = 9` and C ABI entrypoints `kiri_cpu_trellis_dequant_rows`, `kiri_cpu_trellis_linear`, and `kiri_cpu_fwht_trellis_linear`.
+  - **CPU NEON/AVX2 Optimizations**: Contiguous column-major tile dequantization + `CblasNoTrans` SGEMM for `M >= 16` (**14.5× speedup** at `1024×1024 M=64` on Apple M4) and zero-heap register-resident `M=1` GEMV with compact `int8_t` LUT (**3.42× speedup** on ARM64 NEON, `0.038 ms` on Linux x86_64 AVX2).
+  - **Metal & CUDA Split-K K-Parallel Kernels**: Added `gemv_kpar` (`M <= 4`) and shared-memory `sx[8][64]` `gemm_kpar` (`M > 4`) across both Apple Silicon Metal (**1.75–2.28× faster**) and NVIDIA CUDA SM 120 (**up to 8.25× faster** on RTX 5090 `M=1` at `0.040 ms`, `0.000e+00` CPU vs GPU parity).
+  - Added WebGPU/WASM `trellis_linear` support and Python exporter/backend bindings.
+  - Added portable multi-backend benchmark `tools/bench_trellis_backends.py` and expanded `Test N` in `tests/test_c_api.cpp` (golden vectors + non-divisible shapes + CPU/Metal/CUDA Graph IR parity for `M=1/4/16`).
+
+### Fixed
+
+- **CUDA `kiri_cuda_executor.cu`**: Removed misplaced duplicate `case OpKind::TrellisLinear` inside `can_execute()`, switched `apply_act_dev` → `apply_act_d`, and fixed `__CUDA_ARCH__` guards inside `__host__ __device__` helpers in `kiri_trellis_decode.hpp`.
+- **Packaging & Vendoring**: Added `core/kiri_trellis_decode.hpp` to `scripts/sync_vendor.py`, Python `setup.py` / `cpu_backend.py`, and Rust `kiri-runtime-sys/build.rs`.
+
 ## [0.2.2] - 2027-01-01
 
 ### Added
