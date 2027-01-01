@@ -149,6 +149,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let out_archive = out_dir.join(archive_name);
 
+    let used_prebuilt = prebuilt_dir.is_some();
     let lib_dir = if let Some(dir) = prebuilt_dir {
         // Copy static archive into OUT_DIR so the linker strictly links the static archive
         // even when build/ also contains a shared library.
@@ -188,8 +189,11 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=dylib=c++");
-            if target_os == "macos" && target_arch == "aarch64" {
-                link_macos_compiler_rt();
+            if used_prebuilt && target_os == "macos" {
+                if let Some(rt_dir) = find_macos_clang_rt_dir(&find_cxx()) {
+                    println!("cargo:rustc-link-search=native={}", rt_dir.display());
+                    println!("cargo:rustc-link-lib=static=clang_rt.osx");
+                }
             }
         }
         "linux" | "android" => {
@@ -331,21 +335,24 @@ fn detect_linux_openblas() -> LinuxOpenBlas {
     cfg
 }
 
-// Rust links with -nodefaultlibs, so Clang omits the SME ABI helpers
-// (__arm_tpidr2_save/restore). Preserve the dependency for downstream
-// binaries without copying all of compiler-rt into the sys crate.
-fn link_macos_compiler_rt() {
-    let Ok(output) = Command::new(find_cxx()).arg("-print-resource-dir").output() else {
-        return;
-    };
-    if !output.status.success() {
-        return;
+fn find_macos_clang_rt_dir(cxx: &str) -> Option<PathBuf> {
+    for cand in [cxx, "clang", "/usr/bin/clang"] {
+        let Ok(out) = Command::new(cand).arg("-print-resource-dir").output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let res_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if res_dir.is_empty() {
+            continue;
+        }
+        let darwin_dir = PathBuf::from(res_dir).join("lib/darwin");
+        if darwin_dir.join("libclang_rt.osx.a").is_file() {
+            return Some(darwin_dir);
+        }
     }
-    let dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).join("lib/darwin");
-    if dir.join("libclang_rt.osx.a").is_file() {
-        println!("cargo:rustc-link-search=native={}", dir.display());
-        println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
-    }
+    None
 }
 
 fn find_cxx() -> String {
@@ -482,7 +489,11 @@ fn compile_static_lib_unix(
         cmd.args(cpu_flags);
         if target_os == "macos" || target_os == "ios" {
             cmd.arg("-DKIRI_USE_ACCELERATE=1")
-                .arg("-DACCELERATE_NEW_LAPACK=1");
+                .arg("-DACCELERATE_NEW_LAPACK=1")
+                // Disable SME streaming codegen for Rust static builds because rustc links
+                // with -nodefaultlibs and LLVM 21+ emits ___arm_sc_* helpers absent from
+                // libclang_rt.osx.a (Accelerate already provides AMX/SME BLAS-3 on macOS).
+                .arg("-DKIRI_DISABLE_ARM_SME=1");
             if use_metal {
                 cmd.arg("-DKIRI_WITH_METAL_EXECUTOR=1");
             }

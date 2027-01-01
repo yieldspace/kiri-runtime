@@ -88,7 +88,7 @@
 #endif
 #endif
 
-#if defined(__aarch64__) && !defined(__wasm__) && defined(__clang__) && __clang_major__ >= 19 && __has_include(<arm_sme.h>)
+#if !defined(KIRI_DISABLE_ARM_SME) && defined(__aarch64__) && !defined(__wasm__) && defined(__clang__) && __clang_major__ >= 19 && __has_include(<arm_sme.h>)
 #define KIRI_HAVE_ARM_SME 1
 #include <arm_sme.h>
 #else

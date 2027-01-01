@@ -10,12 +10,8 @@
 
 Please **do not** report security vulnerabilities through public GitHub issues.
 
-Instead, report vulnerabilities privately using either:
-
-1. **GitHub Security Advisories** (preferred): open a private advisory at
-   <https://github.com/yieldspace/kiri-runtime/security/advisories/new>.
-2. **Email**: send details to `security@yieldspace.ai` with the subject
-   `[SECURITY] kiri-runtime: <brief summary>`.
+Instead, please report vulnerabilities privately through **GitHub Security Advisories**:
+<https://github.com/yieldspace/kiri-runtime/security/advisories/new>.
 
 Please include:
 
