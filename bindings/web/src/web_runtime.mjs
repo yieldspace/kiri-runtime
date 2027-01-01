@@ -9,7 +9,7 @@
 import { KIRI_DT, KIRI_U_MODE, loadKiriWasm } from "./wasm_runtime.mjs";
 import { loadKiriWebGPU } from "./webgpu_runtime.mjs";
 
-import { f32ToF16Bits, f32ToBF16Bits } from "./graph_session.mjs";
+import { f32ToF16Bits, f32ToBF16Bits } from "./graph_common.mjs";
 
 export { KIRI_DT, KIRI_U_MODE };
 

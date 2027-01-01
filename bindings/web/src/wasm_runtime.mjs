@@ -87,32 +87,6 @@ function wrapOutput(bytes, dtype, rawOutput) {
   return bytes;
 }
 
-/**
- * Compute a fast 32-bit FNV-1a pre-filter hash over bytes.
- * @param {Uint8Array} u8
- * @returns {number}
- */
-function hashBytes(u8) {
-  let h = 0x811c9dc5;
-  const len = u8.byteLength;
-  const step = len > 16384 ? Math.floor(len / 4096) : 1;
-  for (let i = 0; i < len; i += step) {
-    h ^= u8[i];
-    h = Math.imul(h, 0x01000193);
-  }
-  if (len > 0) {
-    h ^= u8[len - 1];
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
-}
-
-/**
- * Exact byte-for-byte equality comparison.
- * @param {Uint8Array} a
- * @param {Uint8Array} b
- * @returns {boolean}
- */
 function validateFwht({ x, signs, M, strideIn, strideOut, nHead, blockSize, xDtype }) {
   if (![M, strideIn, strideOut, nHead, blockSize].every(n => Number.isInteger(n) && n >= 0 && n <= 0x7fffffff) ||
       ![KIRI_DT.F32, KIRI_DT.F16, KIRI_DT.BF16].includes(xDtype) ||
@@ -124,33 +98,19 @@ function validateFwht({ x, signs, M, strideIn, strideOut, nHead, blockSize, xDty
       toBytes(signs).byteLength < nHead)) throw new RangeError("Insufficient FWHT input or signs");
 }
 
+// Reject changed endpoints before comparing long shared prefixes.
 function bytesEqual(a, b) {
   const len = a.byteLength;
-  if (len !== b.byteLength) {
-    return false;
-  }
-  // Compare 32-bit words when aligned for speed.
-  if ((a.byteOffset & 3) === 0 && (b.byteOffset & 3) === 0) {
+  if (len !== b.byteLength || a[0] !== b[0] || a[len - 1] !== b[len - 1]) return false;
+  let i = 0;
+  if (((a.byteOffset | b.byteOffset) & 3) === 0) {
     const words = Math.floor(len / 4);
     const ua = new Uint32Array(a.buffer, a.byteOffset, words);
     const ub = new Uint32Array(b.buffer, b.byteOffset, words);
-    for (let i = 0; i < words; i++) {
-      if (ua[i] !== ub[i]) {
-        return false;
-      }
-    }
-    for (let i = words * 4; i < len; i++) {
-      if (a[i] !== b[i]) {
-        return false;
-      }
-    }
-    return true;
+    for (; i < words; i++) if (ua[i] !== ub[i]) return false;
+    i *= 4;
   }
-  for (let i = 0; i < len; i++) {
-    if (a[i] !== b[i]) {
-      return false;
-    }
-  }
+  for (; i < len; i++) if (a[i] !== b[i]) return false;
   return true;
 }
 
@@ -158,8 +118,8 @@ function bytesEqual(a, b) {
  * Bounded, scoped ring cache for shared FWHT-rotated activations across
  * sibling projections (e.g. Q/K/V or gate/up linear layers sharing `x`).
  *
- * Uses exact input-byte verification (with a hash pre-filter) and stores
- * detached snapshots so mutated caller buffers never produce stale hits.
+ * Check metadata first, then compare input bytes against detached snapshots
+ * so mutated caller buffers never produce stale hits.
  */
 export class SharedFwhtCache {
   /**
@@ -231,24 +191,20 @@ export class SharedFwhtCache {
    */
   get(meta, xBytes) {
     const scope = this._active();
-    const h = hashBytes(xBytes);
-    const bl = xBytes.byteLength;
     const entries = scope.entries;
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i];
       if (
-        e.hash === h &&
-        e.byteLength === bl &&
         e.M === meta.M &&
         e.K === meta.K &&
         e.strideOut === meta.strideOut &&
-        (meta.signs ? e.signs && bytesEqual(e.signs, meta.signs) : !e.signs) &&
         e.nHead === meta.nHead &&
         e.seed === meta.seed &&
         e.blockSize === meta.blockSize &&
         e.inverse === meta.inverse &&
         e.xDtype === meta.xDtype &&
         e.cacheKey === meta.cacheKey &&
+        (meta.signs ? e.signs && bytesEqual(e.signs, meta.signs) : !e.signs) &&
         bytesEqual(e.xCopy, xBytes)
       ) {
         this._hits += 1;
@@ -268,8 +224,6 @@ export class SharedFwhtCache {
   set(meta, xBytes, yBytes) {
     const scope = this._active();
     const entry = {
-      hash: hashBytes(xBytes),
-      byteLength: xBytes.byteLength,
       M: meta.M,
       K: meta.K,
       strideOut: meta.strideOut,
@@ -543,62 +497,11 @@ export class KiriWasmRuntime {
     this.fwhtCache.popScope();
   }
 
-  /**
-   * Fused zero-materialization W4 linear: `y = x @ dequant(qw)^T + bias`.
-   */
-  w4Linear({
-    M,
-    N,
-    K,
-    x,
-    xDtype = KIRI_DT.F32,
-    qw,
-    scales,
-    sDtype = xDtype,
-    zeros = null,
-    zDtype = KIRI_DT.NONE,
-    bias = null,
-    bDtype = KIRI_DT.NONE,
-    groupSize = K,
-    symmetric = true,
-    rawOutput = false,
-  }) {
-    const outBytes = M * N * dtypeBytes(xDtype);
-    if (M === 0 || N === 0) {
-      return wrapOutput(new Uint8Array(0), xDtype, rawOutput);
-    }
-    const useSym = Boolean(symmetric) || zeros == null;
-    const effZDtype = useSym ? KIRI_DT.NONE : (zDtype === KIRI_DT.NONE ? sDtype : zDtype);
-    const effBDtype = bias == null ? KIRI_DT.NONE : (bDtype === KIRI_DT.NONE ? xDtype : bDtype);
-    /** @type {number[]} */
-    const allocs = [];
-    try {
-      const [xPtr, qwPtr, sPtr, zPtr, bPtr, outPtr] = this._stage(
-        [x, qw, scales, useSym ? null : zeros, bias, null], outBytes, allocs,
-      );
-      const rc = this.exports.kiri_cpu_w4_linear(
-        M | 0, N | 0, K | 0,
-        xPtr, xDtype | 0,
-        qwPtr,
-        sPtr, sDtype | 0,
-        zPtr, effZDtype | 0,
-        bPtr, effBDtype | 0,
-        outPtr,
-        groupSize | 0, useSym ? 1 : 0,
-      );
-      if (rc !== 0) {
-        throw new Error(`kiri_cpu_w4_linear failed with error code ${rc}`);
-      }
-      return this._readOut(outPtr, outBytes, xDtype, rawOutput);
-    } finally {
-      this._freeAll(allocs);
-    }
-  }
+  // W4 and W8 use the same staging and argument layout.
+  w4Linear(params) { return this._quantLinear(4, params); }
+  w8Linear(params) { return this._quantLinear(8, params); }
 
-  /**
-   * Fused zero-materialization W8 linear: `y = x @ dequant(qw)^T + bias`.
-   */
-  w8Linear({
+  _quantLinear(bits, {
     M,
     N,
     K,
@@ -625,21 +528,21 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const [xPtr, qwPtr, sPtr, zPtr, bPtr, outPtr] = this._stage(
+      const ptr = this._stage(
         [x, qw, scales, useSym ? null : zeros, bias, null], outBytes, allocs,
       );
-      const rc = this.exports.kiri_cpu_w8_linear(
+      const outPtr = ptr[5];
+      const fn = bits === 4 ? this.exports.kiri_cpu_w4_linear : this.exports.kiri_cpu_w8_linear;
+      const rc = fn.call(this.exports,
         M | 0, N | 0, K | 0,
-        xPtr, xDtype | 0,
-        qwPtr,
-        sPtr, sDtype | 0,
-        zPtr, effZDtype | 0,
-        bPtr, effBDtype | 0,
-        outPtr,
-        groupSize | 0, useSym ? 1 : 0,
+        ptr[0], xDtype | 0, ptr[1],
+        ptr[2], sDtype | 0,
+        ptr[3], effZDtype | 0,
+        ptr[4], effBDtype | 0,
+        outPtr, groupSize | 0, useSym ? 1 : 0,
       );
       if (rc !== 0) {
-        throw new Error(`kiri_cpu_w8_linear failed with error code ${rc}`);
+        throw new Error(`kiri_cpu_w${bits}_linear failed with error code ${rc}`);
       }
       return this._readOut(outPtr, outBytes, xDtype, rawOutput);
     } finally {
@@ -976,24 +879,16 @@ async function instantiateFromResponse(response) {
   if (!response.ok) {
     throw new Error(`Failed to fetch KIRI WASM: HTTP ${response.status} ${response.statusText}`);
   }
-  const ct = response.headers ? (response.headers.get("content-type") || "") : "";
-  if (
-    typeof WebAssembly.instantiateStreaming === "function" &&
-    ct.toLowerCase().includes("application/wasm")
-  ) {
-    const fallback = typeof response.clone === "function" ? response.clone() : null;
+  // A cloned Response would buffer the full module alongside the compiler.
+  const type = response.headers?.get("content-type")?.toLowerCase();
+  if (type === "application/wasm" && typeof WebAssembly.instantiateStreaming === "function") {
     try {
       return await WebAssembly.instantiateStreaming(response, {});
     } catch (err) {
-      if (!fallback) {
-        throw err;
-      }
-      const buf = await fallback.arrayBuffer();
-      return WebAssembly.instantiate(buf, {});
+      if (response.bodyUsed) throw err;
     }
   }
-  const buf = await response.arrayBuffer();
-  return WebAssembly.instantiate(buf, {});
+  return WebAssembly.instantiate(await response.arrayBuffer(), {});
 }
 
 /**
@@ -1014,30 +909,19 @@ export async function loadKiriWasm(
   source = new URL("../dist/kiri_runtime.wasm", import.meta.url),
   options = {},
 ) {
-  /** @type {WebAssembly.Instance} */
-  let instance;
-  /** @type {WebAssembly.Module | null} */
-  let module = null;
-
   if (source instanceof WebAssembly.Module) {
-    instance = await WebAssembly.instantiate(source, {});
-    module = source;
-  } else if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
-    const res = await WebAssembly.instantiate(source, {});
-    instance = res.instance;
-    module = res.module;
+    return new KiriWasmRuntime(await WebAssembly.instantiate(source, {}), source, options);
+  }
+
+  let result;
+  if (source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
+    result = await WebAssembly.instantiate(source, {});
   } else if (typeof Response !== "undefined" && source instanceof Response) {
-    const res = await instantiateFromResponse(source);
-    instance = res.instance;
-    module = res.module;
+    result = await instantiateFromResponse(source);
   } else if (typeof source === "string" || (typeof URL !== "undefined" && source instanceof URL)) {
-    const resp = await fetch(source);
-    const res = await instantiateFromResponse(resp);
-    instance = res.instance;
-    module = res.module;
+    result = await instantiateFromResponse(await fetch(source));
   } else {
     throw new TypeError("Unsupported WASM source type");
   }
-
-  return new KiriWasmRuntime(instance, module, options);
+  return new KiriWasmRuntime(result.instance, result.module, options);
 }

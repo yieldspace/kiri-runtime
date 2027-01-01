@@ -90,6 +90,18 @@ export interface KiriWebStats extends KiriWebArenaStats {
   device_name: string;
 }
 
+export interface KiriKvCacheStats {
+  capacity_bytes: number;
+  live_bytes: number;
+  table_bytes: number;
+  page_tokens: number;
+  capacity_pages: number;
+  live_pages: number;
+  /** Tokens consumed since reset, including evictions from the first ring. */
+  position: number;
+  dtype: "auto" | "int8" | "int4";
+}
+
 export interface KiriWebSessionOptions {
   /** Unified device selector: `"auto" | "webgpu" | "wasm" | "cpu"` (`"cpu"` maps to `"wasm"`). */
   device?: "auto" | "webgpu" | "wasm" | "cpu";
@@ -102,6 +114,22 @@ export interface KiriWebSessionOptions {
   wasmUrl?: string | URL;
   wgslSource?: string;
   wgslUrl?: string | URL;
+  /** On-demand KV pages for direct attention. INT8/INT4 imply paging. */
+  kvCache?: { paged?: boolean; dtype?: "auto" | "int8" | "int4"; pageTokens?: number };
+  /** Override exported KV capacity independently of the query working set. */
+  maxContextLength?: number;
+  /** Cap the dynamic token axis and prefill prompts in bounded chunks. */
+  prefillChunkSize?: number;
+  /** Scaling for generated rotary frequencies, using the model's training length. */
+  ropeScaling?: {
+    rope_type: "linear" | "yarn";
+    factor: number;
+    original_max_position_embeddings?: number;
+    beta_fast?: number;
+    beta_slow?: number;
+    attention_factor?: number;
+    truncate?: boolean;
+  };
 }
 
 export interface KiriWebGenerateOptions {
@@ -137,6 +165,7 @@ export declare class KiriWebSession {
   ): Promise<KiriWebSession>;
 
   stats(): KiriWebStats;
+  kvCacheStats(): KiriKvCacheStats;
   arenaStats(): KiriWebArenaStats;
   getShape(name: string): number[];
   setInput(

@@ -148,10 +148,6 @@ fn ld_b_i8(byte_idx: u32) -> i32 {
     return i8_from_word(buf_b[byte_idx >> 2u], byte_idx);
 }
 
-fn ld_c_u8(byte_idx: u32) -> u32 {
-    return u8_from_word(buf_c[byte_idx >> 2u], byte_idx);
-}
-
 fn clamp_scale(s: f32, s_dt: u32) -> f32 {
     let min_s = select(KIRI_MIN_SCALE_F32, KIRI_MIN_SCALE_F16, s_dt == KIRI_DT_F16);
     return max(s, min_s);
@@ -295,32 +291,6 @@ fn e8_decode_u4(code: u32, k_level: u32) -> array<i32, 8> {
             u4[2u * p] = x4[2u * p] + 4 * (q0 - q1);
             u4[2u * p + 1u] = x4[2u * p + 1u] + 4 * (q0 + q1);
         }
-    } else if (k_level == 4u) {
-        let d0 = i32(code & 3u);
-        let d1 = i32((code >> 2u) & 3u);
-        let d2 = i32((code >> 4u) & 3u);
-        let d3 = i32((code >> 6u) & 3u);
-        let d4 = i32((code >> 8u) & 3u);
-        let d5 = i32((code >> 10u) & 3u);
-        let d6 = i32((code >> 12u) & 3u);
-        let d7 = i32((code >> 14u) & 3u);
-        let b7 = 1 + 2 * d7;
-        x4[0] = (d0 << 3u) - (d1 << 2u) + b7;
-        x4[1] = (d1 << 2u) - (d2 << 2u) + b7;
-        x4[2] = (d2 << 2u) - (d3 << 2u) + b7;
-        x4[3] = (d3 << 2u) - (d4 << 2u) + b7;
-        x4[4] = (d4 << 2u) - (d5 << 2u) + b7;
-        x4[5] = (d5 << 2u) - (d6 << 2u) + b7;
-        x4[6] = (d6 << 2u) + b7;
-        x4[7] = b7;
-        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-            let s = (x4[i] << 17u) - a_tie[i];
-            Y[i] = -2 * s;
-        }
-        let q2 = cvp_e8_scaled22(Y);
-        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-            u4[i] = x4[i] + (q2[i] << 3u);
-        }
     } else if (k_level == 5u) {
         let d0 = i32(code & 3u);
         let d1 = i32((code >> 2u) & 3u);
@@ -352,34 +322,28 @@ fn e8_decode_u4(code: u32, k_level: u32) -> array<i32, 8> {
             u4[2u * p + 1u] = x4[2u * p + 1u] - 8 * (q0 - q1);
         }
     } else {
-        // k_level == 6
-        let d0 = i32(code & 7u);
-        let d1 = i32((code >> 3u) & 7u);
-        let d2 = i32((code >> 6u) & 7u);
-        let d3 = i32((code >> 9u) & 7u);
-        let d4 = i32((code >> 12u) & 7u);
-        let d5 = i32((code >> 15u) & 7u);
-        let d6 = i32((code >> 18u) & 7u);
-        let d7 = i32((code >> 21u) & 7u);
-        let t7 = (d7 << 1u) + 1;
-        x4[0] = (d0 << 3u) - (d1 << 2u) + t7;
-        x4[1] = (d1 << 2u) - (d2 << 2u) + t7;
-        x4[2] = (d2 << 2u) - (d3 << 2u) + t7;
-        x4[3] = (d3 << 2u) - (d4 << 2u) + t7;
-        x4[4] = (d4 << 2u) - (d5 << 2u) + t7;
-        x4[5] = (d5 << 2u) - (d6 << 2u) + t7;
-        x4[6] = (d6 << 2u) + t7;
-        x4[7] = t7;
-        for (var p: u32 = 0u; p < 4u; p = p + 1u) {
-            let s0 = (x4[2u * p] << 17u) - a_tie[2u * p];
-            let s1 = (x4[2u * p + 1u] << 17u) - a_tie[2u * p + 1u];
-            Y[2u * p] = s1;
-            Y[2u * p + 1u] = -s0;
+        // K4 and K6 share a difference basis, with two or three bits
+        // per digit. Only the scale and pair rotation differ.
+        let width = k_level >> 1u;
+        let mask = (1u << width) - 1u;
+        let last = i32((code >> (7u * width)) & mask) * 2 + 1;
+        var prev = i32(code & mask) * 2;
+        for (var i = 0u; i < 7u; i++) {
+            let next = select(i32((code >> ((i + 1u) * width)) & mask), 0, i == 6u);
+            x4[i] = 4 * (prev - next) + last;
+            prev = next;
+        }
+        x4[7] = last;
+        for (var p = 0u; p < 8u; p += 2u) {
+            let s0 = (x4[p] << 17u) - a_tie[p];
+            let s1 = (x4[p + 1u] << 17u) - a_tie[p + 1u];
+            Y[p] = select(s1, -2 * s0, k_level == 4u);
+            Y[p + 1u] = select(-s0, -2 * s1, k_level == 4u);
         }
         let q2 = cvp_e8_scaled22(Y);
-        for (var p: u32 = 0u; p < 4u; p = p + 1u) {
-            u4[2u * p] = x4[2u * p] + (q2[2u * p + 1u] << 4u);
-            u4[2u * p + 1u] = x4[2u * p + 1u] - (q2[2u * p] << 4u);
+        for (var p = 0u; p < 8u; p += 2u) {
+            u4[p] = x4[p] + select(16 * q2[p + 1u], 8 * q2[p], k_level == 4u);
+            u4[p + 1u] = x4[p + 1u] + select(-16 * q2[p], 8 * q2[p + 1u], k_level == 4u);
         }
     }
 
@@ -398,56 +362,26 @@ fn e8_decode(code: u32, k_level: u32) -> array<f32, 8> {
 
 // #endregion full-only
 
-fn unpack_lut_code(row_base: u32, b: u32, k_level: u32) -> u32 {
-    if (k_level == 2u) {
-        return ld_b_u8(row_base + b);
-    }
-    if (k_level == 4u) {
-        let off = row_base + (b << 1u);
-        return (buf_b[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu;
-    }
-    let off = row_base + ((b * 3u) >> 1u);
-    let pair = ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u);
-    return (pair >> ((b & 1u) * 4u)) & 0xFFFu;
+// Codes use 4 * level bits. Read only words within the current row.
+// A fused FWHT binds the codes at C instead of B.
+fn code_word(i: u32, fused: bool) -> u32 {
+    if (fused) { return buf_c[i]; }
+    return buf_b[i];
 }
 
-// #region full-only
-fn unpack_e8_code_b(row_base: u32, b: u32, k_level: u32) -> u32 {
-    if (k_level <= 4u) {
-        return unpack_lut_code(row_base, b, k_level);
-    }
-    if (k_level == 5u) {
-        let off = row_base + ((b * 5u) >> 1u);
-        let trio = ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u) | (ld_b_u8(off + 2u) << 16u);
-        return (trio >> ((b & 1u) * 4u)) & 0xFFFFFu;
-    }
-    let off = row_base + b * 3u;
-    return ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u) | (ld_b_u8(off + 2u) << 16u);
+fn unpack_e8_code(row: u32, b: u32, level: u32, fused: bool) -> u32 {
+    let digit = b * level;
+    let off = row + (digit >> 1u);
+    let i = off >> 2u;
+    // K4 rows are whole pairs of bytes, aligned even for odd block counts.
+    if (level == 4u) { return (code_word(i, fused) >> ((off & 2u) * 8u)) & 65535u; }
+    let shift = (off & 3u) * 8u + (digit & 1u) * 4u;
+    // When both ends lie in one word the second load duplicates the
+    // first. Its extra bits fall outside the mask (or coincide at shift 0).
+    let end = (off + ((level - 1u) >> 1u)) >> 2u;
+    let q = (code_word(i, fused) >> shift) | (code_word(end, fused) << ((32u - shift) & 31u));
+    return q & ((1u << (4u * level)) - 1u);
 }
-
-fn unpack_e8_code_c(row_base: u32, b: u32, k_level: u32) -> u32 {
-    if (k_level == 2u) {
-        return ld_c_u8(row_base + b);
-    }
-    if (k_level == 4u) {
-        let off = row_base + (b << 1u);
-        return (buf_c[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu;
-    }
-    if (k_level == 3u) {
-        let off = row_base + ((b * 3u) >> 1u);
-        let pair = ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u);
-        return (pair >> ((b & 1u) * 4u)) & 0xFFFu;
-    }
-    if (k_level == 5u) {
-        let off = row_base + ((b * 5u) >> 1u);
-        let trio = ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u) | (ld_c_u8(off + 2u) << 16u);
-        return (trio >> ((b & 1u) * 4u)) & 0xFFFFFu;
-    }
-    let off = row_base + b * 3u;
-    return ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u) | (ld_c_u8(off + 2u) << 16u);
-}
-
-// #endregion full-only
 
 // ---------------------------------------------------------------------------
 // 1. w4_linear: Packed INT4 (sym & asym), BM=4 batched weight-reuse, dispatch (N, ceil(M/4), 1)
@@ -477,7 +411,13 @@ const FORMAT_LRQ: u32 = 1u << 21u;
 const FORMAT_MULTIPLY: u32 = 1u << 22u;
 const FORMAT_PARTIAL: u32 = 1u << 23u;
 const FORMAT_MIXED: u32 = 1u << 24u;
+const FORMAT_BATCHED: u32 = 1u << 30u;
 override PACKED_FORMAT: u32 = 255u;
+// Large weights are sliced on whole output rows. Each dispatch sees its
+// local N but writes directly into the original, unpadded output matrix.
+override OUTPUT_PITCH: u32 = 0u;
+// For split dense and quantized projections p1 holds the first output
+// column. The symmetry flag is already part of the pipeline format.
 
 // The two halves of fwhtE8LinearGpu share its original uniform record.
 // The transform consumes P.p2 (block size), while the projection consumes
@@ -528,10 +468,13 @@ fn packed_columns(n: u32) -> vec4<u32> {
 // A horizontal dispatch reads concatenated weight rows but writes the
 // individual [M, N_i] tensors. P.p1/P.p3 are the first two column ends
 // (P.p3 == N for two outputs). Each slice reserves P.p4 rows, padded
-// to the same 256-byte boundary as the arena. The mode is a pipeline
-// constant so ordinary kernels have no extra addressing.
+// to the same 256-byte boundary as the arena.
 fn packed_output(m: u32, n: u32) -> vec2<u32> {
-    if ((PACKED_FORMAT & FORMAT_HORIZONTAL) == 0u) {
+    if (OUTPUT_PITCH != 0u) { return vec2u(m * OUTPUT_PITCH + P.p1 + n, OUTPUT_PITCH); }
+    // For wide W4/W8 the two layouts share one pipeline. Ordinary
+    // weights use a 0/1 symmetry flag in p1. A joined projection has a
+    // four-column aligned first boundary in the same slot.
+    if ((PACKED_FORMAT & FORMAT_HORIZONTAL) == 0u || (MATRIX_WIDE && P.p1 <= 1u)) {
         return vec2<u32>(m * P.n + n, P.n);
     }
     let base = select(select(0u, P.p1, n >= P.p1), P.p3, n >= P.p3);
@@ -656,10 +599,12 @@ fn load_dense8(i: u32, dt: u32) -> X8 {
 // per entry point, so unused weight formats disappear at pipeline creation.
 fn packed_group_size(mode: u32, kw: u32) -> u32 {
     // Specialize power-of-two groups without fixing the input width.
-    let words = (1u << (PACKED_FORMAT >> 25u)) >> 3u;
+    let words = (1u << ((PACKED_FORMAT >> 25u) & 31u)) >> 3u;
     if (words != 0u) { return words; }
     // For horizontal E8 the column boundaries occupy p1 and p3.
-    let blocks = select(P.p1, P.p2 >> 17u, (PACKED_FORMAT & FORMAT_HORIZONTAL) != 0u);
+    // A sliced E8 projection stores its group width in p4 instead of p1.
+    let blocks = select(select(P.p1, P.p4, OUTPUT_PITCH != 0u),
+                        P.p2 >> 17u, (PACKED_FORMAT & FORMAT_HORIZONTAL) != 0u);
     let group = select(quant_group_size() >> 3u, blocks, mode == 0u);
     return select(group, kw, group == 0u);
 }
@@ -709,6 +654,26 @@ fn e8_k4_values(q: u32) -> vec4<f32> {
     return bitcast<vec4<f32>>((n * 2u) | vec4<u32>(0x4b000000u)) - vec4<f32>(8388623.0);
 }
 
+// #prepack-e8
+// For K5, each coordinate is 4*t + 2*p - 15. For K6 replace
+// 15 by 31. The digits and even q2 pair sums in e8_decode_u4
+// give the same residue modulo four throughout a code and a sum
+// divisible by eight. Thus the eight 3- or 4-bit t values have
+// even total parity. Use the last value's low bit to store p.
+fn unpack_e8_row(code: u32, width: u32) -> X8 {
+    let high = 7u * width;
+    let parity = (code >> high) & 1u;
+    let mask = select(0x11111111u, 0x00249249u, width == 3u);
+    let q = code ^ ((countOneBits(code & mask) & 1u) << high);
+    let shifts = vec4<u32>(0, 1, 2, 3) * width;
+    let low = (1u << width) - 1u;
+    let a = (vec4<u32>(q << 2u) >> shifts) & vec4<u32>(low << 2u);
+    let b = (vec4<u32>(q >> (4u * width - 2u)) >> shifts) & vec4<u32>(low << 2u);
+    let bias = vec4<u32>(0x4b000000u | (parity << 1u));
+    let center = vec4<f32>(8388608.0 + f32(2u * low + 1u));
+    return X8(bitcast<vec4<f32>>(a | bias) - center, bitcast<vec4<f32>>(b | bias) - center);
+}
+
 fn asymmetric() -> bool {
     if (PACKED_FORMAT == 255u) {
         return P.p1 == 0u && (P.p2 & 131072u) != 0u;
@@ -719,17 +684,20 @@ fn asymmetric() -> bool {
 fn packed_weight8(mode: u32, n: u32, j: u32, kw: u32, scale_idx: u32) -> X8 {
     if (mode == 0u) {
         let decoder = (PACKED_FORMAT >> 12u) & 15u;
+        // Repacked K5 uses 24-bit units, like the original K6 codes.
+        if (decoder == 5u) { return unpack_e8_row(unpack_e8_code(0u, n * kw + j, 6u, false), 3u); }
+        if (decoder == 6u) { return unpack_e8_row(buf_b[n * kw + j], 4u); }
         let level = select(P.p0, decoder & 7u, decoder != 0u);
         let row_bytes = select(P.p3, P.p4, from_fwht());
         let stride = select(row_bytes, (kw * level + 1u) >> 1u, (PACKED_FORMAT & FORMAT_HORIZONTAL) != 0u);
+        let code = unpack_e8_code(n * stride, j, level, false);
         // #region full-only
         if ((decoder & 8u) != 0u) {
-            let u = e8_decode_u4(unpack_e8_code_b(n * stride, j, level), level);
+            let u = e8_decode_u4(code, level);
             return X8(vec4<f32>(vec4<i32>(u[0], u[1], u[2], u[3])),
                       vec4<f32>(vec4<i32>(u[4], u[5], u[6], u[7])));
         }
         // #endregion full-only
-        let code = unpack_lut_code(n * stride, j, level);
         if (decoder == 3u) {
             let q = buf_d[code];
             return X8(unpack_w4x4(q), unpack_w4x4(q >> 16u));
@@ -829,6 +797,13 @@ fn rms_gemv(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32) {
     reduce_vector(tile.y, n, tid, 128u, cols, acc, partial, norm);
 }
 
+// A batch concatenates independent projections of the same width. Each
+// four-column tile stays in a single projection. Outputs remain contiguous.
+fn activation_row(m: u32, n: u32) -> u32 {
+    if ((PACKED_FORMAT & FORMAT_BATCHED) != 0u) { return n / P.p4; }
+    return m;
+}
+
 fn packed_gemv(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, lanes: u32) {
     let tile_n = 4u * (128u / lanes);
     let partial = PACKED_FORMAT == 255u || (PACKED_FORMAT & FORMAT_PARTIAL) != 0u;
@@ -846,8 +821,9 @@ fn packed_gemv(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, lanes: u32) 
     let ng = 1u + (kw - 1u) / group_words;
     let s_dt = (packed_format() >> 4u) & 15u;
     var acc = vec4<f32>(0.0);
+    let row = activation_row(tile.y, n);
     for (var j = lane; j < kw; j += lanes) {
-        let x = load_x8(tile.y * kw + j, packed_format() & 15u);
+        let x = load_x8(row * kw + j, packed_format() & 15u);
         let s = cols * ng + vec4<u32>(j / group_words);
         let sc = gemv_scales(mode, s, s_dt);
         let v = vec4<f32>(dot8(x, packed_weight8(mode, cols.x, j, kw, s.x)),
@@ -969,8 +945,9 @@ fn packed_row(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32) {
     let ng = 1u + (kw - 1u) / group_words;
     let s_dt = (packed_format() >> 4u) & 15u;
     var v = 0.0;
+    let row = activation_row(m, n);
     for (var j = tid; j < kw; j += 128u) {
-        let x = load_x8(m * kw + j, packed_format() & 15u);
+        let x = load_x8(row * kw + j, packed_format() & 15u);
         let index = n * ng + j / group_words;
         let scale = packed_scale(mode, index, s_dt);
         let w = packed_weight8(mode, n, j, kw, index);
@@ -1250,49 +1227,66 @@ fn matrix_result(i: u32, column: u32) -> vec4<f32> {
 // enabled only for full pairs of 64-lane, eight-value blocks.
 override E8_PAIRED: bool = false;
 
+struct TileValues {
+    c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>,
+};
+
+// Wide tiles reuse one four-row input for three groups of four
+// output columns. The groups reduce in turn to reuse the same 8 KiB.
+override MATRIX_WIDE: bool = false;
+
+fn matrix_block(v: TileValues, x: MatrixRows, mode: u32, n: u32, j: u32,
+                kw: u32, ng: u32, group: u32, dt: u32) -> TileValues {
+    let cols = min(packed_columns(n), vec4<u32>(P.n - 1u));
+    return TileValues(matrix_madd(v.c0, x, mode, cols.x, j, kw, ng, group, dt),
+                      matrix_madd(v.c1, x, mode, cols.y, j, kw, ng, group, dt),
+                      matrix_madd(v.c2, x, mode, cols.z, j, kw, ng, group, dt),
+                      matrix_madd(v.c3, x, mode, cols.w, j, kw, ng, group, dt));
+}
+
 fn packed_gemm(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, lanes: u32) {
-    let width = 4u * (128u / lanes);
+    let nr = select(4u, 12u, MATRIX_WIDE);
+    let width = nr * (128u / lanes);
     let tiles = (P.n + width - 1u) / width;
     let tile = logical_tile(id, grid, tiles);
     let m = 4u * tile.y;
     if (tile.x >= tiles || m >= P.m) { return; }
-    let n = width * tile.x + (tid / lanes) * 4u;
+    let n = width * tile.x + (tid / lanes) * nr;
     let lane = tid % lanes;
-    let cols = min(packed_columns(n), vec4<u32>(P.n - 1u));
     let kw = P.k >> 3u;
-    let group_words = packed_group_size(mode, kw);
-    let ng = 1u + (kw - 1u) / group_words;
+    let group = packed_group_size(mode, kw);
+    let ng = 1u + (kw - 1u) / group;
     let x_dt = packed_format() & 15u;
     let s_dt = (packed_format() >> 4u) & 15u;
-    var c0 = vec4<f32>(0.0);
-    var c1 = vec4<f32>(0.0);
-    var c2 = vec4<f32>(0.0);
-    var c3 = vec4<f32>(0.0);
+    var a: TileValues;
+    var b: TileValues;
+    var c: TileValues;
     for (var j = lane; j < kw; j += select(lanes, 2u * lanes, E8_PAIRED)) {
         let x = matrix_rows(m, j, kw, x_dt);
-        var next: MatrixRows;
-        if (E8_PAIRED) { next = matrix_rows(m, j + lanes, kw, x_dt); }
-        let group_id = j / group_words;
-        let next_group = (j + lanes) / group_words;
-        c0 = matrix_madd(c0, x, mode, cols.x, j, kw, ng, group_id, s_dt);
-        if (E8_PAIRED) { c0 = matrix_madd(c0, next, mode, cols.x, j + lanes, kw, ng, next_group, s_dt); }
-        c1 = matrix_madd(c1, x, mode, cols.y, j, kw, ng, group_id, s_dt);
-        if (E8_PAIRED) { c1 = matrix_madd(c1, next, mode, cols.y, j + lanes, kw, ng, next_group, s_dt); }
-        c2 = matrix_madd(c2, x, mode, cols.z, j, kw, ng, group_id, s_dt);
-        if (E8_PAIRED) { c2 = matrix_madd(c2, next, mode, cols.z, j + lanes, kw, ng, next_group, s_dt); }
-        c3 = matrix_madd(c3, x, mode, cols.w, j, kw, ng, group_id, s_dt);
-        if (E8_PAIRED) { c3 = matrix_madd(c3, next, mode, cols.w, j + lanes, kw, ng, next_group, s_dt); }
+        a = matrix_block(a, x, mode, n, j, kw, ng, j / group, s_dt);
+        if (MATRIX_WIDE) {
+            b = matrix_block(b, x, mode, n + 4u, j, kw, ng, j / group, s_dt);
+            c = matrix_block(c, x, mode, n + 8u, j, kw, ng, j / group, s_dt);
+        } else if (E8_PAIRED) {
+            let k = j + lanes;
+            a = matrix_block(a, matrix_rows(m, k, kw, x_dt), mode, n, k, kw, ng, k / group, s_dt);
+        }
     }
-    reduce_matrix(m, n, tid, lanes, c0, c1, c2, c3);
+    reduce_matrix(m, n, tid, lanes, a);
+    if (MATRIX_WIDE) {
+        workgroupBarrier();
+        reduce_matrix(m, n + 4u, tid, lanes, b);
+        workgroupBarrier();
+        reduce_matrix(m, n + 8u, tid, lanes, c);
+    }
 }
 
-fn reduce_matrix(m: u32, n: u32, tid: u32, lanes: u32,
-                 c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>) {
+fn reduce_matrix(m: u32, n: u32, tid: u32, lanes: u32, sums: TileValues) {
     let lane = tid % lanes;
-    mm_sums[tid] = c0;
-    mm_sums[tid + 128u] = c1;
-    mm_sums[tid + 256u] = c2;
-    mm_sums[tid + 384u] = c3;
+    mm_sums[tid] = sums.c0;
+    mm_sums[tid + 128u] = sums.c1;
+    mm_sums[tid + 256u] = sums.c2;
+    mm_sums[tid + 384u] = sums.c3;
     workgroupBarrier();
     // Leave eight terms per column for matrix_result. With only eight
     // lanes the register tile already has this layout. Sixteen lanes each
@@ -1470,7 +1464,7 @@ fn e8_tail(id: vec3<u32>, grid: vec3<u32>, tid: u32, lut: bool) {
             w = packed_weight8(0u, n, b, blocks, si);
         } else {
             let bytes = select(P.p3, P.p4, from_fwht());
-            let u = e8_decode_u4(unpack_e8_code_b(n * bytes, b, P.p0), P.p0);
+            let u = e8_decode_u4(unpack_e8_code(n * bytes, b, P.p0, false), P.p0);
             w = X8(vec4<f32>(vec4<i32>(u[0], u[1], u[2], u[3])),
                    vec4<f32>(vec4<i32>(u[4], u[5], u[6], u[7])));
         }
@@ -1627,7 +1621,8 @@ fn fwht_e8_linear(
     let k_level = P.p0;
     let bs = P.p2;
     let blocks = (K + 7u) >> 3u;
-    let group = select(P.p1, blocks, P.p1 == 0u);
+    let group = packed_group_size(0u, blocks);
+    let stride = select(P.p4, (blocks * k_level + 1u) >> 1u, OUTPUT_PITCH != 0u);
     let ng = 1u + (blocks - 1u) / group;
     let flags = P.p3;
     let x_dt = flags & 15u;
@@ -1651,7 +1646,7 @@ fn fwht_e8_linear(
     var acc = 0.0;
     for (var b = tid; b < blocks; b += 128u) {
         let scale = ld_d_scalar(n * ng + b / group, s_dt);
-        let u = e8_decode(unpack_e8_code_c(n * P.p4, b, k_level), k_level);
+        let u = e8_decode(unpack_e8_code(n * stride, b, k_level, true), k_level);
         let start = b * 8u;
         var v = 0.0;
         for (var j = 0u; j < min(8u, K - start); j++) {
@@ -1672,7 +1667,7 @@ fn fwht_e8_linear(
     if (tid == 0u) {
         for (var i = 1u; i < 8u; i++) { acc += wg_fwht[i]; }
         if ((flags & 65536u) != 0u) { acc += ld_e_scalar(n, (flags >> 12u) & 15u); }
-        store_linear(m * P.n + n, acc);
+        store_linear(packed_output(m, n).x, acc);
     }
 }
 
@@ -1715,9 +1710,9 @@ fn lrq_u_add(
 
 // ---------------------------------------------------------------------------
 // 7. e8_build_lut: full i8 (p0=0), signed K3 nibbles (p0=3), or
-//    K4 correction nibbles (p0=4). All codebooks use whole groups of 64.
+//    K4 correction nibbles (p0=4), or K5/K6 packed rows (p0=5/6).
 // ---------------------------------------------------------------------------
-var<workgroup> e8_corrections: array<u32, 64>;
+var<workgroup> e8_codes: array<u32, 64>;
 
 @compute @workgroup_size(64)
 fn e8_build_lut(
@@ -1725,10 +1720,42 @@ fn e8_build_lut(
     @builtin(num_workgroups) grid: vec3<u32>,
     @builtin(local_invocation_index) tid: u32
 ) {
-    let tile = logical_tile(id, grid, P.m >> 6u);
-    if (tile.x >= (P.m >> 6u) || tile.y != 0u) { return; }
+    let tiles = (P.m + 63u) >> 6u;
+    let tile = logical_tile(id, grid, tiles);
+    if (tile.x >= tiles || tile.y != 0u) { return; }
     let code = tile.x * 64u + tid;
-    let u4 = e8_decode_u4(code, P.k);
+    var input = code;
+    if (P.n != 0u) {
+        let i = min(code, P.m - 1u);
+        input = unpack_e8_code((i / P.n) * P.p1, i % P.n, P.k, false);
+    }
+    let u4 = e8_decode_u4(input, P.k);
+    if (P.p0 >= 5u) {
+        // Inverse of unpack_e8_row. Four 24-bit codes share three
+        // whole words, including the padded final block.
+        let width = P.p0 - 2u;
+        let high = 7u * width;
+        let offset = (1 << (width + 1u)) - 1;
+        var q = 0u;
+        for (var j = 0u; j < 8u; j++) {
+            q |= (u32(u4[j] + offset) >> 2u) << (j * width);
+        }
+        q = (q & ~(1u << high)) | (((u32(u4[7] + offset) >> 1u) & 1u) << high);
+        if (P.p0 == 5u) {
+            e8_codes[tid] = q;
+            workgroupBarrier();
+            if ((tid & 3u) == 0u && code < P.m) {
+                let a = e8_codes[tid + 1u];
+                let b = e8_codes[tid + 2u];
+                let c = e8_codes[tid + 3u];
+                let i = (code >> 2u) * 3u;
+                buf_lut_out[i] = q | (a << 24u);
+                buf_lut_out[i + 1u] = (a >> 8u) | (b << 16u);
+                buf_lut_out[i + 2u] = (b >> 16u) | (c << 8u);
+            }
+        } else if (code < P.m) { buf_lut_out[code] = q; }
+        return;
+    }
     if (P.p0 == 3u) {
         // K3 coordinates are odd integers in [-7,7].
         var packed = 0u;
@@ -1747,12 +1774,12 @@ fn e8_build_lut(
         for (var j = 0u; j < 8u; j++) {
             if (abs(u4[j]) > 7) { coord = j; }
         }
-        e8_corrections[tid] = phase | (coord << 1u);
+        e8_codes[tid] = phase | (coord << 1u);
         workgroupBarrier();
         if ((tid & 7u) == 0u) {
             var packed = 0u;
             for (var j = 0u; j < 8u; j++) {
-                packed |= e8_corrections[tid + j] << (4u * j);
+                packed |= e8_codes[tid + j] << (4u * j);
             }
             buf_lut_out[code >> 3u] = packed;
         }
@@ -1788,19 +1815,23 @@ fn tile_write(m: u32, n: u32, v: vec4<f32>) {
     if (m + 24u < P.m) { store_linear(out.x + 24u * out.y, y.w); }
 }
 
-struct TileValues {
-    c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>,
-};
+// Four consecutive lanes stage different K blocks. Stagger their
+// rows to write eight distinct 16-byte workgroup vectors per bank cycle.
+fn tile_row(tid: u32) -> u32 {
+    return (tid >> 2u) ^ ((tid & 3u) << 1u);
+}
 
-fn tile_step(tid: u32, v: TileValues) -> TileValues {
-    let ty = tid & 7u;
-    let tx = tid >> 3u;
+fn tile_step(tid: u32, v: TileValues, count: u32) -> TileValues {
+    let tx = tid & 15u;
+    let ty = tid >> 4u;
     var c0 = v.c0;
     var c1 = v.c1;
     var c2 = v.c2;
     var c3 = v.c3;
     workgroupBarrier();
-    for (var k = 0u; k < 256u; k += 32u) {
+    // Edge loads duplicate the last valid row, column or block. Only
+    // consume the active K blocks, in the same order as on a full tile.
+    for (var k = 0u; k < min(count, 4u) * 64u; k += 32u) {
         let a0 = wg_tA[k + ty];
         let a1 = wg_tA[k + ty + 8u];
         let a2 = wg_tA[k + ty + 16u];
@@ -1819,55 +1850,70 @@ fn tile_step(tid: u32, v: TileValues) -> TileValues {
 }
 
 fn tile_finish(tid: u32, m0: u32, n0: u32, v: TileValues) {
-    let ty = tid & 7u;
-    let tx = tid >> 3u;
+    let tx = tid & 15u;
+    let ty = tid >> 4u;
     tile_write(m0 + ty, n0 + tx, v.c0);
     tile_write(m0 + ty, n0 + tx + 16u, v.c1);
     tile_write(m0 + ty, n0 + tx + 32u, v.c2);
     tile_write(m0 + ty, n0 + tx + 48u, v.c3);
 }
 
+// The vector entry point reads aligned rows in 16-byte loads. WGSL
+// requires the scalar binding for partial rows to stay in another entry.
+fn e8_tile_load(tid: u32, x: X8, b: u32, n0: u32, blocks: u32) {
+    let row = tile_row(tid);
+    let ia = (tid & 3u) * 64u + row;
+    let group = packed_group_size(0u, blocks);
+    let ng = 1u + (blocks - 1u) / group;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    wg_tA[ia] = x.lo;
+    wg_tA[ia + 32u] = x.hi;
+    for (var phase = 0u; phase < 2u; phase++) {
+        let outer = phase * 32u + row;
+        let n = min(n0 + outer, P.n - 1u);
+        let si = n * ng + b / group;
+        let s = packed_scale(0u, si, s_dt);
+        let q = packed_weight8(0u, n, b, blocks, si);
+        let ib = (tid & 3u) * 128u + outer;
+        wg_tB[ib] = q.lo * s;
+        wg_tB[ib + 64u] = q.hi * s;
+    }
+}
+
 @compute @workgroup_size(128)
 fn e8_linear_lut_tiled(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
                        @builtin(local_invocation_index) tid: u32) {
-    let tile = logical_tile(id, grid, (P.n + 63u) >> 6u);
-    let m0 = tile.y * 32u;
-    let n0 = tile.x * 64u;
-    if (m0 >= P.m || n0 >= P.n) { return; }
+    let tile = logical_tile(id, grid, (P.n + 63u) >> 6u) * vec2<u32>(64, 32);
+    if (tile.y >= P.m || tile.x >= P.n) { return; }
     let blocks = (P.k + 7u) >> 3u;
-    let group = packed_group_size(0u, blocks);
-    let ng = 1u + (blocks - 1u) / group;
-    let x_dt = packed_format() & 15u;
-    let s_dt = (packed_format() >> 4u) & 15u;
+    let dt = packed_format() & 15u;
+    let m = min(tile.y + tile_row(tid), P.m - 1u);
     var v: TileValues;
     for (var base = 0u; base < blocks; base += 4u) {
-        let b = base + (tid & 3u);
-        let row = tid >> 2u;
-        let m = m0 + row;
-        let ia = (tid & 3u) * 64u + row;
-        var x = X8(vec4<f32>(0.0), vec4<f32>(0.0));
-        if (m < P.m && b < blocks) {
-            x = scalar_x8(m * P.k + b * 8u, b * 8u, x_dt);
-        }
-        wg_tA[ia] = x.lo;
-        wg_tA[ia + 32u] = x.hi;
-        for (var phase = 0u; phase < 2u; phase++) {
-            let outer = phase * 32u + row;
-            let n = n0 + outer;
-            var w = X8(vec4<f32>(0.0), vec4<f32>(0.0));
-            if (n < P.n && b < blocks) {
-                let si = n * ng + b / group;
-                let s = packed_scale(0u, si, s_dt);
-                let q = packed_weight8(0u, n, b, blocks, si);
-                w = X8(q.lo * s, q.hi * s);
-            }
-            let ib = (tid & 3u) * 128u + outer;
-            wg_tB[ib] = w.lo;
-            wg_tB[ib + 64u] = w.hi;
-        }
-        v = tile_step(tid, v);
+        let b = min(base + (tid & 3u), blocks - 1u);
+        let x = scalar_x8(m * P.k + b * 8u, b * 8u, dt);
+        e8_tile_load(tid, x, b, tile.x, blocks);
+        v = tile_step(tid, v, blocks - base);
     }
-    tile_finish(tid, m0, n0, v);
+    tile_finish(tid, tile.y, tile.x, v);
+}
+
+@compute @workgroup_size(128)
+fn e8_vectors(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+              @builtin(local_invocation_index) tid: u32) {
+    let tile = logical_tile(id, grid, (P.n + 63u) >> 6u) * vec2<u32>(64, 32);
+    if (tile.y >= P.m || tile.x >= P.n) { return; }
+    let blocks = (P.k + 7u) >> 3u;
+    let dt = packed_format() & 15u;
+    let m = min(tile.y + tile_row(tid), P.m - 1u);
+    var v: TileValues;
+    for (var base = 0u; base < blocks; base += 4u) {
+        let b = min(base + (tid & 3u), blocks - 1u);
+        let x = load_x8(m * blocks + b, dt);
+        e8_tile_load(tid, x, b, tile.x, blocks);
+        v = tile_step(tid, v, blocks - base);
+    }
+    tile_finish(tid, tile.y, tile.x, v);
 }
 
 // Dense paths share the reduction and epilogue with packed projections.
@@ -1884,7 +1930,7 @@ fn dense_single(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) g
     if ((linear_flags() & 65536u) != 0u) {
         v += ld_e_scalar(n, (linear_flags() >> 12u) & 15u);
     }
-    store_linear(m * P.n + n, v);
+    store_linear(packed_output(m, n).x, v);
 }
 
 fn dense_product(id: vec3<u32>, grid: vec3<u32>, tid: u32, lanes: u32) {
@@ -1940,7 +1986,7 @@ fn dense_matrix(id: vec3<u32>, grid: vec3<u32>, tid: u32, lanes: u32) {
         c2 += matrix_dot(x, load_dense8(cols.z * kw + j, w_dt));
         c3 += matrix_dot(x, load_dense8(cols.w * kw + j, w_dt));
     }
-    reduce_matrix(m, n, tid, lanes, c0, c1, c2, c3);
+    reduce_matrix(m, n, tid, lanes, TileValues(c0, c1, c2, c3));
 }
 
 @compute @workgroup_size(128)
@@ -1959,28 +2005,23 @@ fn dense_shared(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) g
     let blocks = P.k >> 3u;
     let x_dt = packed_format() & 15u;
     let w_dt = (packed_format() >> 4u) & 15u;
-    let row = tid >> 2u;
+    let row = tile_row(tid);
+    let m = min(m0 + row, P.m - 1u);
     let ia = (tid & 3u) * 64u + row;
     let ib = (tid & 3u) * 128u + row;
     var v: TileValues;
     for (var base = 0u; base < blocks; base += 4u) {
-        let b = base + (tid & 3u);
-        var x = X8(vec4<f32>(0.0), vec4<f32>(0.0));
-        if (m0 + row < P.m && b < blocks) {
-            x = load_x8((m0 + row) * blocks + b, x_dt);
-        }
+        let b = min(base + (tid & 3u), blocks - 1u);
+        let x = load_x8(m * blocks + b, x_dt);
         wg_tA[ia] = x.lo;
         wg_tA[ia + 32u] = x.hi;
         for (var phase = 0u; phase < 64u; phase += 32u) {
-            let n = n0 + phase + row;
-            var w = X8(vec4<f32>(0.0), vec4<f32>(0.0));
-            if (n < P.n && b < blocks) {
-                w = load_dense8(n * blocks + b, w_dt);
-            }
+            let n = min(n0 + phase + row, P.n - 1u);
+            let w = load_dense8(n * blocks + b, w_dt);
             wg_tB[ib + phase] = w.lo;
             wg_tB[ib + phase + 64u] = w.hi;
         }
-        v = tile_step(tid, v);
+        v = tile_step(tid, v, blocks - base);
     }
     tile_finish(tid, m0, n0, v);
 }
@@ -2077,7 +2118,7 @@ fn unaligned_product(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, rows: 
         }
     }
     if (rows) {
-        reduce_matrix(m, n, tid, 32u, c0, c1, c2, c3);
+        reduce_matrix(m, n, tid, 32u, TileValues(c0, c1, c2, c3));
     } else {
         reduce_vector(m, n, tid, 32u, cols, c0, true, 0.0);
     }
