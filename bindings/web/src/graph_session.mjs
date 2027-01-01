@@ -55,6 +55,7 @@ const WEBGPU_SUPPORTED_OPS = new Set([
   "rel_shift",
   "embedding",
   "e8_embedding",
+  "zipf_embedding",
   "snake1d",
   "pad",
   "constant",
@@ -200,7 +201,7 @@ function canExecuteOnWebGPU(rawGraph) {
         [attrs.dilation, attrs.dil_h, attrs.dil_w].flat().some(d => d != null && Number(d) !== 1))) return false;
     // Floating-point GPU kernels cannot preserve wide integral values.
     if (["I32", "I64"].includes(normalizeDtypeStr(inputs[0]?.dtype)) &&
-        !["reshape", "embedding", "e8_embedding", "where", "cast", "transpose", "permute", "slice", "concat", "gather", "kv_cache_update"].includes(opName)) {
+        !["reshape", "embedding", "e8_embedding", "zipf_embedding", "where", "cast", "transpose", "permute", "slice", "concat", "gather", "kv_cache_update"].includes(opName)) {
       return false;
     }
   }

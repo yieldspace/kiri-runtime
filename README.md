@@ -242,7 +242,7 @@ Sessions accept two files:
 
 ### Trellis projections and Zipf embeddings
 
-Use `export_kiri_graph` or `export_kiri_bundle` with a `TrellisVQLinear` or `ZipfMixedEmbedding` from [KIRI](https://github.com/yieldspace/kiri). Export and run with matching versions of the runtime. Older readers can miss the signed row map on Zipf embeddings.
+Use `export_kiri_graph` or `export_kiri_bundle` with a `TrellisVQLinear` or `ZipfMixedEmbedding` from [KIRI](https://github.com/yieldspace/kiri). Zipf graphs require a runtime with `zipf_embedding` support. Older runtimes reject the new operator at load time.
 
 - Projections with the same input and rotation can share one FP32 Walsh–Hadamard transform. CPU, WASM and CUDA can also group compatible projections into a single dispatch. Sparse outliers and embedded low-rank corrections use the original input.
 - Zipf stores the two compressed tables and one `int32[V]` row map. A nonnegative entry selects a hot row, and a negative entry selects cold row `~entry`. When only the sum is needed, the two lookups write to disjoint rows of the result. No dense vocabulary matrix is needed.

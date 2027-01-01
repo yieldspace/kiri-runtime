@@ -5634,7 +5634,9 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.f0 = static_cast<float>(factor);
             cop.scale_bias = static_cast<float>(od.attrs.get_double("bias", 0.0));
         }
-        else if (name == "embedding") {
+        // Both Zipf partitions use the same signed row map. A codes tensor
+        // selects the E8 decoder, otherwise the partition uses ordinary rows.
+        else if (name == "embedding" || (name == "zipf_embedding" && !has_weight_key(od, {"codes"}))) {
             cop.kind = OpKind::Embedding;
             if (!in0_td || !out_td || out_td->shape.empty()) { err = "embedding missing indices input"; return false; }
             cop.w0 = require_weight({"weight", "qweight_packed", "qweight"}, "weight");
@@ -5658,7 +5660,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             cop.M = static_cast<int>(cop.in_numels[0]);
             cop.group_size = static_cast<int>(od.attrs.get_int("group_size", 0));
         }
-        else if (name == "e8_embedding") {
+        else if (name == "e8_embedding" || name == "zipf_embedding") {
             cop.kind = OpKind::E8Embedding;
             if (!in0_td || !out_td || out_td->shape.empty()) { err = "e8_embedding missing indices input"; return false; }
             cop.w0 = require_weight({"codes", "weight_codes", "weight"}, "codes");
@@ -6445,7 +6447,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         if (cop.kind == OpKind::Embedding || cop.kind == OpKind::E8Embedding) {
             if (!optional_weight({"row_map"}, cop.w_row_map)) return false;
             const Str part = od.attrs.get_string("zipf_part", "");
-            if (cop.w_row_map || !part.empty()) {
+            if (name == "zipf_embedding" || cop.w_row_map || !part.empty()) {
                 const auto* map = cop.w_row_map;
                 if (!map || map->dtype != KIRI_DTYPE_I32 || map->shape.size() != 1 ||
                     map->shape[0] <= 0 || map->shape[0] > max_index || (part != "hot" && part != "cold")) {

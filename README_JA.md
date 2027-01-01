@@ -242,7 +242,7 @@ cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_ti
 
 ### Trellis の射影と Zipf 埋め込み
 
-[KIRI](https://github.com/yieldspace/kiri) の `TrellisVQLinear` と `ZipfMixedEmbedding` は `export_kiri_graph` または `export_kiri_bundle` で書き出せます。古いランタイムでは Zipf の行マップを無視する場合があるため、書き出しと実行には同じバージョンを使用してください。
+[KIRI](https://github.com/yieldspace/kiri) の `TrellisVQLinear` と `ZipfMixedEmbedding` は `export_kiri_graph` または `export_kiri_bundle` で書き出せます。Zipf のグラフには `zipf_embedding` 対応のランタイムが必要です。未対応のランタイムでは読み込み時にエラーになります。
 
 - 入力と回転が共通の射影は、FP32 の高速 Walsh–Hadamard 変換を共有できます。CPU、WASM、CUDA では互換性のある射影をまとめて実行します。疎な外れ値と内蔵の低ランク補正には回転前の入力を使います。
 - Zipf は圧縮された 2 つのテーブルと `int32[V]` の行マップを保持します。マップの値が非負なら高頻度側の行、負なら低頻度側の `~entry` 行を参照します。和だけを使う場合は両方のテーブルから出力の各行に直接書き込み、語彙全体を展開しません。

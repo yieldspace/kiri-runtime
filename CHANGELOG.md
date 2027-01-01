@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Export `ZipfMixedEmbedding` as two compressed lookups with a shared row map. Fuse their sum when the partial results are private.
+- Export `ZipfMixedEmbedding` as two compressed `zipf_embedding` lookups with a shared row map. Fuse their sum when the partial results are private.
 - Support optional `KIRI_TRELLIS_INT8=1` activation quantization for single-row ih4 projections on compatible native CPUs.
 
 ### Changed

@@ -593,7 +593,7 @@ function normalizeGraph(graphInput, weightTensors) {
 
   const rawOps = raw.ops || raw.nodes || [];
   const ops = rawOps.map((node, index) => {
-    const op = String(node.op || node.type || "").toLowerCase();
+    let op = String(node.op || node.type || "").toLowerCase();
     const opInputs = Array.isArray(node.inputs) ? node.inputs.map(resolveRef) : [];
     const opOutputs = Array.isArray(node.outputs)
       ? node.outputs.map(resolveRef)
@@ -602,6 +602,10 @@ function normalizeGraph(graphInput, weightTensors) {
         : [];
     const attrs = { ...(node.attrs || {}) };
     const weights = { ...(node.weights || node.params || {}) };
+    if (op === "zipf_embedding") {
+      if (!weights.row_map) throw new Error("zipf_embedding requires a row_map");
+      op = weights.codes ? "e8_embedding" : "embedding";
+    }
 
     // Copy convenience top-level attributes if present
     for (const key of [

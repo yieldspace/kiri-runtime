@@ -1509,6 +1509,9 @@ class _GraphBuilder:
         else:
             raise TypeError(f"Unsupported embedding module {prefix}: {type(mod)!r}")
         if zipf is not None:
+            # An older reader must reject this graph, not silently add both
+            # compressed tables at the original (unmapped) token index.
+            op = "zipf_embedding"
             weights["row_map"], attrs["zipf_part"] = zipf
         return self.emit_op(
             op, [x_t.kiri_tid], out_raw, weights=weights, attrs=attrs, out_name=f"{prefix}.out", sym_exprs=out_sym
