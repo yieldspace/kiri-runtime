@@ -185,7 +185,7 @@ def _build_with_cmake(src_root: Path, out_lib: Path) -> bool:
 
         proc = subprocess.run(cfg_cmd, capture_output=True, text=True)
         if proc.returncode != 0:
-            print(f"[kiri-runtime] CMake configure failed:\n{proc.stderr}")
+            print(f"[kiri-runtime] CMake configure failed:\n{proc.stdout}\n{proc.stderr}")
             return False
         jobs = str(max(1, os.cpu_count() or 1))
         bld_cmd = [
@@ -201,7 +201,7 @@ def _build_with_cmake(src_root: Path, out_lib: Path) -> bool:
         ]
         proc2 = subprocess.run(bld_cmd, capture_output=True, text=True)
         if proc2.returncode != 0:
-            print(f"[kiri-runtime] CMake build failed:\n{proc2.stderr}")
+            print(f"[kiri-runtime] CMake build failed:\n{proc2.stdout}\n{proc2.stderr}")
             return False
         candidates = [
             build_dir / lib_name,

@@ -14,6 +14,10 @@
 #include "hal/kiri_device.hpp"
 #include "kiri_wasm_compat.hpp"
 
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
+
 namespace kiri {
 
 inline void* alloc_aligned64(size_t bytes) {

@@ -16,10 +16,18 @@
 #include <new>
 #endif
 
-#if defined(__wasm__) || defined(__GNUC__) || defined(__clang__)
-#define KIRI_EXPORT __attribute__((visibility("default")))
+#if defined(_WIN32)
+  #if defined(KIRI_RUNTIME_BUILD_SHARED)
+    #define KIRI_EXPORT __declspec(dllexport)
+  #elif defined(KIRI_RUNTIME_USE_SHARED)
+    #define KIRI_EXPORT __declspec(dllimport)
+  #else
+    #define KIRI_EXPORT
+  #endif
+#elif defined(__wasm__) || defined(__GNUC__) || defined(__clang__)
+  #define KIRI_EXPORT __attribute__((visibility("default")))
 #else
-#define KIRI_EXPORT
+  #define KIRI_EXPORT
 #endif
 
 #ifndef KIRI_COMMON_CONSTANTS_DEFINED
