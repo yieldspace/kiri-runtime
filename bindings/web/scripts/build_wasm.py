@@ -54,6 +54,8 @@ _EXPECTED_EXPORTS = (
     "kiri_session_free",
     "kiri_session_backend",
     "kiri_session_stats",
+    "kiri_wasm_session_naive_bytes",
+    "kiri_session_kv_cache_stats",
     "kiri_session_num_inputs",
     "kiri_session_num_outputs",
     "kiri_session_input_info",
@@ -204,6 +206,9 @@ def build_wasm(
         f"-I{core_dir}",
         f"-I{include_dir}",
         "-Wl,--no-entry",
+        # Omit debug names (including the output filename) and compact padded
+        # relocation operands without changing the optimized SIMD instructions.
+        "-Wl,--strip-all,--compress-relocations",
         "-Wl,--export-dynamic",
         "-Wl,--export=__stack_pointer",
         "-Wl,--initial-memory=2097152",

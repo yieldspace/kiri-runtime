@@ -23,8 +23,8 @@ struct CudaStepState {
     int64_t kv_pos;    // write start index in ring buffer (read by KvCacheUpdate)
     int64_t kv_start;  // logical ring start index (read by SDPA & Materialize)
     int64_t cur_pos;   // current decode position for GPU-only generate()
+    int64_t first_sample;
     int32_t stop_hit;  // 1-based stop index within the current token chunk
-    int32_t first_sample;
     int32_t max_samples;
     int32_t num_stop_ids;
 };
@@ -109,6 +109,7 @@ struct RopeParams {
     int64_t rope_offset;
     uint32_t is_bthd, interleaved, has_dyn_pos;
     uint32_t x_dt, pos_dt, y_dt;
+    float attention_factor;
 };
 
 struct KvUpdateParams {
@@ -2412,7 +2413,10 @@ __global__ void kiri_cuda_rope(
     }
     float ang = float(eff + int64_t(t)) * __ldg(inv_freq + i);
     float s, c;
-    __sincosf(ang, &s, &c);
+    // Accurate argument reduction matters at large rotary positions.
+    sincosf(ang, &s, &c);
+    s *= p.attention_factor;
+    c *= p.attention_factor;
     uint64_t base = uint64_t(v) * uint64_t(p.D);
     if (p.interleaved == 0u) {
         float x0 = load_f32_d(x, base + i, p.x_dt);
@@ -2494,14 +2498,17 @@ template<int D, bool Norm>
 struct HeadTransform {
     float gamma[D / 32], sine[D / 64], cosine[D / 64];
 
-    __device__ __forceinline__ void prepare(const float* w, const float* freq, float p, unsigned lane) {
+    __device__ __forceinline__ void prepare(const float* w, const float* freq, float p, unsigned lane, float gain) {
         if constexpr (Norm) {
             #pragma unroll
             for (unsigned j = 0; j < D / 32; ++j) gamma[j] = w[lane + j * 32];
         }
         #pragma unroll
-        for (unsigned j = 0; j < D / 64; ++j)
-            __sincosf(p * freq[lane + j * 32], &sine[j], &cosine[j]);
+        for (unsigned j = 0; j < D / 64; ++j) {
+            sincosf(p * freq[lane + j * 32], &sine[j], &cosine[j]);
+            sine[j] *= gain;
+            cosine[j] *= gain;
+        }
     }
 
     __device__ __forceinline__ void apply(const float* x, float eps, unsigned lane, float* y) const {
@@ -2535,7 +2542,7 @@ __global__ void kiri_cuda_decode_qkv(
     const float* q, const float* k, const float* v, const float* qw, const float* kw,
     const float* q_freq, const float* k_freq, const int64_t* pos,
     float* query, float* cache_k, float* cache_v, const CudaStepState* state,
-    unsigned heads, unsigned kv_heads, unsigned stride, int64_t offset, float eps_q, float eps_k
+    unsigned heads, unsigned kv_heads, unsigned stride, int64_t offset, float2 gain, float eps_q, float eps_k
 ) {
     const unsigned lane = threadIdx.x;
     const bool is_q = blockIdx.x < heads;
@@ -2554,7 +2561,7 @@ __global__ void kiri_cuda_decode_qkv(
     const float p = float(offset + (pos ? *pos : 0));
     float* y = is_q ? query + h * D : cache_k + (size_t(h) * stride + state->kv_pos) * D;
     HeadTransform<D,Norm> transform;
-    transform.prepare(w, freq, p, lane);
+    transform.prepare(w, freq, p, lane, is_q ? gain.x : gain.y);
     wait_for_input();
     transform.apply(x, is_q ? eps_q : eps_k, lane, y);
 }
@@ -2570,7 +2577,7 @@ __global__ void kiri_cuda_tiled_decode(
     const float* q, const float* k, const float* v, const float* qw, const float* kw,
     const float* q_freq, const float* k_freq, const int64_t* pos,
     float* output, float* cache_k, float* cache_v, const CudaStepState* state,
-    unsigned group, unsigned stride, int64_t offset, float eps_q, float eps_k, float scale
+    unsigned group, unsigned stride, int64_t offset, float2 gain, float eps_q, float eps_k, float scale
 ) {
     constexpr unsigned D = 32 * sizeof(Vec) / sizeof(float);
     constexpr unsigned W = Tile == kShortKv ? 16 : 8, T = Tile / W;
@@ -2606,7 +2613,7 @@ __global__ void kiri_cuda_tiled_decode(
     const bool query = warp == 0, prepare = query || (!base && warp == 1);
     HeadTransform<D,Norm> transform;
     if (prepare) transform.prepare(query ? qw : kw, query ? q_freq : k_freq,
-                                   float(offset + (pos ? *pos : 0)), lane);
+                                   float(offset + (pos ? *pos : 0)), lane, query ? gain.x : gain.y);
     wait_for_input();
     if (prepare) {
         transform.apply(query ? q + h * D : k + kh * D, query ? eps_q : eps_k,
@@ -3097,7 +3104,7 @@ __device__ __forceinline__ void set_token_d(
 
 __global__ void kiri_cuda_set_step_token(
     uint8_t* tok_slot, uint32_t tok_dt, uint8_t* pos_slot, uint32_t pos_dt,
-    CudaStepState* state, int64_t tok, int32_t prompt_idx, int64_t max_len
+    CudaStepState* state, int64_t tok, int64_t prompt_idx, int64_t max_len
 ) {
     set_token_d(tok_slot, tok_dt, pos_slot, pos_dt, tok, prompt_idx, state, max_len);
 }

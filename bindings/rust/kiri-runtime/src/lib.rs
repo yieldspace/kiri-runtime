@@ -3,7 +3,7 @@
 //! Provides two layers over the zero-dependency C++20 SIMD core:
 //! 1. **Static-Arena Graph IR Session** (`KiriSession`):
 //!    - Zero-copy mmap `model.safetensors` loading (`KiriSession::load`) or in-memory (`KiriSession::from_bytes`)
-//!    - Exact static activation arena planning with ZERO heap allocations during `run()`
+//!    - Static activation arena planning, with demand allocation for optional paged KV
 //!    - Borrow-checked zero-copy output slice access (`output_f32`)
 //! 2. **Direct Fused Kernel Helpers**:
 //!    - `e8_linear_f32`, `fwht_block_f32`, `fwht_e8_linear_f32`, `w4_linear_f32`, `set_num_threads`
@@ -865,6 +865,16 @@ impl KiriSession {
             return Err(KiriError::from_status(rc, "stats", Some(self.raw)));
         }
         Ok(SessionStats::from(raw_stats))
+    }
+
+    /// KV capacity, allocated pages, and the first slot's absolute position.
+    pub fn kv_cache_stats(&self) -> Result<sys::KiriKvCacheStats, KiriError> {
+        let mut stats = sys::KiriKvCacheStats::default();
+        let rc = unsafe { sys::kiri_session_kv_cache_stats(self.raw, &mut stats) };
+        if rc != 0 {
+            return Err(KiriError::from_status(rc, "kv_cache_stats", Some(self.raw)));
+        }
+        Ok(stats)
     }
 
     /// Temporary kernel and graph buffers reserved outside the activation arena.

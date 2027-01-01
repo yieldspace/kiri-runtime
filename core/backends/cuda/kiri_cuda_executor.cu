@@ -758,7 +758,8 @@ public:
         const int64_t steps = int64_t(prompt_len) + std::max(0, cfg.max_new_tokens - 1);
         for (const auto& slot : sess.kv_cache_slots) {
             if (slot.layout.materialize || slot.cur_len != first.cur_len ||
-                slot.layout.start != first.layout.start || slot.max_len != max_len ||
+                slot.layout.start != first.layout.start || slot.layout.position != first.layout.position ||
+                slot.max_len != max_len ||
                 (!slot.ring && steps > max_len - first.cur_len)) return KIRI_ERR_UNSUPPORTED;
         }
 
@@ -769,17 +770,19 @@ public:
         int rc = kiri_session_set_input(&sess, tok_name, prompt_ids, KIRI_DTYPE_I64,
                                         one, static_cast<int>(token.max_shape.size()));
         if (rc != KIRI_OK) return rc;
+        const int64_t start_pos = first.layout.position;
         uint8_t* pos_ptr = nullptr;
+        const uint8_t* host_pos = nullptr;
         uint32_t pos_dt = 6u;
         if (pos_name) {
             auto pit = sess.input_name_to_idx.find(pos_name);
             if (pit == sess.input_name_to_idx.end()) return KIRI_ERR_NOT_FOUND;
             if (pit->second == tit->second) return KIRI_ERR_UNSUPPORTED;
             const auto& pos = sess.graph.tensors[pit->second];
-            int64_t zero = 0;
-            rc = kiri_session_set_input(&sess, pos_name, &zero, KIRI_DTYPE_I64,
+            rc = kiri_session_set_input(&sess, pos_name, &start_pos, KIRI_DTYPE_I64,
                                         one, static_cast<int>(pos.max_shape.size()));
             if (rc != KIRI_OK) return rc;
+            host_pos = sess.arena + pos.arena_offset;
             pos_ptr = d_arena_ + pos.arena_offset;
             pos_dt = static_cast<uint32_t>(pos.dtype);
         }
@@ -898,8 +901,8 @@ public:
         h_step_state_->kv_len = first.cur_len + replay;
         h_step_state_->kv_start = first.layout.start;
         h_step_state_->kv_pos = first.cur_len;
-        h_step_state_->cur_pos = prefill ? prompt_len - 1 : 0;
-        h_step_state_->first_sample = prompt_len - 1;
+        h_step_state_->cur_pos = start_pos + (prefill ? prompt_len - 1 : 0);
+        h_step_state_->first_sample = start_pos + prompt_len - 1;
         h_step_state_->max_samples = cfg.max_new_tokens;
         h_step_state_->num_stop_ids = cfg.num_stop_ids;
         if (cudaMemcpyAsync(d_step_state_, h_step_state_, sizeof(CudaStepState),
@@ -911,14 +914,15 @@ public:
         if (prefill) {
             // The input setter populated the whole host span. Rebinding
             // a single token rewrote only its first (identical) element.
-            if (cudaMemcpyAsync(tok_ptr, sess.arena + token.arena_offset, size_t(prompt_len) * sizeof(int64_t),
+            if (cudaMemcpyAsync(tok_ptr, sess.arena + token.arena_offset, size_t(prompt_len) * dtype_nbytes(token.dtype),
                                 cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
-                (pos_ptr && cudaMemsetAsync(pos_ptr, 0, dtype_nbytes(KiriDType(pos_dt)), stream_) != cudaSuccess) ||
+                (pos_ptr && cudaMemcpyAsync(pos_ptr, host_pos, dtype_nbytes(KiriDType(pos_dt)),
+                                            cudaMemcpyHostToDevice, stream_) != cudaSuccess) ||
                 cudaGraphLaunch(prefill, stream_) != cudaSuccess) return fail();
         }
         for (int i = int(replay); i < prompt_len; ++i) {
             kiri_cuda_set_step_token<<<1, 1, 0, stream_>>>(
-                tok_ptr, token.dtype, pos_ptr, pos_dt, d_step_state_, prompt_ids[i], i, max_len);
+                tok_ptr, token.dtype, pos_ptr, pos_dt, d_step_state_, prompt_ids[i], start_pos + i, max_len);
             if (!launch_step(i + 1 < prompt_len)) return fail();
         }
 
@@ -958,7 +962,7 @@ public:
         const int64_t consumed = int64_t(prompt_len) + std::max(0, produced - 1);
         sync_host_kv_metadata(sess, consumed);
         const int64_t last_tok = produced > 1 ? out_tokens[produced - 2] : prompt_ids[prompt_len - 1];
-        const int64_t last_pos = consumed - 1;
+        const int64_t last_pos = start_pos + consumed - 1;
         std::memcpy(sess.arena + token.arena_offset, &last_tok, dtype_nbytes(token.dtype));
         if (pos_ptr) std::memcpy(sess.arena + (pos_ptr - d_arena_), &last_pos, dtype_nbytes(KiriDType(pos_dt)));
         *out_num_tokens = produced;
@@ -1308,6 +1312,7 @@ private:
             slot.layout.shape = s0;
             slot.layout.outer = static_cast<size_t>(op.outer_size);
             slot.layout.inner = static_cast<size_t>(op.inner_size);
+            slot.layout.position += t_new;
             slot.cur_len = min_val(slot.max_len, len);
             if (len >= slot.max_len) {
                 slot.layout.start = (op.in_axis_dim >= slot.max_len) ? 0 :
@@ -1842,6 +1847,9 @@ private:
         const auto* pos = op[qr].flag2 ? reinterpret_cast<const int64_t*>(d_ptr(sess, op[qr].in_tensor_idx[1])) : nullptr;
         const bool stable_pos = !pos ||
             std::find(inputs_.begin(), inputs_.end(), op[qr].in_tensor_idx[1]) != inputs_.end();
+        const float2 gain = make_float2(
+            static_cast<float>(sess.rope_tables[op[qr].rope_table_idx].scaling.attention),
+            static_cast<float>(sess.rope_tables[op[kr].rope_table_idx].scaling.attention));
         auto* keys = d_kv_[op[kc].kv_slot_idx];
         auto* vals = d_kv_[op[vc].kv_slot_idx];
         const auto& slot = sess.kv_cache_slots[op[kc].kv_slot_idx];
@@ -1874,7 +1882,7 @@ private:
                         src(q_src), src(k_src), src(vt), weight(q_src), weight(k_src),
                         bindings_[i+qr].rope_inv_freq, bindings_[i+kr].rope_inv_freq, pos, split ? d_splitk_buf_ : y,
                         reinterpret_cast<float*>(keys), reinterpret_cast<float*>(vals), d_step_state_,
-                        p.H / p.H_kv, p.k_stride, op[qr].rope_offset, op[q_src].f0, op[k_src].f0, p.scale);
+                        p.H / p.H_kv, p.k_stride, op[qr].rope_offset, gain, op[q_src].f0, op[k_src].f0, p.scale);
                     if constexpr (split) {
                         overlap_immutable_reads();
                         kiri_cuda_merge_kv<D,kShortKv><<<p.H,D,0,stream_>>>(
@@ -1899,7 +1907,7 @@ private:
                 src(q_src), src(k_src), src(vt), weight(q_src), weight(k_src),
                 bindings_[i+qr].rope_inv_freq, bindings_[i+kr].rope_inv_freq, pos, d_query_,
                 reinterpret_cast<float*>(keys), reinterpret_cast<float*>(vals), d_step_state_,
-                p.H, p.H_kv, p.k_stride, op[qr].rope_offset, op[q_src].f0, op[k_src].f0);
+                p.H, p.H_kv, p.k_stride, op[qr].rope_offset, gain, op[q_src].f0, op[k_src].f0);
             launch_decode_kv<D>(reinterpret_cast<const uint8_t*>(d_query_), keys, vals, d_ptr(sess, out), p);
         };
         if (a.D == 128) dispatch(std::integral_constant<int,128>{});
@@ -2470,6 +2478,7 @@ private:
                 p.rope_offset = op.rope_offset; p.is_bthd = op.flag0 ? 1u : 0u; p.interleaved = op.flag1 ? 1u : 0u;
                 p.has_dyn_pos = (op.flag2 && op.num_inputs >= 2) ? 1u : 0u;
                 p.x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
+                p.attention_factor = static_cast<float>(tab.scaling.attention);
                 p.pos_dt = p.has_dyn_pos ? static_cast<uint32_t>(op.in_dtypes[1]) : 0u;
                 p.y_dt = static_cast<uint32_t>(op.out_dtype);
                 const unsigned tx = std::min(p.half_dim, 128u);
@@ -2505,6 +2514,7 @@ private:
                     if (!same || t_new >= max_len) slot.layout.start = 0;
                     p.pos = static_cast<uint64_t>((t_new >= max_len) ? 0 : ((slot.layout.start + prev) % max_len));
                     slot.layout.shape = s0; slot.layout.outer = op.outer_size; slot.layout.inner = op.inner_size;
+                    slot.layout.position = (same ? slot.layout.position : 0) + t_new;
                     slot.cur_len = min_val(max_len, prev + t_new);
                     if (slot.cur_len == max_len) slot.layout.start = (static_cast<int64_t>(p.pos) + count) % max_len;
                     slot.layout.pending_readback = false;

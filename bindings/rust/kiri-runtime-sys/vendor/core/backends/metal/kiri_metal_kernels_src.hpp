@@ -1549,6 +1549,7 @@ struct RopeParams {
     uint x_dt;
     uint pos_dt;
     uint y_dt;
+    float attention_factor;
 };
 
 kernel void kiri_rope(
@@ -1572,8 +1573,8 @@ kernel void kiri_rope(
         else eff_off += long(load_f32(pos_buf, 0ul, p.pos_dt));
     }
     float angle = float(eff_off + long(t)) * inv_freq[i];
-    float c = cos(angle);
-    float s = sin(angle);
+    float c = cos(angle) * p.attention_factor;
+    float s = sin(angle) * p.attention_factor;
 
     uint64_t base = uint64_t(v) * uint64_t(p.D);
     if (p.interleaved == 0u) {
