@@ -5,6 +5,20 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2027-01-01
+
+### Added
+
+- **WebGPU Long-Context & Paged KV Cache**: Split graph loading and tiled attention across bounded buffers (`webgpu_graph.mjs`, `paged_kv.mjs`, `graph_common.mjs`, `context.mjs`) with a smaller staged browser package (`build_package.mjs`).
+- **CPU Optimizations**: Overlap-save `Conv1d(K=7)`, BLAS-3 pointwise `Conv1d`/`Conv2d`, Winograd/polyphase `ConvTranspose1d`, automatic L2-resident temporal chunking, and NEON/AVX2 `Snake1d`.
+- **Interactive Demos**: Added Laya Typed-Decisions (`choice`/`score`/`noul`) alongside Qwen3-0.6B in the redesigned GitHub Pages demo.
+
+### Fixed
+
+- **WASM32 64-bit `naive_bytes`**: Allow diagnostic `naive_bytes` above 4 GiB when the planned static arena fits in WASM32 memory.
+- **macOS Rust Builds**: Disable ARM64 SME streaming codegen for `-nodefaultlibs` Rust static source builds (Apple Accelerate handles AMX/SME BLAS-3), linking `libclang_rt.osx` only when reusing prebuilt SME archives.
+- **Security Policy**: Standardized `SECURITY.md` on private GitHub Security Advisories.
+
 ## [0.2.1] - 2027-01-01
 
 ### Fixed
