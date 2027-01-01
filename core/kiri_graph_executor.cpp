@@ -1449,6 +1449,56 @@ inline int padded_index(int idx, int length, PadMode mode) {
     return -1;
 }
 
+#if KIRI_EXEC_CBLAS
+// Share each input window across output channels. Bound the im2col panel to
+// 64 KiB and keep the full reduction in one GEMM, even for long sequences.
+int conv1d_panel_width(const CompiledOp& op) {
+    if (op.K_w <= 1 || op.C_out / op.groups < 8 || op.L_out < 4 ||
+        op.pad_mode != PadMode::Zero || op.in_dtypes[0] != KIRI_DTYPE_F32 ||
+        op.out_dtype != KIRI_DTYPE_F32 || op.w0->dtype != KIRI_DTYPE_F32 ||
+        (op.w1 && op.w1->dtype != KIRI_DTYPE_F32)) return 0;
+    constexpr int capacity = 64 * 1024 / sizeof(float);
+    const int64_t depth = int64_t(op.C_in / op.groups) * op.K_w;
+    if (depth < 16 || depth > capacity / 4) return 0;
+    return min_val(op.L_out, capacity / int(depth));
+}
+
+void conv1d_blas(const CompiledOp& op, int ci, int co, int width, float* panel) {
+    const auto* x = reinterpret_cast<const float*>(op.in_ptrs[0]);
+    const auto* w = reinterpret_cast<const float*>(op.w0->ptr);
+    const auto* bias = op.w1 ? reinterpret_cast<const float*>(op.w1->ptr) : nullptr;
+    auto* y = reinterpret_cast<float*>(op.out_ptr);
+    const int depth = ci * op.K_w;
+    for (int b = 0; b < op.B; ++b) {
+        for (int g = 0; g < op.groups; ++g) {
+            const float* in = x + (size_t(b) * op.C_in + g * ci) * op.L_in;
+            float* out = y + (size_t(b) * op.C_out + g * co) * op.L_out;
+            for (int first = 0; first < op.L_out; ) {
+                const int n = min_val(width, op.L_out - first);
+                for (int c = 0; c < ci; ++c) {
+                    const float* row = in + size_t(c) * op.L_in;
+                    for (int k = 0; k < op.K_w; ++k) {
+                        float* dst = panel + (c * op.K_w + k) * n;
+                        int64_t t = int64_t(first) * op.stride_w - op.pad_w + int64_t(k) * op.dil_w;
+                        for (int j = 0; j < n; ++j, t += op.stride_w)
+                            dst[j] = t >= 0 && t < op.L_in ? row[t] : 0.f;
+                    }
+                }
+                if (bias) {
+                    for (int c = 0; c < co; ++c) {
+                        float* dst = out + size_t(c) * op.L_out + first;
+                        for (int j = 0; j < n; ++j) dst[j] = bias[g * co + c];
+                    }
+                }
+                sgemm_rowmajor(false, false, co, n, depth, 1.f, w + size_t(g) * co * depth,
+                               depth, panel, n, bias ? 1.f : 0.f, out + first, op.L_out);
+                first += n;
+            }
+        }
+    }
+}
+#endif
+
 // A 1x1 NCHW convolution is a matrix product over the contiguous spatial
 // dimension. Tile both dimensions so each input vector feeds four output
 // planes. Keeping channel order and bias in the accumulator preserves the
@@ -3895,6 +3945,11 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (cop.L_out <= 0) {
                 err = "conv1d produced non-positive L_out"; return false;
             }
+#if KIRI_EXEC_CBLAS
+            const uint64_t width = conv1d_panel_width(cop);
+            const uint64_t need = width * (cop.C_in / cop.groups) * cop.K_w * sizeof(float);
+            max_scratch_bytes = max_val(max_scratch_bytes, need);
+#endif
         }
         else if (name == "conv2d") {
             cop.kind = OpKind::Conv2d;
@@ -5885,6 +5940,12 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 conv_pointwise_f32(op, c_in_g, c_out_g, size_t(op.L_out));
                 return KIRI_OK;
             }
+#if KIRI_EXEC_CBLAS
+            if (const int width = conv1d_panel_width(op)) {
+                conv1d_blas(op, c_in_g, c_out_g, width, sess.scratch);
+                return KIRI_OK;
+            }
+#endif
 #if KIRI_EXEC_WASM_SIMD128
             if (conv_rows_wasm(op, c_in_g, c_out_g)) return KIRI_OK;
             const int64_t interior = int64_t(op.L_in) - int64_t(op.K_w - 1) * op.dil_w;
