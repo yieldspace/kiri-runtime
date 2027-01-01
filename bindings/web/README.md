@@ -33,19 +33,26 @@ session.destroy();
 ```js
 import { KiriBundleSession } from "@yieldspace/kiri-runtime/bundle";
 
-const bundleJson = await (await fetch("model/kiri_graph.json")).json();
-const weightsBuf = await (await fetch("model/model.safetensors")).arrayBuffer();
-
-const bundle = await KiriBundleSession.load(bundleJson, weightsBuf, { backend: "auto" });
+const bundle = await KiriBundleSession.load(
+  "model/kiri_graph.json",
+  "model/model.safetensors",
+  { backend: "auto" },
+);
 const outputs = await bundle.runPipeline({ x: { data: inputFloat32, shape: [1, 4] } });
 bundle.destroy();
 ```
 
 ## Transfers and state
 
+Passing URLs to `KiriBundleSession.load` lets the runtime stream weights into a single host buffer or directly into WASM memory. In mixed bundles, the runtime can omit weights used exclusively by previously loaded GPU functions from the WASM copy.
+
+The bundled WASM runtime starts with 2 MiB of linear memory and grows on demand up to 2 GiB. To change the limit, run `python3 scripts/build_wasm.py --max-memory-mb N` from `bindings/web`, replacing `N` with the desired limit in MiB.
+
 Use `await session.run({ outputs: ["logits"], lastStepOutputs: ["logits"] })` to read only the final row. The same options work as the third argument to `bundle.call`. The default reads all outputs. `arenaStats().readback_bytes` counts GPU-to-CPU transfer bytes including alignment. `run_alloc_count` counts WASM allocator calls or WebGPU buffer allocations and excludes JavaScript objects.
 
 For autoregressive pipelines, `lastLogitsOnly: true` returns the final logits vector. Compatible `state_pairs` stay on the same GPU by default. Use `gpuState: false` for host transfer. `reset: false` continues from the consumed token position. Call `resetState()` to discard a sequence or recover after a failed state update.
+
+Streaming callers can select outputs with `await bundle.stepChunk(inputs, { outputs: ["features"] })`. Use the output name from your graph. The session advances all configured state pairs and runs the decoder even with `outputs: []`. Unrequested compatible state stays on the GPU, with one transfer buffer reserved on first use. Omit `outputs` to return every state tensor or set `gpuState: false` for host transfer.
 
 Await each run before changing inputs or starting another run on the same session. Set `strictBackend: true` with an explicit backend to reject unsupported graphs. A supplied runtime remains owned by the caller.
 

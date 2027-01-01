@@ -76,6 +76,28 @@ const WEBGPU_SUPPORTED_OPS = new Set([
 
 const WASM_ALIGN = 64;
 const WEBGPU_ALIGN = 256;
+// Bound the synchronous recording time before yielding for ID readback.
+const GREEDY_BATCH = 64;
+const PREFIX_BATCH = 16;
+const GREEDY_TILE = 1024;
+const SAMPLE_LANES = 256;
+const SAMPLE_MIN_VOCAB = 16384;
+const SAMPLE_PER_LANE = 16;
+const MASS_BUCKETS = 2048;
+const MASS_LANES = 64;
+const SAMPLE_BYTES = Math.max((SAMPLE_LANES * SAMPLE_PER_LANE + 1) * 8,
+  (MASS_LANES * SAMPLE_PER_LANE + 1) * 8 + MASS_BUCKETS * 12);
+const INVALID_LICM_DIMS = new Uint32Array(2);
+
+// Pipeline layouts and shader modules are immutable and device-specific.
+// A bundle's functions share them without retaining any session buffers.
+const GRAPH_PROGRAMS = new WeakMap();
+const FLAT_GRAPH_KERNELS = new Set([
+  "unary_op", "binary_op", "cast_op", "transpose_op", "glu_op",
+  "rel_shift_op", "batch_norm_op", "concat_copy_op", "concat_spans", "slice_op", "gather_take_op",
+  "gather_torch_op", "where_op", "embedding_op", "fill_bias_op",
+  "accum_x_op", "kv_cache_assemble_op", "kv_cache_commit_op", "dense_short_op",
+]);
 
 const SAFETENSORS_DTYPE_TO_KIRI = Object.freeze({
   F32: KIRI_DT.F32,
@@ -462,6 +484,26 @@ function dtypeCode(dt) {
   return 0;
 }
 
+function tensorLayout(name, info, dataLimit) {
+  if (!info || !Array.isArray(info.data_offsets) || info.data_offsets.length !== 2) {
+    throw new Error(`Invalid safetensors entry for '${name}'`);
+  }
+  const [start, end] = info.data_offsets;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end > dataLimit) {
+    throw new Error(`Safetensors offsets out of bounds for '${name}': [${start}, ${end}]`);
+  }
+  const len = end - start;
+  const dtype = String(info.dtype).toUpperCase();
+  const kiriDtype = SAFETENSORS_DTYPE_TO_KIRI[dtype];
+  const shape = info.shape;
+  if (kiriDtype == null || !Array.isArray(shape) ||
+      shape.some(d => !Number.isSafeInteger(d) || d < 0 || d > 0x7fffffff) ||
+      numelOf(shape) * SAFETENSORS_DTYPE_BYTES[dtype] !== len) {
+    throw new Error(`Invalid safetensors dtype, shape or length for '${name}'`);
+  }
+  return { start, len, dtype, kiriDtype, shape };
+}
+
 /**
  * Zero-copy Safetensors binary parser.
  * Produces `Uint8Array` and `DataView` views directly over `safetensorsBuffer` with zero weight copies.
@@ -485,7 +527,7 @@ export function parseSafetensors(safetensorsBuffer) {
   const header = JSON.parse(headerJson);
 
   const dataBase = byteOffset + 8 + headerLen;
-  const dataLimit = byteOffset + byteLength;
+  const dataLimit = byteLength - 8 - headerLen;
   const tensors = new Map();
   let metadata = {};
 
@@ -494,24 +536,8 @@ export function parseSafetensors(safetensorsBuffer) {
       metadata = info || {};
       continue;
     }
-    if (!info || !Array.isArray(info.data_offsets) || info.data_offsets.length !== 2) {
-      throw new Error(`Invalid safetensors entry for '${name}'`);
-    }
-    const [start, end] = info.data_offsets;
+    const { start, len, dtype, kiriDtype, shape } = tensorLayout(name, info, dataLimit);
     const absStart = dataBase + start;
-    const absEnd = dataBase + end;
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || absEnd > dataLimit) {
-      throw new Error(`Safetensors offsets out of bounds for '${name}': [${start}, ${end}]`);
-    }
-    const len = end - start;
-    const dtype = String(info.dtype).toUpperCase();
-    const kiriDtype = SAFETENSORS_DTYPE_TO_KIRI[dtype];
-    const shape = info.shape;
-    if (kiriDtype == null || !Array.isArray(shape) ||
-        shape.some(d => !Number.isSafeInteger(d) || d < 0 || d > 0x7fffffff) ||
-        numelOf(shape) * SAFETENSORS_DTYPE_BYTES[dtype] !== len) {
-      throw new Error(`Invalid safetensors dtype, shape or length for '${name}'`);
-    }
     const bytes = new Uint8Array(buffer, absStart, len);
     const dataView = new DataView(buffer, absStart, len);
 
@@ -537,6 +563,16 @@ export function parseSafetensors(safetensorsBuffer) {
   }
 
   return { metadata, tensors, totalBytes: byteLength };
+}
+
+function transposeAxes(attrs, rank) {
+  const perm = attrs.perm || attrs.dims;
+  if (Array.isArray(perm)) return perm.map(Number);
+  const axes = Array.from({length: rank}, (_, i) => i);
+  const a = ((attrs.dim0 ?? rank - 2) + rank) % rank;
+  const b = ((attrs.dim1 ?? rank - 1) + rank) % rank;
+  [axes[a], axes[b]] = [axes[b], axes[a]];
+  return axes;
 }
 
 /**
@@ -823,17 +859,7 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
     return out;
   }
   if (op === "transpose" || op === "permute") {
-    const rank = in0.length;
-    let perm = attrs.perm || attrs.dims;
-    if (!Array.isArray(perm)) {
-      perm = Array.from({ length: rank }, (_, i) => i);
-      const d0 = ((attrs.dim0 ?? rank - 2) + rank) % rank;
-      const d1 = ((attrs.dim1 ?? rank - 1) + rank) % rank;
-      const tmp = perm[d0];
-      perm[d0] = perm[d1];
-      perm[d1] = tmp;
-    }
-    return perm.map((p) => in0[Number(p)]);
+    return transposeAxes(attrs, in0.length).map(i => in0[i]);
   }
   return in0.slice();
 }
@@ -1022,6 +1048,9 @@ function normalizeGraph(graphInput, weightTensors) {
       "mode",
       "residual",
       "activation",
+      "fused_act",
+      "fused_residual",
+      "fused_residual_alpha",
       "num_groups",
       "output_padding",
       "exponent",
@@ -1136,6 +1165,867 @@ function normalizeGraph(graphInput, weightTensors) {
  *  - Strict `< step` freeing ensures an op's input and output never alias in the same op.
  */
 export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
+  return planArena(graph, alignBytes);
+}
+
+function countWeightUses(graphs) {
+  const uses = new Map();
+  for (const graph of graphs) {
+    for (const op of graph.ops || graph.nodes || []) {
+      for (const name of Object.values(op.weights || op.params || {})) {
+        uses.set(name, (uses.get(name) ?? 0) + 1);
+      }
+    }
+  }
+  return uses;
+}
+
+// Once the GPU sessions have uploaded their weights, WASM needs only
+// tensors referenced by the remaining functions. Include every unresolved
+// graph in case its device initialization falls back to WASM.
+function wasmWeightSubset(parsed, graphs, current) {
+  const first = graphs?.indexOf(current);
+  if (!parsed || !(first > 0) || parsed.totalBytes < (1 << 20)) return;
+  const uses = countWeightUses(graphs.slice(first));
+  const tensors = [];
+  for (const name of uses.keys()) {
+    const tensor = parsed.tensors.get(name);
+    if (!tensor) return;
+    tensors.push(tensor);
+  }
+  // Wide elements first gives every tensor natural alignment without
+  // padding between entries or a second full image in the JS heap.
+  tensors.sort((a, b) => SAFETENSORS_DTYPE_BYTES[b.dtype] - SAFETENSORS_DTYPE_BYTES[a.dtype]);
+  const header = Object.create(null);
+  header.__metadata__ = parsed.metadata;
+  let offset = 0;
+  for (const { name, dtype, shape, byteLength } of tensors) {
+    header[name] = { dtype, shape, data_offsets: [offset, offset + byteLength] };
+    offset += byteLength;
+  }
+  const json = new TextEncoder().encode(JSON.stringify(header));
+  const size = alignUp(json.length, 8);
+  const byteLength = 8 + size + offset;
+  if (byteLength + (1 << 20) > parsed.totalBytes) return;
+  return {
+    byteLength,
+    readInto(destination) {
+      const dst = destination();
+      new DataView(dst.buffer, dst.byteOffset, 8).setBigUint64(0, BigInt(size), true);
+      dst.set(json, 8);
+      dst.fill(32, 8 + json.length, 8 + size);
+      let pos = 8 + size;
+      for (const { bytes } of tensors) {
+        dst.set(bytes, pos);
+        pos += bytes.length;
+      }
+    },
+  };
+}
+
+// Independent quantized projections sharing an activation form a taller
+// matrix. Never repack a tied weight already needed by a different consumer.
+function groupProjections(graph, weights, uses, limit) {
+  const candidates = new Map(), batches = [], short = new Map();
+  for (const op of graph.ops) {
+    const four = op.op === "w4_linear", e8 = op.op === "e8_linear";
+    if ((!four && !e8 && op.op !== "w8_linear") || op.inputs.length !== 1 || op.gpuEpilogue) continue;
+    const input = graph.tensorMeta.get(op.inputs[0]);
+    const output = graph.tensorMeta.get(op.outputs[0]);
+    const k = input.shape.at(-1), n = output.shape.at(-1);
+    const w = op.weights, a = op.attrs;
+    // Short W8 corrections consume an integral number of packed bytes
+    // per arm, even when each row is only four-byte aligned.
+    const shortK = op.op === "w8_linear" && k <= 32 && !(k % 4) && Number(a.group_size || k) >= k;
+    if (input.dtype !== "F32" || output.dtype !== "F32" || (!shortK && (k < 8 || k % 8)) ||
+        n % 4 || typeof input.symShape?.at(-1) === "string" ||
+        !shapesEqual(input.shape.slice(0, -1), output.shape.slice(0, -1))) continue;
+    const level = e8 ? Number(a.k ?? a.k_level ?? 4) : 0;
+    const blocks = e8 ? Number(a.group_blocks ?? 0) : 0;
+    if (e8 && (!(level === 2 || level === 3 || level === 4) ||
+        (w.fwht_signs || w.signs) && !a.pre_rotated || w.lrq_v || w.lrq_u ||
+        blocks < 0 || blocks > 32767 || !Number.isInteger(blocks))) continue;
+    const group = (e8 ? blocks * 8 : Number(a.group_size ?? k)) || k;
+    if ((!shortK && (group < 8 || group % 8)) || w.zeros || w.qzeros || a.symmetric === false) continue;
+    const q = e8 ? (w.codes || w.weight_codes || w.qweight) :
+      (four && w.qweight_packed) || w.qweight || w.weight;
+    const s = w.scales || w.weight_scales;
+    const names = [q, s, w.bias].filter(Boolean);
+    if (names.some(name => uses.get(name) !== 1)) continue;
+    const raw = weights.get(q), scales = weights.get(s), bias = w.bias && weights.get(w.bias);
+    const rowBytes = e8 ? ceilDiv(k * level, 16) : four ? k / 2 : k;
+    if (raw?.dtype !== (four || e8 ? "U8" : "I8") || !shapesEqual(raw.shape, [n, rowBytes]) ||
+        !["F16", "F32"].includes(scales?.dtype) || numelOf(scales.shape) !== n * ceilDiv(k, group) ||
+        (w.bias && (!["F16", "F32"].includes(bias?.dtype) || numelOf(bias.shape) !== n))) continue;
+    const format = JSON.stringify([level, group, scales.dtype, bias?.dtype]);
+    const signature = JSON.stringify([input.name, format]);
+    if (op.op === "w8_linear" && k <= 32) short.set(op, { format, names });
+    if (k % 8 || group % 8) continue;
+    if (!candidates.has(signature)) candidates.set(signature, {});
+    const formats = candidates.get(signature);
+    (formats[op.op] ??= []).push({ op, n, k, names, rows: numelOf(input.shape) / k });
+  }
+
+  // Append low-rank W8 rows to an otherwise standalone W4. Their
+  // packed bytes and scales stay in native order, with a single boundary.
+  for (const formats of candidates.values()) {
+    const w4 = formats.w4_linear, w8 = formats.w8_linear;
+    if (w4?.length === 1 && w4[0].k > 32 && w8?.length <= 2 && w4[0].op.index < w8[0].op.index) {
+      w4.push(...w8);
+      delete formats.w8_linear;
+    }
+    batches.push(...Object.values(formats));
+  }
+  const groups = new Map();
+  for (const arms of batches) {
+    for (let first = 0; first + 1 < arms.length;) {
+      // Prefer two pairs over a triple and a leftover projection.
+      const count = arms.length - first === 4 ? 2 : Math.min(3, arms.length - first);
+      const group = arms.slice(first, first + count);
+      const parts = group[0].names.map((_, i) => group.map(arm => arm.names[i]));
+      if (parts.some(names => names.reduce((s, k) => s + weights.get(k).bytes.byteLength, 0) > limit)) {
+        first++;
+        continue;
+      }
+      const widths = group.map(arm => arm.n);
+      const totalN = widths.reduce((a, b) => a + b, 0);
+      const maxRows = group[0].rows;
+      const byteLength = widths.reduce((s, n) => s + alignUp(n * maxRows * 4, WEBGPU_ALIGN), 0);
+      if (byteLength <= limit) {
+        const outputs = group.map(arm => arm.op.outputs[0]);
+        const mixed = group[0].op.op !== group[1].op.op;
+        groups.set(outputs[0], { widths, totalN, maxRows, byteLength, outputs, parts, mixed, e8: group[0].op.op === "e8_linear" });
+      }
+      first += count;
+    }
+  }
+  return { groups, short };
+}
+
+// Matching horizontal base and low-rank products also permit a single
+// dispatch for the corrections. Their arguments and destinations were
+// already allocated together by the two preceding projections.
+function groupCorrections(groups, short, consumers, weights, limit) {
+  if (!short.size) return;
+  for (const hidden of groups.values()) {
+    if (hidden.accumParts || hidden.swiGLU || !hidden.widths.every(n => n === hidden.widths[0])) continue;
+    const ops = hidden.outputs.map(name => consumers.get(name));
+    const first = short.get(ops[0]);
+    if (!first || !ops.every(op => short.get(op)?.format === first.format &&
+        op.index >= ops[0].index && op.gpuAccum?.alpha === 1)) continue;
+    const target = groups.get(ops[0].gpuAccum.residual);
+    if (!target || target.swiGLU || target.accumParts || target.maxRows !== hidden.maxRows ||
+        !shapesEqual(target.outputs, ops.map(op => op.gpuAccum.residual))) continue;
+    const parts = first.names.map((_, i) => ops.map(op => short.get(op).names[i]));
+    if (parts.some(names => names.reduce((n, w) => n + weights.get(w).bytes.byteLength, 0) > limit)) continue;
+
+    const outputs = ops.map(op => op.outputs[0]);
+    const { widths, totalN, maxRows, byteLength } = target;
+    groups.set(outputs[0], {
+      widths, totalN, maxRows, byteLength, outputs, parts, accumParts: true,
+      input: hidden.outputs[0], inputByteLength: hidden.byteLength, outputBase: target.outputs[0],
+    });
+  }
+}
+
+// If the two products are private to one SwiGLU, only its final value
+// ever needs storage. Keep the logical arm order for shape propagation.
+function planProjectionGates(groups, consumers, tensorMeta, views) {
+  for (const group of groups.values()) {
+    const { outputs, widths } = group;
+    if (group.e8 || group.mixed || outputs.length !== 2 || widths[0] !== widths[1]) continue;
+    const i = outputs.findIndex(name => consumers.get(name)?.op === "silu");
+    if (i < 0) continue;
+    const act = consumers.get(outputs[i]).outputs[0];
+    const mul = consumers.get(act);
+    if (mul?.gpuSilu === undefined || views.get(act) !== outputs[i] ||
+        consumers.get(outputs[1 - i]) !== mul) continue;
+    const output = mul.outputs[0];
+    const meta = tensorMeta.get(output);
+    if (meta.dtype !== "F32" || !shapesEqual(meta.shape, tensorMeta.get(outputs[0]).shape)) continue;
+    if (i === 1) for (const part of group.parts) part.reverse();
+    group.swiGLU = { output };
+    group.byteLength /= 2;
+    views.set(output, outputs[0]);
+  }
+}
+
+function scaleValue(op, weights) {
+  const w = weights.get(op.weights.scale);
+  if (w) return w.asFloat32()[0];
+  const a = op.attrs;
+  const value = Number(a.alpha ?? a.scale ?? a.factor ?? 1);
+  if ([a.alpha, a.scale, a.factor].some(x => x != null && Number(x) !== value)) {
+    throw new Error("Conflicting scale attributes");
+  }
+  return value;
+}
+
+function activationMode(op) {
+  if (op?.op === "silu") return 0;
+  if (op?.op === "gelu") return op.attrs.approximate === "tanh" ? 2 : 1;
+  if (op?.op === "relu") return 3;
+  return undefined;
+}
+
+// A projection and the low-rank correction of the same rows can share
+// the first projection's output. A common origin proves equal *active*
+// row counts even when the max shapes hide a dynamic broadcast.
+function planEpilogues(graph, consumers, producers, views, groups) {
+  const { ops, tensorMeta } = graph;
+  const packed = new Set();
+  for (const group of groups.values()) for (const name of group.outputs) packed.add(name);
+  const origin = new Map();
+  const linear = new Set(["linear", "e8_linear", "w4_linear", "w8_linear"]);
+  let accumulations = 0;
+  for (let i = 0; i < ops.length; ++i) {
+    const op = ops[i], x = op.inputs[0], y = op.outputs[0];
+    if (op.gpuIdentity) {
+      const source = views.get(y);
+      origin.set(y, origin.get(source) ?? source);
+    }
+    if (linear.has(op.op) || op.op === "shared_fwht" || op.op === "fwht_block") {
+      origin.set(y, origin.get(x) ?? x);
+    }
+    const conv = op.op === "conv1d" || op.op === "conv2d";
+    if ((!conv && !linear.has(op.op)) || packed.has(y) || op.weights.lrq_u ||
+        op.weights.lrq_v || tensorMeta.get(y).dtype !== "F32") continue;
+    if (op.gpuEpilogue) {
+      if (!op.gpuEpilogue.residual) {
+        op.gpuLinearAct = op.gpuEpilogue.mode;
+        op.gpuEpilogue = null;
+      }
+      continue;
+    }
+    const user = consumers.get(y);
+    const mode = activationMode(user);
+    if (mode !== undefined && !views.has(user.outputs[0]) && tensorMeta.get(user.outputs[0]).dtype === "F32") {
+      op.gpuLinearAct = mode;
+      views.set(user.outputs[0], y);
+    }
+    if (conv) {
+      const out = op.gpuLinearAct === undefined ? y : user.outputs[0];
+      const next = consumers.get(out);
+      const rank = tensorMeta.get(out).shape.length;
+      if (op.op === "conv1d" && (next?.op === "transpose" || next?.op === "permute") &&
+          !views.has(next.outputs[0]) && tensorMeta.get(next.outputs[0]).dtype === "F32" &&
+          shapesEqual(transposeAxes(next.attrs, rank), rank === 2 ? [1, 0] : [0, 2, 1])) {
+        op.gpuTransposeOutput = true;
+        views.set(next.outputs[0], out);
+      }
+      continue;
+    }
+    const add = user;
+    if (op.op === "e8_linear" || (add?.op !== "add" && add?.op !== "residual_add") ||
+        add.gpuResidual || add.gpuScale || add.inputs.length !== 2) continue;
+    const alpha = add.op === "residual_add" ? Number(add.attrs.alpha ?? 1) : 1;
+    const inputs = add.gpuLayout?.inputs ?? add.inputs;
+    const first = inputs[0] === y;
+    if (first && alpha !== 1) continue;
+    const r = inputs[first ? 1 : 0], out = add.gpuLayout?.output ?? add.outputs[0];
+    if (consumers.get(r) !== add || views.has(r) || !linear.has(producers.get(r)?.op) ||
+        origin.get(y) !== origin.get(r)) continue;
+    const shape = tensorMeta.get(y).shape;
+    if (![y, r, out].every(name => tensorMeta.get(name).dtype === "F32" &&
+        shapesEqual(shape, tensorMeta.get(name).shape))) continue;
+    op.gpuAccum = { residual: r, alpha };
+    views.set(y, r);
+    views.set(add.outputs[0], r);
+    accumulations++;
+  }
+  return accumulations;
+}
+
+// Cancel inverse transposes, hoist elementwise additions out of a
+// permutation pair, and share identical transposes across branches.
+function planLayoutViews(graph, consumers, producers, views) {
+  const pinned = new Set(graph.outputs);
+  const axes = new Map(), readers = new Map(), uses = new Map();
+  for (const op of graph.ops) {
+    for (const name of op.inputs) uses.set(name, (uses.get(name) ?? 0) + 1);
+    if (op.op !== "transpose" && op.op !== "permute") continue;
+    const src = op.inputs[0], dst = op.outputs[0];
+    const a = graph.tensorMeta.get(src), b = graph.tensorMeta.get(dst);
+    const perm = transposeAxes(op.attrs, a.shape.length);
+    if (a.dtype !== b.dtype || perm.length > 4 || perm.length !== a.shape.length ||
+        !shapesEqual(perm.map(i => a.shape[i]), b.shape)) continue;
+    axes.set(dst, perm);
+    if (!readers.has(src)) readers.set(src, []);
+    readers.get(src).push(dst);
+  }
+  const inverse = (p, q) => p && q && p.length === q.length && p.every((axis, i) => q[axis] === i);
+  for (const [src, outputs] of readers) {
+    const p = axes.get(src);
+    if (!p || views.has(src) || pinned.has(src) || !outputs.every(dst => inverse(p, axes.get(dst)))) continue;
+    const original = producers.get(src).inputs[0];
+    for (const dst of outputs) {
+      views.set(dst, original);
+      producers.get(dst).gpuIdentity = true;
+    }
+    if (uses.get(src) === outputs.length) {
+      views.set(src, original);
+    } else {
+      // Another consumer still needs the permutation. Its producer cannot
+      // take over that permutation as the unpermuted input stays live.
+      pinned.add(original);
+      consumers.set(original, null);
+    }
+  }
+  for (const [dst, p] of axes) {
+    if (views.has(dst)) continue;
+    const transpose = producers.get(dst), src = transpose.inputs[0];
+    const add = producers.get(src);
+    if (consumers.get(src) !== transpose || (add?.op !== "add" && add?.op !== "residual_add") ||
+        add.inputs.length !== 2 || !add.inputs.every(x => !views.has(x) && consumers.get(x) === add &&
+          inverse(axes.get(x), p))) continue;
+    const inputs = add.inputs.map(name => {
+      const prev = producers.get(name), x = prev.inputs[0];
+      views.set(name, x);
+      if (consumers.get(x) === prev) consumers.set(x, add);
+      return x;
+    });
+    add.gpuLayout = { inputs, output: dst };
+    views.set(dst, src);
+  }
+  for (const [src, outputs] of readers) {
+    const unique = new Map();
+    for (const dst of outputs) {
+      if (views.has(dst)) continue;
+      const key = axes.get(dst).join(",");
+      const first = unique.get(key);
+      if (first === undefined) unique.set(key, dst);
+      else {
+        views.set(dst, first);
+        producers.get(dst).gpuIdentity = true;
+        consumers.set(first, null);
+      }
+    }
+    if (outputs.length > 1 && !pinned.has(src) && uses.get(src) === outputs.length &&
+        outputs.slice(1).every(name => views.get(name) === outputs[0])) {
+      consumers.set(src, producers.get(outputs[0]));
+    }
+  }
+}
+
+// Consume single-use permutations directly in the matrix address
+// calculation. A chain maps each logical dimension back to storage.
+function planMatrixInput(name, op, tensorMeta, producers, consumers, views) {
+  const rank = tensorMeta.get(name).shape.length;
+  let axes = null;
+  while (!views.has(name) && consumers.get(name) === op) {
+    const prev = producers.get(name);
+    if (prev?.op !== "transpose" && prev?.op !== "permute") break;
+    const src = prev.inputs[0];
+    if (tensorMeta.get(src).dtype !== tensorMeta.get(name).dtype || rank > 4 ||
+        tensorMeta.get(src).shape.length !== rank) break;
+    const perm = transposeAxes(prev.attrs, rank);
+    if (perm.length !== rank || new Set(perm).size !== rank ||
+        !perm.every(i => Number.isInteger(i) && i >= 0 && i < rank)) break;
+    axes = axes ? axes.map(i => perm[i]) : perm;
+    views.set(name, src);
+    name = src;
+    op = prev;
+  }
+  return axes;
+}
+
+function matrixStrides(shape, perm, transpose) {
+  const strides = [0, 0, 0, 0];
+  const rank = shape.length;
+  let stride = 1;
+  for (let i = rank - 1; i >= 0; --i) {
+    const axis = perm ? perm.indexOf(i) : i;
+    if (axis >= rank - 2 || shape[axis] !== 1) strides[4 - rank + axis] = stride;
+    stride *= shape[axis];
+  }
+  if (transpose) [strides[2], strides[3]] = [strides[3], strides[2]];
+  return strides;
+}
+
+// Four source spans and their strides fit in one graph uniform. Include
+// private slices on either side so a sliding window is written just once.
+function planConcat(op, tensorMeta, producers, consumers, views) {
+  const dst = op.outputs[0];
+  const { shape, dtype } = tensorMeta.get(dst);
+  if (op.inputs.length > 4 || !op.inputs.every(name => tensorMeta.get(name).dtype === dtype)) return;
+  const axis = normalizeAxis(op.attrs.axis ?? op.attrs.dim ?? -1, shape.length);
+  const sameAxis = s => s?.op === "slice" &&
+    normalizeAxis(s.attrs.axis ?? s.attrs.dim ?? -1, shape.length) === axis &&
+    tensorMeta.get(s.inputs[0]).dtype === dtype && tensorMeta.get(s.outputs[0]).dtype === dtype;
+  const spans = op.inputs.map(name => {
+    const prev = producers.get(name);
+    if (!views.has(name) && consumers.get(name) === op && sameAxis(prev)) {
+      const src = prev.inputs[0];
+      views.set(name, src);
+      return { src, crop: prev.attrs };
+    }
+    return { src: name };
+  });
+  const next = consumers.get(dst);
+  const crop = sameAxis(next) ? next : null;
+  if (crop) views.set(crop.outputs[0], dst);
+  op.gpuJoin = { axis, spans, crop };
+}
+
+// The tiled shader assigns eight lanes to a key, caches one query in
+// 256 shared floats and reduces value stripes with 128 invocations.
+function supportsAttentionTile(d, dv) {
+  return d >= 8 && d <= 256 && dv <= 128;
+}
+
+// A private BHTD cache consumed directly by attention needs no contiguous
+// mirror. When both normalized rotary inputs are ready, the key commit can
+// also write the query and put the rotated keys directly into ring slots.
+function planAttentionCaches(graph, producers, consumers, views, limit) {
+  const { ops, tensorMeta } = graph;
+  const normalized = new Map();
+  let pairs = 0;
+  const eligible = op => {
+    const rope = op.gpuRope;
+    const x = tensorMeta.get(op.inputs[0]);
+    return x.dtype === "F32" && (op.weights.weight || op.weights.gamma) &&
+      x.shape.length === 4 && typeof x.symShape?.at(-1) !== "string" &&
+      !rope.weights.cos && !rope.weights.sin && rope.attrs.layout?.toLowerCase() !== "bthd";
+  };
+  const signature = op => {
+    const rope = op.gpuRope, a = rope.attrs;
+    const d = tensorMeta.get(op.inputs[0]).shape.at(-1);
+    return [d, Number(op.attrs.eps ?? 1e-6), Number(a.rotary_dim ?? d),
+      Number(a.theta ?? a.rope_theta ?? a.base ?? 10000), Boolean(a.interleaved),
+      Number(a.pos_offset ?? a.offset ?? 0), rope.inputs[1]];
+  };
+  for (const op of ops) {
+    if (op.gpuRope && eligible(op)) normalized.set(op.gpuRope.outputs[0], op);
+    if (op.op !== "kv_cache_update") continue;
+    const dst = op.outputs[0], src = op.inputs[0];
+    const use = consumers.get(dst);
+    const rank = tensorMeta.get(dst).shape.length;
+    if (use?.op !== "sdpa" || (use.inputs[1] !== dst && use.inputs[2] !== dst) ||
+        use.attrs.layout?.toLowerCase() === "bthd" || normalizeAxis(op.attrs.axis ?? 2, rank) !== rank - 2) continue;
+    op.gpuCacheOnly = true;
+    if (use.inputs[1] !== dst || op.gpuTransposeInput || consumers.get(src) !== op ||
+        consumers.get(use.inputs[0]) !== use) continue;
+    const q = normalized.get(use.inputs[0]), k = normalized.get(src);
+    if (!q || !k || !shapesEqual(signature(q), signature(k))) continue;
+    q.gpuPairSkip = true;
+    views.set(k.outputs[0], k.inputs[0]);
+    op.gpuRopePair = { q, k };
+    // Pack a compatible value ring in the second half of this binding.
+    // Keep its normal commit for active shapes or cursors that diverge.
+    const v = producers.get(use.inputs[2]);
+    const out = tensorMeta.get(dst);
+    const capacity = Number(op.attrs.max_len ?? out.shape[2]);
+    const bytes = alignUp(out.shape[0] * out.shape[1] * capacity * out.shape[3] * 4, WEBGPU_ALIGN);
+    if (v?.op === "kv_cache_update" && v.index > op.index && consumers.get(v.outputs[0]) === use &&
+        (producers.get(v.inputs[0])?.index ?? -1) < op.index && normalizeAxis(v.attrs.axis ?? 2, 4) === 2 &&
+        tensorMeta.get(v.outputs[0]).dtype === "F32" && shapesEqual(tensorMeta.get(v.outputs[0]).shape, out.shape) &&
+        Number(v.attrs.max_len ?? out.shape[2]) === capacity && Boolean(v.attrs.ring) === Boolean(op.attrs.ring) &&
+        2 * bytes <= limit) {
+      op.gpuRopePair.v = v;
+      v.gpuValueFor = op.index;
+      if (out.shape[3] <= 128 && !(out.shape[3] % 64) && use.inputs.length === 3 &&
+          !use.weights.attn_mask && tensorMeta.get(use.outputs[0]).dtype === "F32") {
+        use.gpuInlineKV = op.gpuRopePair;
+      }
+    }
+    pairs++;
+  }
+  return pairs;
+}
+
+// Keep the logical graph intact for shape propagation. Only the private
+// WebGPU execution plan may turn a single-use intermediate into a view.
+// Evaluate private score additions as part of a short-row softmax. Keep
+// their ordinary dispatches for dynamic broadcasts and longer active rows.
+function planSoftmax(op, tensorMeta, producers, consumers, views) {
+  const src = op.inputs[0];
+  const meta = tensorMeta.get(src);
+  const rank = meta.shape.length;
+  const f32 = name => tensorMeta.get(name).dtype === "F32";
+  const privateAdd = (name, user) => {
+    const sum = producers.get(name);
+    return sum?.op === "add" && sum.inputs.length === 2 && !sum.gpuLayout && !sum.gpuResidual && !views.has(name) &&
+      consumers.get(name) === user && f32(name) && sum.inputs.every(f32) ? sum : null;
+  };
+  if (rank > 4 || normalizeAxis(op.attrs.axis ?? op.attrs.dim ?? -1, rank) !== rank - 1) return;
+  const product = consumers.get(op.outputs[0]);
+  if (op.op === "softmax" && rank >= 2 && product?.op === "matmul" && product.index === op.index + 1 &&
+      product.inputs[0] === op.outputs[0] && !product.gpuCrop && product.gpuAxes && !product.gpuAxes.some(Boolean) &&
+      !product.attrs.transpose_a && !product.attrs.transpose_b &&
+      [src, ...product.inputs, product.outputs[0]].every(f32)) {
+    op.gpuSoftmaxProduct = product;
+  }
+  const add = privateAdd(src, op);
+  if (!add) return;
+
+  const first = add.gpuScale?.first ?? shapesEqual(tensorMeta.get(add.inputs[0]).shape, meta.shape);
+  const mask = add.inputs[first ? 1 : 0];
+  const term = add.inputs[first ? 0 : 1];
+  const user = add.gpuScale ? producers.get(term) : add;
+  const base = add.gpuScale ? user.inputs[0] : term;
+  const scores = op.gpuScores = add.gpuScoreInput = {
+    base, mask, alpha: add.gpuScale?.alpha ?? 1, enabled: false,
+  };
+  const sum = privateAdd(base, user);
+  if (!sum || sum.gpuScale || rank < 2) return;
+  const i = sum.inputs.findIndex(name => producers.get(name)?.op === "rel_shift" &&
+    consumers.get(name) === sum && !views.has(name));
+  if (i < 0) return;
+  const shift = producers.get(sum.inputs[i]);
+  if (!f32(shift.inputs[0])) return;
+  scores.base = sum.inputs[1 - i];
+  scores.relative = shift.inputs[0];
+  scores.shifted = shift.outputs[0];
+  shift.gpuScoreInput = sum.gpuScoreInput = scores;
+}
+
+// Propagate equality of active dimensions through the operators that can
+// feed an in-place residual. Matching maximum sizes alone is insufficient:
+// a dynamic length of one can turn an addition into a broadcast.
+function projectionShapes({ inputs, ops, tensorMeta }, weights) {
+  const shapes = new Map(inputs.map(t => [t.name, t.shape.map((d, i) =>
+    typeof t.symShape?.[i] === "string" && t.symShape[i] ? t.symShape[i] : d)]));
+  for (const node of ops) {
+    const { op, attrs, outputs: [dst] } = node;
+    const args = node.inputs.map(name => shapes.get(name));
+    const x = args[0];
+    if (!x) continue;
+    let out;
+    if (["w4_linear", "w8_linear", "e8_linear", "linear", "embedding", "transpose", "permute"].includes(op) ||
+        (op === "sdpa" && args[2])) {
+      out = inferOpOutputShape(op, args, node.weights, attrs, weights, null, tensorMeta.get(dst).shape);
+    } else if (op === "reshape") {
+      const spec = attrs.shape ?? attrs.target_shape;
+      if (!Array.isArray(spec) || spec.some(d => !Number.isInteger(d) || (d < 1 && d !== -1))) continue;
+      const dynamic = x.filter(d => typeof d !== "number");
+      if (!dynamic.length) out = inferOpOutputShape(op, args, node.weights, attrs, weights);
+      else if (dynamic.length === 1 && spec.filter(d => d === -1).length === 1 &&
+          numelOf(x.filter(d => typeof d === "number")) === numelOf(spec.filter(d => d !== -1))) {
+        out = spec.map(d => d === -1 ? dynamic[0] : d);
+      }
+    } else if (op === "kv_cache_update") {
+      out = x.slice();
+      out[normalizeAxis(attrs.axis ?? 2, x.length)] = Symbol();
+    } else if (["rms_norm", "layer_norm", "rope", "silu", "relu", "gelu", "scale", "cast", "shared_fwht"].includes(op) ||
+        (["mul", "add", "sub", "residual_add"].includes(op) && shapesEqual(x, args[1]))) {
+      out = x;
+    }
+    if (out) shapes.set(dst, out);
+  }
+  return shapes;
+}
+
+// Defer normalization to a single projection (including horizontal groups).
+// A preceding projection can first update its dead residual in place. Large
+// active batches retain the standalone normalization and its output slot.
+function planPreRms(graph, weights, rt, consumers, views, groups, allocations) {
+  const { ops, outputs, tensorMeta } = graph;
+  const reads = new Map(outputs.map(name => [name, 1]));
+  for (const op of ops) for (const name of op.inputs) reads.set(name, 1 + (reads.get(name) ?? 0));
+  const proposals = [];
+  const packed = new Set();
+  for (const group of groups.values()) for (const name of group.outputs) packed.add(name);
+  let shapes;
+  for (let i = 0; i + 1 < ops.length; ++i) {
+    const norm = ops[i], leader = ops[i + 1];
+    const input = norm.inputs[0], y = norm.outputs[0];
+    if (norm.op !== "rms_norm" || norm.gpuRope || norm.gpuTransposeOutput || views.has(y) || norm.weights.bias ||
+        !["w4_linear", "w8_linear"].includes(leader.op) || leader.inputs[0] !== y ||
+        leader.gpuAccum || leader.weights.zeros || leader.weights.qzeros || leader.attrs.symmetric === false) continue;
+    const dst = leader.outputs[0], group = groups.get(dst);
+    const weight = norm.weights.weight || norm.weights.gamma;
+    const gamma = weights.get(weight);
+    const eps = Math.fround(Number(norm.attrs.eps ?? 1e-6));
+    const k = tensorMeta.get(y).shape.at(-1), g = Number(leader.attrs.group_size || k);
+    if (reads.get(y) !== (group?.outputs.length ?? 1) || k <= 32 || k % 8 || (g < k && g % 8) ||
+        ![input, y, dst].every(n => tensorMeta.get(n).dtype === "F32") ||
+        !gamma || numelOf(gamma.shape) !== k || !Number.isFinite(eps) || eps <= 0) continue;
+    const n = group?.totalN ?? tensorMeta.get(dst).shape.at(-1);
+    const bits = leader.op === "w4_linear" ? 4 : 8;
+    const gemv = rt._quantPlan(bits, 1, n, k, g, KIRI_DT.F32, Boolean(group?.swiGLU));
+    if (!rt._fusePreRms(gemv, 1, n, k)) continue;
+    shapes ??= projectionShapes(graph, weights);
+    if (shapes.get(input)?.at(-1) !== k) continue;
+    const pre = { input, weight, eps, enabled: false };
+    if (!norm.gpuResidual) {
+      proposals.push({ norm, leader, pre });
+      continue;
+    }
+    const add = ops[i - 1], prev = ops[i - 2];
+    if (!prev || !["w4_linear", "w8_linear"].includes(prev.op) || prev.gpuEpilogue ||
+        prev.gpuAccum || prev.gpuLinearAct !== undefined || proposals.at(-1)?.leader === prev ||
+        add.gpuScale || add.gpuLayout || views.has(input)) continue;
+    const p = prev.outputs[0];
+    if (consumers.get(p) !== add || views.has(p) || packed.has(p)) continue;
+    const first = add.inputs[0] === p;
+    const residual = add.inputs[first ? 1 : 0];
+    const alpha = add.op === "residual_add" ? Number(add.attrs.alpha ?? 1) : 1;
+    const slot = allocations.get(residual);
+    if ((first && alpha !== 1) || views.has(residual) || slot.lastUse !== i ||
+        slot.offset === allocations.get(prev.inputs[0]).offset ||
+        !shapesEqual(slot.shape, allocations.get(p).shape) || !shapesEqual(shapes.get(p), shapes.get(residual))) continue;
+    proposals.push({ norm, leader, pre, prev, accum: { residual, alpha } });
+  }
+  return proposals;
+}
+
+// A cropped private matrix product need not retain rows past the last
+// address its right operand can read. A fixed reshape bounds every
+// dimension even if its single inferred extent shrinks at run time.
+function projectionRows(op, meta, consumers, views, weights) {
+  const projected = op.outputs[0];
+  const width = meta.get(projected).shape.at(-1);
+  if (Number(op.attrs.out_features || weights.get(op.weights.weight)?.shape[0]) !== width) return;
+  let src = projected, user = consumers.get(src);
+  if (user?.op !== "reshape") return;
+  const reshaped = meta.get(user.outputs[0]);
+  const spec = user.attrs.shape || user.attrs.target_shape || reshaped.symShape || reshaped.shape;
+  if (!shapesEqual(reshaped.shape, spec) || views.get(user.outputs[0]) !== src) return;
+  src = user.outputs[0];
+  user = consumers.get(src);
+  while (user?.op === "transpose" || user?.op === "permute") {
+    if (views.get(user.outputs[0]) !== src) return;
+    src = user.outputs[0];
+    user = consumers.get(src);
+  }
+  if (user?.op !== "matmul" || user.inputs[1] !== src || !user.gpuCrop) return;
+  const shape = meta.get(src).shape;
+  const crop = user.gpuCrop.attrs, end = Number(crop.end);
+  const transposed = Boolean(user.attrs.transpose_b);
+  const columns = shape.at(transposed ? -2 : -1);
+  if (shape.length < 2 || shape.length > 4 || crop.chunks !== undefined || crop.split_size !== undefined ||
+      !Number.isSafeInteger(end) || end <= 0 || end >= columns) return;
+  const stride = matrixStrides(shape, user.gpuAxes[1], transposed)[3];
+  return ceilDiv(numelOf(shape) - (columns - end) * stride, width);
+}
+
+function planWebGpuArena(graph, weights, uses, limit, rt) {
+  const { outputs, ops, tensorMeta } = graph;
+  const consumers = new Map(outputs.map(name => [name, null]));
+  const producers = new Map();
+  let views = new Map();
+  const residuals = [];
+  let reshapes = 0, swiglu = 0;
+  for (const op of ops) {
+    for (const name of op.inputs) consumers.set(name, consumers.has(name) ? null : op);
+    for (const name of op.outputs) producers.set(name, op);
+  }
+  planLayoutViews(graph, consumers, producers, views);
+  const isF32 = name => tensorMeta.get(name).dtype === "F32";
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i];
+    const src = op.inputs[0], dst = op.outputs[0];
+    if (views.has(dst)) continue;
+    if (op.op === "concat") planConcat(op, tensorMeta, producers, consumers, views);
+    if (op.op === "matmul") {
+      op.gpuAxes = op.inputs.map(name => planMatrixInput(name, op, tensorMeta, producers, consumers, views));
+      // A private column slice can restrict the product itself. Keep B's
+      // original strides, including any transposes folded into its load.
+      const crop = consumers.get(dst);
+      const rank = tensorMeta.get(dst).shape.length;
+      if (rank >= 2 && crop?.op === "slice" && !views.has(crop.outputs[0]) && isF32(dst) && isF32(crop.outputs[0]) &&
+          isF32(op.inputs[1]) && normalizeAxis(crop.attrs.axis ?? crop.attrs.dim ?? -1, rank) === rank - 1) {
+        op.gpuCrop = crop;
+        views.set(crop.outputs[0], dst);
+      }
+    }
+    if (op.op === "glu" && isF32(dst)) {
+      const next = consumers.get(dst);
+      if ((next?.op === "transpose" || next?.op === "permute") && isF32(next.outputs[0]) &&
+          !views.has(next.outputs[0])) {
+        const rank = tensorMeta.get(dst).shape.length;
+        const axes = Array.from({ length: rank }, (_, i) => i);
+        axes.splice(-2, 2, rank - 1, rank - 2);
+        if (rank >= 2 && shapesEqual(axes, transposeAxes(next.attrs, rank))) {
+          op.gpuTransposeOutput = true;
+          views.set(next.outputs[0], dst);
+        }
+      }
+    }
+    if (op.op === "linear" || op.op === "e8_linear" || op.op === "w4_linear" || op.op === "w8_linear") {
+      const act = op.attrs.fused_act || "none";
+      const residual = Boolean(op.attrs.fused_residual);
+      if (act !== "none" || residual) {
+        const mode = ["silu", "gelu", "gelu_tanh", "relu", "none"].indexOf(act);
+        if (mode < 0) throw new Error("Unsupported fused_act '" + act + "' on " + op.op);
+        if (residual && !op.inputs[1]) throw new Error("fused_residual requires inputs[1] on " + op.op);
+        op.gpuEpilogue = { mode, residual, alpha: Number(op.attrs.fused_residual_alpha ?? 1) };
+      }
+    }
+    if (op.inputs.length === 2 && (op.op === "add" || op.op === "residual_add")) {
+      const norm = ops[i + 1];
+      if ((norm?.op === "rms_norm" || norm?.op === "layer_norm") && norm.inputs[0] === dst &&
+          op.inputs.every(isF32) && isF32(dst) && isF32(norm.outputs[0]) &&
+          shapesEqual(tensorMeta.get(src).shape, tensorMeta.get(op.inputs[1]).shape)) {
+        // Keep both operands live through the reduction. The ordinary add
+        // remains available if dynamic shapes require broadcasting.
+        const inputs = op.gpuScale?.first ? [op.inputs[1], op.inputs[0]] : op.inputs;
+        norm.gpuResidual = op.gpuResidual = { inputs, enabled: false, layer: norm.op === "layer_norm" };
+        residuals.push(norm.gpuResidual);
+      }
+      continue;
+    }
+    if (op.op === "rope" && consumers.get(src) === op && isF32(src) && isF32(dst) &&
+        (op.inputs.length === 1 || (op.inputs.length === 2 && graph.inputs.some(x => x.name === op.inputs[1])))) {
+      const prev = producers.get(src);
+      const norm = views.has(src) ? producers.get(views.get(src)) : prev;
+      const meta = tensorMeta.get(src);
+      const d = meta.shape.at(-1), rot = Number(op.attrs.rotary_dim ?? d);
+      if (norm?.op === "rms_norm" && !norm.gpuResidual && (norm === prev || norm.gpuTransposeOutput) &&
+          (meta.shape.length === 3 || meta.shape.length === 4) &&
+          shapesEqual(meta.shape, tensorMeta.get(dst).shape) &&
+          typeof meta.symShape?.at(-1) !== "string" && Number.isInteger(rot) && rot > 0 && rot <= d && !(rot % 2)) {
+        norm.gpuRope = op;
+        views.set(dst, src);
+      }
+      continue;
+    }
+    if (op.inputs.length !== 1 || op.outputs.length !== 1) continue;
+    const a = tensorMeta.get(src), b = tensorMeta.get(dst);
+    if (a.dtype !== b.dtype || numelOf(a.shape) !== numelOf(b.shape)) continue;
+    const next = consumers.get(dst);
+    if (op.op === "reshape") {
+      reshapes++;
+    } else if (op.op === "scale" && a.dtype === "F32" && next?.op === "add" &&
+               Number(op.attrs.bias ?? 0) === 0 && next.inputs.length === 2 && !next.gpuScale && !next.gpuLayout) {
+      next.gpuScale = { first: next.inputs[0] === dst, alpha: scaleValue(op, weights) };
+    } else if (op.op === "silu" && a.dtype === "F32" && next?.op === "mul" &&
+               next.inputs.length === 2 && next.gpuSilu === undefined) {
+      next.gpuSilu = next.inputs.indexOf(dst);
+      swiglu++;
+    } else if ((op.op === "transpose" || op.op === "permute") && a.shape.length === 4 &&
+               shapesEqual(op.attrs.perm || op.attrs.dims, [0, 2, 1, 3])) {
+      const prev = producers.get(src);
+      if (consumers.get(src) === op && a.dtype === "F32" &&
+          (prev?.op === "rms_norm" || prev?.op === "sdpa" || prev?.op === "matmul")) {
+        prev.gpuTransposeOutput = true;
+      } else if (next?.op === "kv_cache_update" && normalizeAxis(next.attrs.axis ?? 2, 4) === 2) {
+        next.gpuTransposeInput = true;
+      } else {
+        continue;
+      }
+    } else {
+      continue;
+    }
+    views.set(dst, src);
+  }
+  // An explicitly loop-invariant linear can keep its previous projection
+  // in the arena. Cache only large products and bound the extra live data.
+  const retained = new Set(), comparisons = new Map();
+  let budget = Math.min(limit / 4, 32 << 20);
+  for (const op of ops) {
+    if (op.op !== "licm_linear") continue;
+    const src = op.inputs[0], dst = op.outputs[0];
+    const a = tensorMeta.get(src), b = tensorMeta.get(dst);
+    const k = a.shape.at(-1);
+    if (!isF32(src) || !isF32(dst) || k < 32 || numelOf(a.shape) / k < 8 ||
+        b.shape.at(-1) < 16 || numelOf(b.shape) * k < (1 << 20)) continue;
+    const words = numelOf(a.shape);
+    const lanes = Math.min(4096, alignUp(ceilDiv(words, 16), 64));
+    const bytes = 4 * (words + lanes + 3);
+    const rows = projectionRows(op, tensorMeta, consumers, views, weights);
+    const elements = rows ? rows * b.shape.at(-1) : numelOf(b.shape);
+    const cost = alignUp(elements * 4, WEBGPU_ALIGN) + (comparisons.has(src) ? 0 : bytes);
+    if (cost > budget) continue;
+    budget -= cost;
+    retained.add(dst);
+    if (rows) op.gpuPrefixRows = rows;
+    if (!comparisons.has(src)) comparisons.set(src, { bytes, lanes, buffer: null });
+  }
+  const { groups, short } = groupProjections(graph, weights, uses, limit);
+  let accumulations = planEpilogues(graph, consumers, producers, views, groups);
+  planProjectionGates(groups, consumers, tensorMeta, views);
+  for (const op of ops) {
+    if (op.op === "softmax" || op.op === "log_softmax") planSoftmax(op, tensorMeta, producers, consumers, views);
+  }
+  const pairs = planAttentionCaches(graph, producers, consumers, views, limit);
+  let plan = planArena(graph, WEBGPU_ALIGN, views, retained, groups);
+  if (plan.arenaBytes > limit && ops.some(op => op.gpuSoftmaxProduct)) {
+    for (const op of ops) if (op.gpuSoftmaxProduct) op.gpuSoftmaxProduct = null;
+    plan = planArena(graph, WEBGPU_ALIGN, views, retained, groups);
+  }
+  if (plan.arenaBytes > limit && pairs) {
+    for (const op of ops) if (op.gpuInlineKV) op.gpuInlineKV = null;
+    plan = planArena(graph, WEBGPU_ALIGN, views, retained, groups);
+  }
+  if (plan.arenaBytes > limit && retained.size) {
+    retained.clear();
+    comparisons.clear();
+    plan = planArena(graph, WEBGPU_ALIGN, views, retained, groups);
+  }
+  if (plan.arenaBytes > limit && groups.size) {
+    for (const group of groups.values()) if (group.swiGLU) views.delete(group.swiGLU.output);
+    groups.clear();
+    plan = planArena(graph, WEBGPU_ALIGN, views);
+  }
+  const candidates = planPreRms(graph, weights, rt, consumers, views, groups, plan.allocations);
+  if (candidates.length) {
+    const projected = new Map(views);
+    for (const { prev, accum, pre } of candidates) {
+      if (!prev) continue;
+      projected.set(prev.outputs[0], accum.residual);
+      projected.set(pre.input, accum.residual);
+    }
+    const next = planArena(graph, WEBGPU_ALIGN, projected, retained, groups, candidates);
+    if (next.arenaBytes <= limit) {
+      views = projected;
+      plan = next;
+      for (const { norm, leader, pre, prev, accum } of candidates) {
+        norm.gpuPreRms = leader.gpuPreRms = pre;
+        if (prev) {
+          norm.gpuResidual = null;
+          prev.gpuAccum = accum;
+          accumulations++;
+        }
+      }
+    }
+  }
+  groupCorrections(groups, short, consumers, weights, limit);
+  const grouped = new Set();
+  for (const group of groups.values()) {
+    for (let i = 1; i < group.outputs.length; i++) grouped.add(group.outputs[i]);
+  }
+  return { ...plan, views, reshapes, swiglu, residuals, retained, comparisons, groups, grouped, accumulations, pairs };
+}
+
+// Graphs with many outputs can recycle earlier results after copying
+// them directly into the existing readback or recurrent state buffers.
+// Bound the number of extra passes. Token feedback uses the arena itself
+// after the graph and needs all possible logits to stay live.
+function planOutputStages(graph, tensors, outputSet) {
+  if (outputSet.size < 2 || graph.inputs.some(t => t.dtype === "I32" || t.dtype === "I64") ||
+      graph.ops.some(op => op.op === "kv_cache_update")) return;
+  let bytes = 0;
+  for (const name of outputSet) bytes += tensors.get(name).bytes;
+  if (bytes < (4 << 20)) return;
+  const stages = [];
+  const budget = Math.max(2 << 20, Math.ceil(bytes / 8));
+  let names = [], used = 0;
+  const pending = new Set(outputSet);
+  for (const op of graph.ops) {
+    for (const name of op.outputs) {
+      if (!pending.has(name)) continue;
+      const t = tensors.get(name);
+      if (t.firstUse < 0) continue; // Preserve inputs and loop-invariant results.
+      pending.delete(name);
+      names.push(name);
+      used += t.bytes;
+    }
+    if (used < budget || op.index === graph.ops.length - 1) continue;
+    // The following normalization writes both outputs when the add fuses.
+    if (op.gpuResidual && (op.op === "add" || op.op === "residual_add")) continue;
+    for (const name of names) tensors.get(name).lastUse = op.index;
+    stages.push({ names, end: op.index + 1 });
+    names = [];
+    used = 0;
+  }
+  if (!stages.length) return;
+  for (const name of pending) names.push(name);
+  stages.push({ names, end: graph.ops.length });
+  return stages;
+}
+
+function planArena(graph, alignBytes, views, retained, groups, candidates) {
   const { inputs, outputs, ops, tensorMeta } = graph;
   const numOps = ops.length;
   const inputSet = new Set(inputs.map((i) => i.name));
@@ -1159,11 +2049,12 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
       numel,
       bytes,
       alignedBytes: Math.max(alignBytes, alignUp(bytes, alignBytes)),
-      firstUse: inputSet.has(name) ? -1 : numOps,
-      lastUse: inputSet.has(name) || outputSet.has(name) ? numOps : -1,
+      firstUse: inputSet.has(name) || retained?.has(name) ? -1 : numOps,
+      lastUse: inputSet.has(name) || outputSet.has(name) || retained?.has(name) ? numOps : -1,
     });
   }
 
+  const stages = views && planOutputStages(graph, tensors, outputSet);
   for (let i = 0; i < numOps; i++) {
     const op = ops[i];
     for (const outName of op.outputs) {
@@ -1174,6 +2065,85 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
     for (const inName of op.inputs) {
       const t = tensors.get(inName);
       if (t.lastUse < i) t.lastUse = i;
+    }
+    if (views && op.gpuCacheOnly) {
+      const virtual = tensors.get(op.outputs[0]);
+      virtual.storageBytes = virtual.alignedBytes = 0;
+      if (op.gpuRopePair) {
+        const q = tensors.get(op.gpuRopePair.q.inputs[0]);
+        q.lastUse = Math.max(q.lastUse, i);
+      }
+    }
+    if (views && op.gpuInlineKV) {
+      const { q, k, v } = op.gpuInlineKV;
+      for (const source of [q, k, v]) {
+        const x = tensors.get(source.inputs[0]);
+        x.lastUse = Math.max(x.lastUse, i);
+      }
+    }
+    if (op.gpuPrefixRows && retained?.has(op.outputs[0])) {
+      const t = tensors.get(op.outputs[0]);
+      t.storageBytes = op.gpuPrefixRows * t.shape.at(-1) * t.elemBytes;
+      t.alignedBytes = alignUp(t.storageBytes, alignBytes);
+    }
+    const window = op.gpuJoin?.crop ?? op.gpuCrop;
+    if (views && window) {
+      // The full result is a logical shape only. Its sole reader is
+      // fused, so reserve just the cropped destination.
+      const root = tensors.get(op.outputs[0]);
+      const crop = tensors.get(window.outputs[0]);
+      root.storageBytes = crop.bytes;
+      root.alignedBytes = crop.alignedBytes;
+    }
+    if (op.gpuScores || op.gpuSoftmaxProduct) {
+      const { base, mask, relative } = op.gpuScores ?? {};
+      const end = op.gpuSoftmaxProduct?.index ?? i;
+      for (const name of [op.inputs[0], base, mask, relative]) {
+        const t = tensors.get(name);
+        if (t && t.lastUse < end) t.lastUse = end;
+      }
+    }
+    if ((op.op === "rms_norm" || op.op === "layer_norm") && op.gpuResidual) {
+      for (const name of op.gpuResidual.inputs) {
+        const t = tensors.get(name);
+        if (t.lastUse < i) t.lastUse = i;
+      }
+    }
+  }
+  for (const { leader, pre } of candidates ?? []) {
+    const x = tensors.get(pre.input);
+    x.lastUse = Math.max(x.lastUse, leader.index);
+  }
+  if (views) {
+    // Propagate pinning and last uses through chains of views to the one
+    // allocation that owns their bytes. Only that allocation may retire.
+    for (let i = numOps - 1; i >= 0; i--) {
+      const name = ops[i].outputs[0];
+      if (!views.has(name)) continue;
+      const source = tensors.get(views.get(name));
+      source.lastUse = Math.max(source.lastUse, tensors.get(name).lastUse);
+    }
+  }
+
+  if (views) {
+    // Each short decode workgroup privately consumes one raw query head.
+    // Longer queries are first rotated into their separate output. Both
+    // paths can overwrite the expired projection after reading it.
+    const root = name => {
+      let src = tensors.get(name);
+      while (src.alias || views.has(src.name)) src = tensors.get(src.alias ?? views.get(src.name));
+      return src;
+    };
+    for (let i = 0; i < numOps; i++) {
+      const pair = ops[i].gpuInlineKV;
+      if (!pair) continue;
+      const dst = tensors.get(ops[i].outputs[0]);
+      const raw = root(pair.q.inputs[0]);
+      if (raw.lastUse !== i || raw.bytes !== dst.bytes || views.has(dst.name) ||
+          raw === root(pair.k.inputs[0]) || raw === root(pair.v.inputs[0]) ||
+          raw === root(ops[i].inputs[0])) continue;
+      dst.alias = raw.name;
+      raw.lastUse = dst.lastUse;
     }
   }
 
@@ -1201,13 +2171,28 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
 
   function allocateTensor(t) {
     if (allocations.has(t.name)) return;
-    naiveBytes += t.alignedBytes;
+    const group = groups?.get(t.name);
+    const bytes = group?.byteLength ?? t.alignedBytes;
+    naiveBytes += t.storageBytes !== undefined ? alignUp(t.bytes, alignBytes) : bytes;
+    if (!bytes) {
+      recordAllocation(t, 0);
+      return;
+    }
+    if (t.alias || views?.has(t.name)) {
+      const source = allocations.get(t.alias ?? views.get(t.name));
+      allocations.set(t.name, {
+        ...source, name: t.name, shape: t.shape, symShape: t.symShape,
+        size: t.bytes, alignedSize: t.alignedBytes, numel: t.numel,
+        firstUse: t.firstUse, lastUse: t.lastUse,
+      });
+      return;
+    }
 
     let bestIdx = -1;
     let bestSpan = Infinity;
     for (let i = 0; i < freeBlocks.length; i++) {
       const span = freeBlocks[i].end - freeBlocks[i].start;
-      if (span >= t.alignedBytes && span < bestSpan) {
+      if (span >= bytes && span < bestSpan) {
         bestSpan = span;
         bestIdx = i;
       }
@@ -1217,15 +2202,33 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
     if (bestIdx >= 0) {
       const blk = freeBlocks[bestIdx];
       offset = blk.start;
-      blk.start += t.alignedBytes;
+      blk.start += bytes;
       if (blk.start >= blk.end) {
         freeBlocks.splice(bestIdx, 1);
       }
     } else {
       offset = arenaBytes;
-      arenaBytes += t.alignedBytes;
+      arenaBytes += bytes;
     }
+    if (group?.swiGLU) {
+      recordAllocation(t, offset);
+      const other = group.outputs[1];
+      allocations.set(other, { ...allocations.get(t.name), name: other, firstUse: t.firstUse });
+    } else if (group) {
+      // Write every arm at the first projection. Their aligned disjoint
+      // subranges retire independently after their respective last uses.
+      for (const name of group.outputs) {
+        const arm = tensors.get(name);
+        arm.firstUse = t.firstUse;
+        recordAllocation(arm, offset);
+        offset += arm.alignedBytes;
+      }
+    } else {
+      recordAllocation(t, offset);
+    }
+  }
 
+  function recordAllocation(t, offset) {
     let slotId = slotOffsets.get(offset);
     if (slotId === undefined) {
       slotId = nextSlotId++;
@@ -1235,7 +2238,7 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
     allocations.set(t.name, {
       name: t.name,
       offset,
-      size: t.bytes,
+      size: t.storageBytes ?? t.bytes,
       alignedSize: t.alignedBytes,
       numel: t.numel,
       shape: t.shape,
@@ -1246,7 +2249,7 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
       firstUse: t.firstUse,
       lastUse: t.lastUse,
     });
-    if (t.lastUse < numOps) {
+    if (t.alignedBytes && t.lastUse < numOps) {
       if (!retiring.has(t.lastUse)) retiring.set(t.lastUse, []);
       retiring.get(t.lastUse).push({ offset, end: offset + t.alignedBytes });
     }
@@ -1255,6 +2258,7 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
   for (const inp of inputs) {
     allocateTensor(tensors.get(inp.name));
   }
+  if (retained) for (const name of retained) allocateTensor(tensors.get(name));
 
   for (let step = 0; step < numOps; step++) {
     const expired = retiring.get(step - 1);
@@ -1267,6 +2271,7 @@ export function planStaticArena(graph, alignBytes = WASM_ALIGN) {
   return {
     arenaBytes,
     naiveBytes,
+    ...(stages && { stages }),
     numTensors: allocations.size,
     numSlots: slotOffsets.size,
     numOps,
@@ -1301,7 +2306,7 @@ struct OpParams {
     f0: f32,
     f1: f32,
     out_scratch: u32,
-    pad0: u32,
+    extra: u32,
 };
 
 @group(0) @binding(0) var<uniform> U: OpParams;
@@ -1420,7 +2425,161 @@ fn apply_act_f32(x: f32, act: u32) -> f32 {
         let c = 0.7978845608028654 * (x + 0.044715 * x * x * x);
         return 0.5 * x * (1.0 + tanh(c));
     }
-    return max(0.0, x);
+    if (act == 3u) { return max(0.0, x); }
+    return x;
+}
+
+// Greedy decode keeps token IDs on the device. A tie always chooses
+// the smallest index, including ties spanning multiple workgroups.
+fn greedy_reduce(score: f32, index: u32, tid: u32) {
+    wg_reduce[tid] = score;
+    wg_idx[tid] = index;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            let a = wg_reduce[tid];
+            let b = wg_reduce[tid + s];
+            if (b > a || (b == a && wg_idx[tid + s] < wg_idx[tid])) {
+                wg_reduce[tid] = b;
+                wg_idx[tid] = wg_idx[tid + s];
+            }
+        }
+        workgroupBarrier();
+    }
+}
+
+// p0=vocab, p1=logits, p2=last-row start, p3=tiles, p4=logits_f16,
+// p5=token, p6=position, p7=has_position, p8=batch, p9=partial offset.
+@compute @workgroup_size(64)
+fn greedy_tiles(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    let start = wg.x * ${GREEDY_TILE}u;
+    let end = min(U.p0, start + ${GREEDY_TILE}u);
+    var best = -3.402823466e+38;
+    var index = 0xffffffffu;
+    for (var i = start + tid; i < end; i += 64u) {
+        let score = arena_load(U.p1, U.p2 + i, U.p4);
+        if (score > best || (score == best && i < index)) { best = score; index = i; }
+    }
+    greedy_reduce(best, index, tid);
+    if (tid == 0u) {
+        let off = U.p9 + wg.x * 2u;
+        scratch_out[off] = bitcast<u32>(wg_reduce[0]);
+        scratch_out[off + 1u] = wg_idx[0];
+    }
+}
+
+@compute @workgroup_size(64)
+fn greedy_feedback(@builtin(local_invocation_index) tid: u32) {
+    var best = -3.402823466e+38;
+    var index = 0xffffffffu;
+    for (var i = tid; i < U.p3; i += 64u) {
+        let off = U.p9 + i * 2u;
+        let score = bitcast<f32>(scratch_out[off]);
+        let candidate = scratch_out[off + 1u];
+        if (score > best || (score == best && candidate < index)) { best = score; index = candidate; }
+    }
+    greedy_reduce(best, index, tid);
+    if (tid == 0u) {
+        let next = scratch_out[0] + 1u;
+        scratch_out[0] = next;
+        let id = select(wg_idx[0], 0u, wg_idx[0] == 0xffffffffu);
+        scratch_out[next] = id;
+        if (next < U.p8) {
+            // IDs and positions fit in the low word for I32 and I64.
+            arena[U.p5] = id;
+            if (U.p10 != 0u) { arena[U.p5 + 1u] = 0u; }
+            if (U.p7 != 0u) { arena[U.p6] += 1u; }
+        }
+    }
+}
+
+// Partition logits by token ID and compact all scores at or above the
+// smallest partition maximum. With at least k partitions, these include
+// the full top k. For larger draws, summarize the remaining scores as
+// counts and raw extrema. This entry-point family uses the scratch
+// binding atomically because multiple workgroups append in parallel.
+var<workgroup> sample_max: array<u32, ${SAMPLE_LANES}>;
+@group(0) @binding(5) var<storage, read_write> sample_words: array<atomic<u32>>;
+
+fn sample_bits(i: u32) -> u32 {
+    if (U.p4 == 0u) { return arena[U.p1 + U.p2 + i]; }
+    return bitcast<u32>(arena_load(U.p1, U.p2 + i, 1u));
+}
+
+fn sample_key(x: u32) -> u32 {
+    return select(x ^ 0x80000000u, ~x, x >= 0x80000000u);
+}
+
+@compute @workgroup_size(${SAMPLE_LANES})
+fn sample_maxima(@builtin(global_invocation_id) gid: vec3<u32>,
+                 @builtin(num_workgroups) grid: vec3<u32>,
+                 @builtin(local_invocation_index) tid: u32) {
+    var best = 0u;
+    var invalid = false;
+    for (var i = gid.x; i < U.p0; i += grid.x * ${SAMPLE_LANES}u) {
+        let x = sample_bits(i);
+        invalid = invalid || (x & 0x7f800000u) == 0x7f800000u;
+        best = max(best, sample_key(x));
+    }
+    if (invalid) { atomicStore(&sample_words[0], U.p5 + 1u); }
+    atomicMax(&sample_words[U.p6 + tid], best);
+}
+
+@compute @workgroup_size(${SAMPLE_LANES})
+fn sample_candidates(@builtin(global_invocation_id) gid: vec3<u32>,
+                     @builtin(num_workgroups) grid: vec3<u32>,
+                     @builtin(local_invocation_index) tid: u32) {
+    sample_max[tid] = atomicLoad(&sample_words[U.p6 + tid]);
+    workgroupBarrier();
+    for (var s = ${SAMPLE_LANES / 2}u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            let a = sample_max[tid];
+            let b = sample_max[tid + s];
+            sample_max[tid] = select(min(a, b), max(a, b), s >= U.p3);
+        }
+        workgroupBarrier();
+    }
+    let bound = sample_max[0];
+    let raw = select(~bound, bound ^ 0x80000000u, bound >= 0x80000000u);
+    for (var i = gid.x; i < U.p0; i += grid.x * ${SAMPLE_LANES}u) {
+        let x = sample_bits(i);
+        if (sample_key(x) >= bound) {
+            let j = atomicAdd(&sample_words[0], 1u);
+            if (j < U.p5) {
+                atomicStore(&sample_words[2u * j + 2u], i);
+                atomicStore(&sample_words[2u * j + 3u], x);
+            }
+        } else if (U.p7 != 0u) {
+            // The hash is only a locality hint. Save the exact extremal
+            // float bits, so no shader approximation can narrow a bound.
+            let h = (bitcast<f32>(raw) - bitcast<f32>(x)) * U.f0;
+            let j = U.p7 + 3u * min(u32(h), ${MASS_BUCKETS - 1}u);
+            atomicAdd(&sample_words[j], 1u);
+            atomicMax(&sample_words[j + 1u], sample_key(x));
+            atomicMax(&sample_words[j + 2u], ~sample_key(x));
+        }
+    }
+    if (gid.x == 0u) {
+        atomicStore(&sample_words[1], raw);
+    }
+}
+
+// Preserve the 64-lane tree order while reducing synchronization from
+// seven barriers to two. A caller reusing wg_reduce must synchronize first.
+fn sum8(off: u32, stride: u32) -> f32 {
+    let a = wg_reduce[off] + wg_reduce[off + 4u * stride];
+    let b = wg_reduce[off + stride] + wg_reduce[off + 5u * stride];
+    let c = wg_reduce[off + 2u * stride] + wg_reduce[off + 6u * stride];
+    let d = wg_reduce[off + 3u * stride] + wg_reduce[off + 7u * stride];
+    return (a + c) + (b + d);
+}
+
+fn sum64(tid: u32, partial: f32) -> f32 {
+    if (tid < 64u) { wg_reduce[tid] = partial; }
+    workgroupBarrier();
+    if (tid < 8u) { wg_reduce[tid] = sum8(tid, 8u); }
+    workgroupBarrier();
+    return sum8(0u, 1u);
 }
 
 // 1. layer_norm: p0=M, p1=D, p2=in_wOff, p3=out_wOff, p4=has_weight, p5=has_bias, p6=in_f16, f0=eps
@@ -1438,13 +2597,8 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
     for (var j: u32 = tid; j < D; j = j + 64u) {
         sum = sum + arena_load(U.p2, row_base + j, in_f16);
     }
-    wg_reduce[tid] = sum;
-    workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-        if (tid < s) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + s]; }
-        workgroupBarrier();
-    }
-    let mean = wg_reduce[0] / f32(D);
+    let total_sum = sum64(tid, sum);
+    let mean = total_sum / f32(D);
     workgroupBarrier();
 
     var vsum: f32 = 0.0;
@@ -1452,13 +2606,8 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
         let d = arena_load(U.p2, row_base + j, in_f16) - mean;
         vsum = vsum + d * d;
     }
-    wg_reduce[tid] = vsum;
-    workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-        if (tid < s) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + s]; }
-        workgroupBarrier();
-    }
-    let inv_std = inverseSqrt(wg_reduce[0] / f32(D) + U.f0);
+    let total_vsum = sum64(tid, vsum);
+    let inv_std = inverseSqrt(total_vsum / f32(D) + U.f0);
     let has_w = U.p4 != 0u;
     let has_b = U.p5 != 0u;
 
@@ -1470,34 +2619,291 @@ fn layer_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id
     }
 }
 
+// Load wide rows in parallel and keep them in workgroup memory through
+// both reductions. Preserve the 64-lane summation order of the small path.
+// Specializing aligned, cacheable row widths lets the shader compiler
+// eliminate the second chunk and the dynamic reduction bounds.
+override NORM_WIDTH: u32 = 0u;
+var<workgroup> norm_row: array<f32, 2048>;
+
+fn norm_load4(base: u32, j: u32, half: u32) -> vec4<f32> {
+    return vec4<f32>(arena_load(base, j, half), arena_load(base, j + 256u, half),
+                     arena_load(base, j + 512u, half), arena_load(base, j + 768u, half));
+}
+
+fn norm_weight4(j: u32) -> vec4<f32> {
+    return vec4<f32>(ld_w0_f32(j), ld_w0_f32(j + 256u), ld_w0_f32(j + 512u), ld_w0_f32(j + 768u));
+}
+
+fn norm_store4(base: u32, j: u32, x: vec4<f32>) {
+    arena_store_f32(base, j, x.x);
+    arena_store_f32(base, j + 256u, x.y);
+    arena_store_f32(base, j + 512u, x.z);
+    arena_store_f32(base, j + 768u, x.w);
+}
+
+fn row_moment(base: u32, tid: u32, layer: bool, variance: bool, mean: f32) -> f32 {
+    let D = select(U.p1, NORM_WIDTH, NORM_WIDTH != 0u);
+    let residual = select(U.p5 != 0u, U.p12 != 0u && !variance, layer);
+    var sum = 0.0;
+    for (var start = 0u; start < D; start += 2048u) {
+        let count = min(2048u, D - start);
+        if (!layer || !variance || D > 2048u) {
+            var j = tid;
+            for (; j + 768u < count; j += 1024u) {
+                let i = base + start + j;
+                var x: vec4<f32>;
+                if (residual) {
+                    x = norm_load4(U.p8, i, 0u) + U.f1 * norm_load4(U.p9, i, 0u);
+                    norm_store4(U.p2, i, x);
+                } else {
+                    x = norm_load4(U.p2, i, U.p6);
+                }
+                norm_row[j] = x.x;
+                norm_row[j + 256u] = x.y;
+                norm_row[j + 512u] = x.z;
+                norm_row[j + 768u] = x.w;
+            }
+            for (; j < count; j += 256u) {
+                let i = base + start + j;
+                var x: f32;
+                if (residual) {
+                    x = bitcast<f32>(arena[U.p8 + i]) + U.f1 * bitcast<f32>(arena[U.p9 + i]);
+                    arena[U.p2 + i] = bitcast<u32>(x);
+                } else {
+                    x = arena_load(U.p2, i, U.p6);
+                }
+                norm_row[j] = x;
+            }
+            workgroupBarrier();
+        }
+        if (tid < 64u) {
+            for (var j = tid; j < count; j += 64u) {
+                let x = norm_row[j] - mean;
+                sum += select(x, x * x, variance);
+            }
+        }
+        if (D > 2048u) { workgroupBarrier(); }
+    }
+    return sum64(tid, sum);
+}
+
+fn cached_norm(wg: vec3<u32>, tid: u32, layer: bool) {
+    let row = wg.y * U.p7 + wg.x;
+    if (row >= U.p0) { return; }
+    let D = select(U.p1, NORM_WIDTH, NORM_WIDTH != 0u);
+    let base = row * D;
+    var mean = 0.0;
+    if (layer) {
+        mean = row_moment(base, tid, true, false, 0.0) / f32(D);
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(row_moment(base, tid, layer, true, mean) / f32(D) + U.f0);
+    var dst_base = base;
+    if (U.p10 != 0u) {
+        dst_base = (((row / U.p11) / U.p10 * U.p11 + row % U.p11) * U.p10 + row / U.p11 % U.p10) * D;
+    }
+    var j = tid;
+    for (; j + 768u < D; j += 1024u) {
+        var v: vec4<f32>;
+        if (D <= 2048u) {
+            v = vec4<f32>(norm_row[j], norm_row[j + 256u], norm_row[j + 512u], norm_row[j + 768u]);
+        } else { v = norm_load4(U.p2, base + j, U.p6); }
+        v = (v - vec4<f32>(mean)) * inv;
+        if (U.p4 != 0u) { v *= norm_weight4(j); }
+        if (layer && U.p5 != 0u) {
+            v += vec4<f32>(ld_w1_f32(j), ld_w1_f32(j + 256u), ld_w1_f32(j + 512u), ld_w1_f32(j + 768u));
+        }
+        norm_store4(U.p3, dst_base + j, v);
+    }
+    for (; j < D; j += 256u) {
+        var x: f32;
+        if (D <= 2048u) { x = norm_row[j]; }
+        else { x = arena_load(U.p2, base + j, U.p6); }
+        var v = (x - mean) * inv;
+        if (U.p4 != 0u) { v *= ld_w0_f32(j); }
+        if (layer && U.p5 != 0u) { v += ld_w1_f32(j); }
+        arena_store_f32(U.p3, dst_base + j, v);
+    }
+}
+
+@compute @workgroup_size(256)
+fn layer_norm_cached(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    cached_norm(wg, tid, true);
+}
+
+@compute @workgroup_size(256)
+fn rms_norm_cached(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    cached_norm(wg, tid, false);
+}
+
+fn rotary_phase(pair: u32, pos: u32, dim: u32, theta: f32, flags: u32, after_norm: bool) -> vec2<f32> {
+    if ((flags & 4u) != 0u) {
+        let i = pos * (dim >> 1u) + pair;
+        if (after_norm) { return vec2<f32>(ld_w1_f32(i), ld_w2_f32(i)); }
+        return vec2<f32>(ld_w0_f32(i), ld_w1_f32(i));
+    }
+    let angle = f32(pos) * exp(-2.0 * f32(pair) / f32(dim) * log(theta));
+    return vec2<f32>(cos(angle), sin(angle));
+}
+
 // 2. rms_norm: p0=M, p1=D, p2=in_wOff, p3=out_wOff, p4=has_weight, p6=in_f16, p7=gridX, f0=eps
-@compute @workgroup_size(64)
-fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+// p5 optionally adds p8 + f1*p9 into p2. p10,p11 optionally swap the two inner row axes.
+// With RoPE, p8=T, p9=H, p12=rotary_dim, p13=offset, p14=position,
+// p15=flags | position_dtype << 5, f1=theta. RoPE never overwrites a residual.
+fn rms_impl(wg: vec3<u32>, tid: u32, rotate: bool) {
     let row = wg.y * U.p7 + wg.x;
     let M = U.p0;
     let D = U.p1;
     if (row >= M) { return; }
-    let tid = lid.x;
     let row_base = row * D;
     let in_f16 = U.p6;
 
     var vsum: f32 = 0.0;
     for (var j: u32 = tid; j < D; j = j + 64u) {
-        let x = arena_load(U.p2, row_base + j, in_f16);
+        var x: f32;
+        if (!rotate && U.p5 != 0u) {
+            let i = row_base + j;
+            x = bitcast<f32>(arena[U.p8 + i]) + U.f1 * bitcast<f32>(arena[U.p9 + i]);
+            // Each invocation reads back precisely its own elements.
+            arena[U.p2 + i] = bitcast<u32>(x);
+        } else {
+            x = arena_load(U.p2, row_base + j, in_f16);
+        }
         vsum = vsum + x * x;
     }
-    wg_reduce[tid] = vsum;
-    workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-        if (tid < s) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + s]; }
-        workgroupBarrier();
+    let total_vsum = sum64(tid, vsum);
+    let inv_rms = inverseSqrt(total_vsum / f32(D) + U.f0);
+    var dst_base = row_base;
+    if (U.p10 != 0u) {
+        dst_base = (((row / U.p11) / U.p10 * U.p11 + row % U.p11) * U.p10 + row / U.p11 % U.p10) * D;
     }
-    let inv_rms = inverseSqrt(wg_reduce[0] / f32(D) + U.f0);
     let has_w = U.p4 != 0u;
-    for (var j: u32 = tid; j < D; j = j + 64u) {
+    var tail = 0u;
+    if (rotate) {
+        let dim = U.p12;
+        tail = dim;
+        let interleaved = (U.p15 & 1u) != 0u;
+        let r = dst_base / D;
+        var pos = U.p13 + select(r, r / U.p9, (U.p15 & 2u) != 0u) % U.p8;
+        if ((U.p15 & 16u) != 0u) {
+            pos += u32(max(0, load_index_i32(U.p14, 0u, U.p15 >> 5u, 0u)));
+        }
+        for (var pair = tid; pair < dim / 2u; pair += 64u) {
+            let d0 = select(pair, pair * 2u, interleaved);
+            let d1 = d0 + select(dim / 2u, 1u, interleaved);
+            var x0 = arena_load(U.p2, row_base + d0, in_f16) * inv_rms;
+            var x1 = arena_load(U.p2, row_base + d1, in_f16) * inv_rms;
+            if (has_w) {
+                x0 *= ld_w0_f32(d0);
+                x1 *= ld_w0_f32(d1);
+            }
+            let cs = rotary_phase(pair, pos, dim, U.f1, U.p15, true);
+            arena_store_f32(U.p3, dst_base + d0, x0 * cs.x - x1 * cs.y);
+            arena_store_f32(U.p3, dst_base + d1, x1 * cs.x + x0 * cs.y);
+        }
+    }
+    for (var j = tid + tail; j < D; j += 64u) {
         var v = arena_load(U.p2, row_base + j, in_f16) * inv_rms;
         if (has_w) { v = v * ld_w0_f32(j); }
-        arena_store_f32(U.p3, row_base + j, v);
+        arena_store_f32(U.p3, dst_base + j, v);
+    }
+}
+
+@compute @workgroup_size(64)
+fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    rms_impl(wg, tid, false);
+}
+
+@compute @workgroup_size(64)
+fn rms_rope(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    rms_impl(wg, tid, true);
+}
+
+fn qk_weight(i: u32, key: bool) -> f32 {
+    if (key) { return ld_w1_f32(i); }
+    return ld_w0_f32(i);
+}
+
+fn qk_store(i: u32, value: f32, key: bool) {
+    if (key) { scratch_out[i] = bitcast<u32>(value); }
+    else { arena[i] = bitcast<u32>(value); }
+}
+
+// Joint Q/K RMSNorm and RoPE. P6 is the ring cursor for replay. When
+// flag 1024 is set, out_scratch holds the V input offset and the second
+// half of scratch_out is the V ring. The query always stays in the arena.
+// A long incoming chunk retains only its last capacity rows.
+@compute @workgroup_size(64)
+fn rms_rope_commit(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    let global_row = wg.y * U.p7 + wg.x;
+    if (global_row >= U.p0) { return; }
+    let key = global_row >= U.p11;
+    let row = select(global_row, global_row - U.p11, key);
+    let D = U.p1;
+    let H = select(U.p9, U.p10, key);
+    let T = select(U.p8, U.extra, key);
+    let transpose = (U.p15 & select(256u, 512u, key)) != 0u;
+    let t = select(row % T, row / H % T, transpose);
+    let bh = select(row / T, row / H / T * H + row % H, transpose);
+    let x = select(U.p2, U.p4, key) + row * D;
+    var dst = U.p3 + (bh * T + t) * D;
+    if (key) {
+        let skip = T - min(T, U.p5);
+        if (t < skip) { return; }
+        dst = (bh * U.p5 + (U.p6 + t - skip) % U.p5) * D;
+        if ((U.p15 & 1024u) != 0u) {
+            let src_row = select(bh * T + t, (bh / H * T + t) * H + bh % H, (U.p15 & 2048u) != 0u);
+            let value_dst = arrayLength(&scratch_out) / 2u + dst;
+            for (var j = tid; j < D; j += 64u) {
+                scratch_out[value_dst + j] = arena[U.out_scratch + src_row * D + j];
+            }
+        }
+    }
+    var vsum = 0.0;
+    for (var j = tid; j < D; j += 64u) {
+        let v = bitcast<f32>(arena[x + j]);
+        vsum += v * v;
+    }
+    let inv = inverseSqrt(sum64(tid, vsum) / f32(D) + U.f0);
+    var pos = U.p13 + t;
+    if ((U.p15 & 16u) != 0u) {
+        pos += u32(max(0, load_index_i32(U.p14, 0u, (U.p15 >> 5u) & 7u, 0u)));
+    }
+    let dim = U.p12;
+    let interleaved = (U.p15 & 1u) != 0u;
+    for (var pair = tid; pair < dim / 2u; pair += 64u) {
+        let d0 = select(pair, 2u * pair, interleaved);
+        let d1 = d0 + select(dim / 2u, 1u, interleaved);
+        let a = bitcast<f32>(arena[x + d0]) * inv * qk_weight(d0, key);
+        let b = bitcast<f32>(arena[x + d1]) * inv * qk_weight(d1, key);
+        let cs = rotary_phase(pair, pos, dim, U.f1, 0u, false);
+        qk_store(dst + d0, a * cs.x - b * cs.y, key);
+        qk_store(dst + d1, b * cs.x + a * cs.y, key);
+    }
+    for (var j = dim + tid; j < D; j += 64u) {
+        qk_store(dst + j, bitcast<f32>(arena[x + j]) * inv * qk_weight(j, key), key);
+    }
+}
+
+fn projection_value(i: u32) -> f32 {
+    let y = apply_act_f32(arena_load(U.p1, i, U.p2), U.p3);
+    if (U.p4 != 0u) { return arena_load(U.p5, i, U.p6) + U.f0 * y; }
+    return y;
+}
+
+@compute @workgroup_size(64)
+fn projection_epilogue(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let word = gid.y * grid.x * 64u + gid.x;
+    let i = word << U.p2;
+    if (i >= U.p0) { return; }
+    let x = projection_value(i);
+    if (U.p2 != 0u) {
+        var y = 0.0;
+        if (i + 1u < U.p0) { y = projection_value(i + 1u); }
+        arena[U.p1 + word] = pack2x16float(vec2<f32>(x, y));
+    } else {
+        arena[U.p1 + word] = bitcast<u32>(x);
     }
 }
 
@@ -1511,15 +2917,8 @@ fn unary_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     let x = arena_load(U.p1, i, U.p6);
     var y: f32 = x;
     let m = U.p3;
-    if (m == 0u) {
-        y = x / (1.0 + exp(-x));
-    } else if (m == 1u) {
-        y = 0.5 * x * (1.0 + erf_approx(x * 0.7071067811865476));
-    } else if (m == 2u) {
-        let c = 0.7978845608028654 * (x + 0.044715 * x * x * x);
-        y = 0.5 * x * (1.0 + tanh(c));
-    } else if (m == 3u) {
-        y = max(0.0, x);
+    if (m <= 3u) {
+        y = apply_act_f32(x, m);
     } else if (m == 4u) {
         y = x * U.f0 + U.f1;
     } else if (m == 5u) {
@@ -1576,6 +2975,12 @@ fn binary_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgro
         y = a - b;
     } else if (mode == 3u) {
         y = a / b;
+    } else if (mode == 5u) {
+        y = (a / (1.0 + exp(-a))) * b;
+    } else if (mode == 6u) {
+        y = a * (b / (1.0 + exp(-b)));
+    } else if (mode == 7u) {
+        y = U.f0 * a + b;
     } else {
         y = safe_pow(a, b);
     }
@@ -1624,6 +3029,21 @@ fn cast_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
     }
 }
 
+// A short dot product is cheaper in one lane than a workgroup reduction.
+@compute @workgroup_size(64)
+fn dense_short_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let id = gid.y * grid.x * 64u + gid.x;
+    if (id >= U.p0 * U.p1) { return; }
+    let n = id % U.p1;
+    let x = (id / U.p1) * U.p2;
+    var acc = 0.0;
+    for (var k = 0u; k < U.p2; k++) {
+        acc = fma(arena_load(U.p3, x + k, U.p6), ld_w0_f32(n * U.p2 + k), acc);
+    }
+    if (U.p5 != 0u) { acc += ld_w1_f32(n); }
+    arena_store_f32(U.p4, id, acc);
+}
+
 // 6. dense_linear: p0=M, p1=N, p2=K, p3=in_wOff, p4=out_wOff, p5=has_bias, p6=in_f16, p7=accum
 @compute @workgroup_size(64)
 fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -1640,14 +3060,9 @@ fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     for (var j: u32 = tid; j < K; j = j + 64u) {
         acc = fma(arena_load(U.p3, x_base + j, in_f16), ld_w0_f32(w_base + j), acc);
     }
-    wg_reduce[tid] = acc;
-    workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-        if (tid < s) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + s]; }
-        workgroupBarrier();
-    }
+    let total_acc = sum64(tid, acc);
     if (tid == 0u) {
-        var total = wg_reduce[0];
+        var total = total_acc;
         if (U.p5 != 0u) { total = total + ld_w1_f32(n); }
         let out_idx = m * U.p1 + n;
         if (U.p7 != 0u) {
@@ -1663,48 +3078,14 @@ fn dense_linear(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
     }
 }
 
-// 7. dense_linear_ext: reads x from w1 (F32), weight from w0 [N, K], optional bias from w2 [N],
-//    writes (or accumulates if p6!=0) to arena[out_wOff] or scratch_out[out_wOff]
-@compute @workgroup_size(64)
-fn dense_linear_ext(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let n = wg.z * 32768u + wg.x;
-    let m = wg.y;
-    if (n >= U.p1 || m >= U.p0) { return; }
-    let K = U.p2;
-    let tid = lid.x;
-    let x_base = U.p3 + m * K;
-    let w_base = n * K;
-
-    var acc: f32 = 0.0;
-    for (var j: u32 = tid; j < K; j = j + 64u) {
-        acc = fma(ld_w1_f32(x_base + j), ld_w0_f32(w_base + j), acc);
-    }
-    wg_reduce[tid] = acc;
-    workgroupBarrier();
-    for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-        if (tid < s) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + s]; }
-        workgroupBarrier();
-    }
-    if (tid == 0u) {
-        var total = wg_reduce[0];
-        if (U.p5 != 0u) { total = total + ld_w2_f32(n); }
-        let out_idx = m * U.p1 + n;
-        if (U.p6 != 0u) {
-            var prev: f32 = 0.0;
-            if (U.out_scratch != 0u) {
-                prev = bitcast<f32>(scratch_out[U.p4 + out_idx]);
-            } else {
-                prev = bitcast<f32>(arena[U.p4 + out_idx]);
-            }
-            total = total + prev;
-        }
-        arena_store_f32(U.p4, out_idx, total);
-    }
+// 8. matmul_op: 2D/3D/4D batched matmul with transpose_a, transpose_b, scale, and F16 inputs
+//    p0=M, p1=N, p2=K, p3=flags, p4=B1, p5=a_wOff, p6=b_wOff, p7=out_wOff
+//    p8..11=batch strides, p12..15=A row/column and B row/column strides, f0=scale
+fn matrix_row(batch: u32, m: u32) -> u32 {
+    if ((U.p3 & 4u) != 0u) { return (batch / U.p4 * U.p0 + m) * U.p4 + batch % U.p4; }
+    return batch * U.p0 + m;
 }
 
-// 8. matmul_op: 2D/3D/4D batched matmul with transpose_a, transpose_b, scale, and F16 inputs
-//    p0=M, p1=N, p2=K, p3=B0, p4=B1, p5=a_wOff, p6=b_wOff, p7=out_wOff
-//    p8=a_b0_s, p9=a_b1_s, p10=b_b0_s, p11=b_b1_s, p12=flags, f0=scale
 @compute @workgroup_size(8, 8, 1)
 fn matmul_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = gid.x;
@@ -1713,27 +3094,141 @@ fn matmul_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let M = U.p0;
     let N = U.p1;
     let K = U.p2;
-    let B0 = U.p3;
     let B1 = U.p4;
-    if (n >= N || m >= M || batch >= B0 * B1) { return; }
+    if (n >= N || m >= M) { return; }
 
     let b0 = batch / B1;
     let b1 = batch % B1;
     let a_base = b0 * U.p8 + b1 * U.p9;
     let b_base = b0 * U.p10 + b1 * U.p11;
-    let trans_a = (U.p12 & 1u) != 0u;
-    let trans_b = (U.p12 & 2u) != 0u;
-    let a_f16 = (U.p12 >> 2u) & 1u;
-    let b_f16 = (U.p12 >> 3u) & 1u;
+    let a_f16 = U.p3 & 1u;
+    let b_f16 = (U.p3 >> 1u) & 1u;
 
     var acc: f32 = 0.0;
     for (var k: u32 = 0u; k < K; k = k + 1u) {
-        let a_idx = a_base + select(m * K + k, k * M + m, trans_a);
-        let b_idx = b_base + select(k * N + n, n * K + k, trans_b);
+        let a_idx = a_base + m * U.p12 + k * U.p13;
+        let b_idx = b_base + k * U.p14 + n * U.p15;
         acc = fma(arena_load(U.p5, a_idx, a_f16), arena_load(U.p6, b_idx, b_f16), acc);
     }
-    let out_idx = batch * (M * N) + m * N + n;
+    let out_idx = matrix_row(batch, m) * N + n;
     arena_store_f32(U.p7, out_idx, acc * U.f0);
+}
+
+// Multiple LICM projections may use the same activation. Compare the
+// actual words once per distinct input and remember both M*K and K.
+@compute @workgroup_size(64)
+fn licm_compare(@builtin(global_invocation_id) gid: vec3<u32>) {
+    var changed = 0u;
+    for (var i = gid.x; i < U.p0; i += U.p3) {
+        let at = 3u + U.p3 + i;
+        let x = arena[U.p2 + i];
+        changed |= x ^ scratch_out[at];
+        scratch_out[at] = x;
+    }
+    scratch_out[3u + gid.x] = changed;
+}
+
+@compute @workgroup_size(64)
+fn licm_finish(@builtin(local_invocation_index) tid: u32) {
+    var changed = 0u;
+    for (var i = tid; i < U.p3; i += 64u) { changed |= scratch_out[3u + i]; }
+    wg_idx[tid] = changed;
+    workgroupBarrier();
+    for (var s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) { wg_idx[tid] |= wg_idx[tid + s]; }
+        workgroupBarrier();
+    }
+    if (tid == 0u) {
+        scratch_out[0] = wg_idx[0] | (scratch_out[1] ^ U.p0) | (scratch_out[2] ^ U.p1);
+        scratch_out[1] = U.p0;
+        scratch_out[2] = U.p1;
+    }
+}
+
+// One 4x4 register block per workgroup. Lanes span K, then perform the
+// 64-way tree reduction in two stages with disjoint sets of eight vectors.
+var<workgroup> mm_sums: array<vec4<f32>, 256>;
+
+fn mm_reduce8(off: u32, stride: u32) -> vec4<f32> {
+    let a = mm_sums[off] + mm_sums[off + 4u * stride];
+    let b = mm_sums[off + stride] + mm_sums[off + 5u * stride];
+    let c = mm_sums[off + 2u * stride] + mm_sums[off + 6u * stride];
+    let d = mm_sums[off + 3u * stride] + mm_sums[off + 7u * stride];
+    return (a + c) + (b + d);
+}
+
+// Flags 8,16 select a dense weight matrix in w0 with an optional bias in w1.
+// Flag 32 enables the input comparison for a retained LICM projection.
+fn matmul_tile(wg: vec3<u32>, tid: u32) {
+    let M = U.p0;
+    let N = U.p1;
+    let K = U.p2;
+    let m = wg.y * 4u;
+    let n = wg.x * 4u;
+    if (m >= M || n >= N) { return; }
+    let b0 = wg.z / U.p4;
+    let b1 = wg.z % U.p4;
+    let a_f16 = U.p3 & 1u;
+    let b_f16 = (U.p3 >> 1u) & 1u;
+    let rows = min(vec4<u32>(m) + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(M - 1u));
+    let cols = min(vec4<u32>(n) + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(N - 1u));
+    let a_base = vec4<u32>(b0 * U.p8 + b1 * U.p9) + rows * U.p12;
+    let b_base = vec4<u32>(b0 * U.p10 + b1 * U.p11) + cols * U.p15;
+    var c0 = vec4<f32>(0.0);
+    var c1 = vec4<f32>(0.0);
+    var c2 = vec4<f32>(0.0);
+    var c3 = vec4<f32>(0.0);
+    for (var k = tid; k < K; k += 64u) {
+        let a = a_base + vec4<u32>(k * U.p13);
+        let b = b_base + vec4<u32>(k * U.p14);
+        var v: vec4<f32>;
+        if ((U.p3 & 8u) != 0u) {
+            v = vec4<f32>(ld_w0_f32(b.x), ld_w0_f32(b.y), ld_w0_f32(b.z), ld_w0_f32(b.w));
+        } else {
+            v = vec4<f32>(arena_load(U.p6, b.x, b_f16), arena_load(U.p6, b.y, b_f16),
+                          arena_load(U.p6, b.z, b_f16), arena_load(U.p6, b.w, b_f16));
+        }
+        c0 = fma(vec4<f32>(arena_load(U.p5, a.x, a_f16)), v, c0);
+        c1 = fma(vec4<f32>(arena_load(U.p5, a.y, a_f16)), v, c1);
+        c2 = fma(vec4<f32>(arena_load(U.p5, a.z, a_f16)), v, c2);
+        c3 = fma(vec4<f32>(arena_load(U.p5, a.w, a_f16)), v, c3);
+    }
+    mm_sums[tid] = c0;
+    mm_sums[tid + 64u] = c1;
+    mm_sums[tid + 128u] = c2;
+    mm_sums[tid + 192u] = c3;
+    workgroupBarrier();
+    if (tid < 32u) {
+        let off = (tid >> 3u) * 64u + (tid & 7u);
+        mm_sums[off] = mm_reduce8(off, 8u);
+    }
+    workgroupBarrier();
+    if (tid < 4u && m + tid < M) {
+        let acc = mm_reduce8(tid * 64u, 1u);
+        let dst = matrix_row(wg.z, m + tid) * N + n;
+        for (var j = 0u; j < 4u && n + j < N; j++) {
+            var value = acc[j] * U.f0;
+            if ((U.p3 & 16u) != 0u) { value += ld_w1_f32(n + j); }
+            arena_store_f32(U.p7, dst + j, value);
+        }
+    }
+}
+
+@compute @workgroup_size(64)
+fn matmul_tiled_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32,
+                   @builtin(num_workgroups) grid: vec3<u32>) {
+    if ((U.p3 & 32u) == 0u) {
+        matmul_tile(wg, tid);
+        return;
+    }
+    // A retained projection usually sees the same input. Bound the
+    // number of workgroups that need to check its comparison result.
+    if (tid == 0u) { wg_idx[0] = w2[0]; }
+    if (workgroupUniformLoad(&wg_idx[0]) == 0u) { return; }
+    for (var row = wg.y; row * 4u < U.p0; row += grid.y) {
+        matmul_tile(vec3<u32>(wg.x, row, wg.z), tid);
+        workgroupBarrier();
+    }
 }
 
 fn sdpa_load_k(i: u32, half_data: u32) -> f32 {
@@ -1748,6 +3243,472 @@ fn sdpa_load_v(i: u32, half_data: u32) -> f32 {
     if (half_data == 0u) { return ld_w2_f32(i); }
     let pair = unpack2x16float(w2[i >> 1u]);
     return select(pair.x, pair.y, (i & 1u) != 0u);
+}
+
+// Compute 16 query-key dots together. The eight lanes for one key do
+// the first three stages of the 64-way reduction in registers. Keep the
+// same pairings as the general path and normalize a tile at a time.
+override SDPA_TAIL: bool = false;
+var<workgroup> sdpa_tile: array<f32, 256>;
+var<workgroup> sdpa_weight: array<f32, 256>;
+
+// Register folds preserve the shared-memory tree's order. Up to sixteen
+// stripes need a single exchange for either the maximum or the sum.
+fn stripe_fold8(i: u32, s: u32, maximum: bool) -> f32 {
+    let x = vec4<f32>(sdpa_tile[i], sdpa_tile[i + s], sdpa_tile[i + 2u*s], sdpa_tile[i + 3u*s]);
+    let y = vec4<f32>(sdpa_tile[i + 4u*s], sdpa_tile[i + 5u*s], sdpa_tile[i + 6u*s], sdpa_tile[i + 7u*s]);
+    if (maximum) {
+        let z = max(x, y);
+        let p = max(z.xy, z.zw);
+        return max(p.x, p.y);
+    }
+    let z = x + y;
+    let p = z.xy + z.zw;
+    return p.x + p.y;
+}
+
+fn stripe_fold16(maximum: bool) -> f32 {
+    let x = stripe_fold8(0u, 2u, maximum);
+    let y = stripe_fold8(1u, 2u, maximum);
+    return select(x + y, max(x, y), maximum);
+}
+
+fn stripe_reduce(tid: u32, x: f32, maximum: bool) -> f32 {
+    sdpa_tile[tid] = x;
+    workgroupBarrier();
+    if (U.p12 > 16u) {
+        if (tid < 16u) { sdpa_tile[tid] = stripe_fold8(tid, 16u, maximum); }
+        workgroupBarrier();
+    }
+    return stripe_fold16(maximum);
+}
+
+fn tile_values(i: u32, stride: u32, first: u32, last: u32) -> vec4<f32> {
+    let half = (U.p11 >> 5u) & 1u;
+    let a = i + min(first, last) * stride;
+    let b = i + min(first + 1u, last) * stride;
+    let c = i + min(first + 2u, last) * stride;
+    let d = i + min(first + 3u, last) * stride;
+    if (U.p14 != 0u && half == 0u) {
+        return vec4<f32>(ld_w2_f32(a), ld_w2_f32(b), ld_w2_f32(c), ld_w2_f32(d));
+    }
+    return vec4<f32>(sdpa_load_v(a, half), sdpa_load_v(b, half), sdpa_load_v(c, half), sdpa_load_v(d, half));
+}
+
+@compute @workgroup_size(128)
+fn sdpa_tiled_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    let tq = wg.x;
+    let b = wg.y / U.p1;
+    let hq = wg.y % U.p1;
+    let hkv = hq / (U.p1 / U.p2);
+    let bhkv = b * U.p2 + hkv;
+    let Tq = U.p3;
+    let Tkv = U.p4;
+    let Dh = U.p5;
+    let Dv = U.p6;
+    if (tq >= Tq || b >= U.p0) { return; }
+
+    let is_bthd = (U.p11 & 2u) != 0u;
+    let q_f16 = (U.p11 >> 3u) & 1u;
+    let k_f16 = (U.p11 >> 4u) & 1u;
+    let row_ht = wg.y * Tq + tq;
+    let row_th = (b * Tq + tq) * U.p1 + hq;
+    let q_base = select(row_ht, row_th, is_bthd) * Dh;
+    let out_base = select(row_ht, row_th, is_bthd != (U.p15 != 0u)) * Dv;
+    var end = Tkv;
+    if ((U.p11 & 1u) != 0u) {
+        end = select(max(tq + Tkv + 1u, Tq) - Tq, min(tq + 1u, Tkv), (U.p11 & 128u) != 0u);
+    }
+    for (var j = tid; j < Dh; j += 128u) {
+        wg_q[j] = arena_load(U.p7, q_base + j, q_f16);
+    }
+    workgroupBarrier();
+
+    let lane = tid & 7u;
+    var acc = 0.0;
+    var m = -3.402823466e+38;
+    var l = 0.0;
+    let shards = max(U.p12, 1u);
+    for (var base = wg.z * 16u; base < end; base += shards * 16u) {
+        let tk = base + (tid >> 3u);
+        let half = (U.p11 >> 5u) & 1u;
+        let limit = min(16u, end - base);
+        var stride = select(Dv, Dv * U.p2, is_bthd);
+        var offset = select(bhkv * Tkv + base, (b * Tkv + base) * U.p2 + hkv, is_bthd) * Dv + tid;
+        var contiguous = true;
+        if (U.p14 != 0u) {
+            let first = (U.p9 + base) % U.p14;
+            contiguous = first + limit <= U.p14;
+            stride = Dv + (Dv & half);
+            offset = (bhkv * U.p14 + first) * stride + tid;
+        }
+        // Load V while K and Q are in flight. Clamp the final partial
+        // stripe to the last valid key, so no stale cache slots are read.
+        var v: array<vec4<f32>, 4>;
+        if (tid < Dv && contiguous) {
+            v[0] = tile_values(offset, stride, 0u, limit - 1u);
+            v[1] = tile_values(offset, stride, 4u, limit - 1u);
+            v[2] = tile_values(offset, stride, 8u, limit - 1u);
+            v[3] = tile_values(offset, stride, 12u, limit - 1u);
+        }
+        var lo = vec4<f32>(0.0);
+        var hi = vec4<f32>(0.0);
+        if (tk < end) {
+            var k_row = select(bhkv * Tkv + tk, (b * Tkv + tk) * U.p2 + hkv, is_bthd);
+            if (U.p13 != 0u) { k_row = bhkv * U.p13 + (U.p8 + tk) % U.p13; }
+            // Cached F16 rows are padded to whole words.
+            let stride_k = select(Dh, Dh + (Dh & k_f16), SDPA_TAIL && U.p13 != 0u);
+            let packed = select(Dh, Dh & ~63u, SDPA_TAIL);
+            for (var j = lane; j < packed; j += 64u) {
+                let k = k_row * stride_k + j;
+                let q0 = vec4<f32>(wg_q[j], wg_q[j + 8u], wg_q[j + 16u], wg_q[j + 24u]);
+                let q1 = vec4<f32>(wg_q[j + 32u], wg_q[j + 40u], wg_q[j + 48u], wg_q[j + 56u]);
+                let k0 = vec4<f32>(sdpa_load_k(k, k_f16), sdpa_load_k(k + 8u, k_f16),
+                                   sdpa_load_k(k + 16u, k_f16), sdpa_load_k(k + 24u, k_f16));
+                let k1 = vec4<f32>(sdpa_load_k(k + 32u, k_f16), sdpa_load_k(k + 40u, k_f16),
+                                   sdpa_load_k(k + 48u, k_f16), sdpa_load_k(k + 56u, k_f16));
+                lo = fma(q0, k0, lo);
+                hi = fma(q1, k1, hi);
+            }
+            // Finish partial head blocks with the same eight lanes.
+            if (SDPA_TAIL) {
+                for (var j = packed + lane; j < Dh; j += 8u) {
+                    lo.x = fma(wg_q[j], sdpa_load_k(k_row * stride_k + j, k_f16), lo.x);
+                }
+            }
+        }
+        let four = lo + hi;
+        let two = four.xy + four.zw;
+        sdpa_weight[tid] = two.x + two.y;
+        workgroupBarrier();
+        if (tid < 16u) {
+            let i = tid * 8u;
+            let a = sdpa_weight[i] + sdpa_weight[i + 4u];
+            let b0 = sdpa_weight[i + 1u] + sdpa_weight[i + 5u];
+            let c = sdpa_weight[i + 2u] + sdpa_weight[i + 6u];
+            let d = sdpa_weight[i + 3u] + sdpa_weight[i + 7u];
+            let score = ((a + c) + (b0 + d)) * U.f0;
+            sdpa_tile[tid] = select(-3.402823466e+38, score, base + tid < end);
+        }
+        workgroupBarrier();
+        let next_m = max(m, stripe_fold16(true));
+        if (tid < 16u) { sdpa_weight[tid] = select(0.0, exp(sdpa_tile[tid] - next_m), tid < limit); }
+        workgroupBarrier();
+        let alpha = exp(m - next_m);
+        m = next_m;
+        if (tid < Dv) {
+            l *= alpha;
+            acc *= alpha;
+            if (contiguous) {
+                for (var j = 0u; j < 4u; j++) {
+                    let i = j * 4u;
+                    let p = vec4<f32>(sdpa_weight[i], sdpa_weight[i + 1u], sdpa_weight[i + 2u], sdpa_weight[i + 3u]);
+                    l += (p.x + p.y) + (p.z + p.w);
+                    acc = fma(p.x, v[j].x, acc);
+                    acc = fma(p.y, v[j].y, acc);
+                    acc = fma(p.z, v[j].z, acc);
+                    acc = fma(p.w, v[j].w, acc);
+                }
+            } else {
+                for (var i = 0u; i < limit; i++) {
+                    l += sdpa_weight[i];
+                    let row = bhkv * U.p14 + (U.p9 + base + i) % U.p14;
+                    acc = fma(sdpa_weight[i], sdpa_load_v(row * stride + tid, half), acc);
+                }
+            }
+        }
+        workgroupBarrier();
+    }
+    if (shards > 1u) {
+        // A shard stores its unnormalized value vector, max and sum.
+        let off = (row_ht * shards + wg.z) * (Dv + 2u);
+        if (tid < Dv) { scratch_out[off + tid] = bitcast<u32>(acc); }
+        if (tid == 0u) {
+            scratch_out[off + Dv] = bitcast<u32>(m);
+            scratch_out[off + Dv + 1u] = bitcast<u32>(l);
+        }
+    } else if (tid < Dv) {
+        arena_store_f32(U.p10, out_base + tid, acc * (1.0 / max(1.0, l)));
+    }
+}
+
+override DECODE_CACHED: bool = true;
+override DECODE_INLINE: bool = false;
+override DECODE_THREADS: u32 = 256;
+var<workgroup> decode_sums: array<f32, DECODE_THREADS>;
+
+// Fold RMS pairs in the same order as the 64-lane norm. Unused lanes
+// of a short head retain workgroup memory's initial zero.
+fn decode_squares(i: u32) -> vec4<f32> {
+    let a = vec4<f32>(wg_q[i], wg_q[i + 8u], wg_q[i + 16u], wg_q[i + 24u]);
+    let b = vec4<f32>(wg_q[i + 64u], wg_q[i + 72u], wg_q[i + 80u], wg_q[i + 88u]);
+    return fma(b, b, a * a);
+}
+
+// Each stripe prepares both heads in shared memory. The first stripe of
+// one query per GQA group writes the new cache row. All stripes read that
+// row locally, so no workgroup waits for a cache write from another.
+fn decode_prepare(head: u32, kv: u32, last: u32, tid: u32, shard: u32) {
+    let save = shard == 0u && head % (U.p1 / U.p2) == 0u;
+    let key = tid >= 64u;
+    let lane = tid & 63u;
+    let d = U.p5;
+    // Each query element is read by the same invocation that may later
+    // overwrite it. Keep rotary pairs in shared memory through the fold.
+    if (tid < d) {
+        wg_q[tid] = bitcast<f32>(arena[U.p7 + head * d + tid]);
+        wg_q[tid + 128u] = bitcast<f32>(arena[U.p8 + kv * d + tid]);
+    }
+    workgroupBarrier();
+    if (tid < 16u) {
+        let i = (tid >> 3u) * 64u + tid % 8u;
+        let j = (tid >> 3u) * 128u + tid % 8u;
+        let z = decode_squares(j) + decode_squares(j + 32u);
+        let p = z.xy + z.zw;
+        sdpa_tile[i] = p.x + p.y;
+    }
+    workgroupBarrier();
+    if (tid < 128u) {
+        let ss = stripe_fold8(select(0u, 64u, key), 1u, false);
+        let inv = inverseSqrt(ss / f32(d) + bitcast<f32>(U.p3));
+        let rot = U.extra;
+        let off = select(0u, 128u, key);
+        if (lane < rot / 2u) {
+            var pos = U.p14;
+            if ((U.p11 & 16u) != 0u) {
+                pos += u32(max(0, load_index_i32(U.p15, 0u, (U.p11 >> 5u) & 7u, 0u)));
+            }
+            let interleaved = (U.p11 & 1u) != 0u;
+            let i = select(lane, lane * 2u, interleaved);
+            let j = i + select(rot / 2u, 1u, interleaved);
+            let a = wg_q[off + i] * inv * qk_weight(i, key);
+            let b = wg_q[off + j] * inv * qk_weight(j, key);
+            let cs = rotary_phase(lane, pos, rot, U.f1, 0u, false);
+            wg_q[off + i] = a * cs.x - b * cs.y;
+            wg_q[off + j] = b * cs.x + a * cs.y;
+        }
+        for (var j = rot + lane; j < d; j += 64u) {
+            wg_q[off + j] = wg_q[off + j] * inv * qk_weight(j, key);
+        }
+    }
+    workgroupBarrier();
+    if (save && tid < d) {
+        scratch_out[last + tid] = bitcast<u32>(wg_q[128u + tid]);
+        scratch_out[arrayLength(&scratch_out) / 2u + last + tid] = arena[U.p9 + kv * d + tid];
+    }
+}
+
+fn decode_q(i: u32) -> f32 {
+    if (DECODE_INLINE) { return wg_q[i]; }
+    return bitcast<f32>(arena[i]);
+}
+
+fn decode_k(i: u32) -> f32 {
+    if (DECODE_INLINE) { return bitcast<f32>(scratch_out[i]); }
+    if (DECODE_CACHED) { return ld_w1_f32(i); }
+    return bitcast<f32>(arena[i]);
+}
+
+fn decode_v(i: u32) -> f32 {
+    if (DECODE_INLINE) { return bitcast<f32>(scratch_out[arrayLength(&scratch_out) / 2u + i]); }
+    if (DECODE_CACHED) { return ld_w2_f32(i); }
+    return bitcast<f32>(arena[i]);
+}
+
+fn merge_decoded(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let peak = max(a.x, b.x);
+    let x = exp(a.x - peak);
+    let y = exp(b.x - peak);
+    return vec3<f32>(peak, x * a.y + y * b.y, fma(y, b.z, x * a.z));
+}
+
+fn decode_row(tid: u32, i: u32) -> vec3<f32> {
+    return vec3<f32>(wg_reduce[i], wg_reduce[8u + i], decode_sums[tid + i * 128u]);
+}
+
+// The inline path binds K/V at scratch_out. Its private, unmaterialized
+// rotary query is free for partial results until the following merge.
+// Decode and merge produce F32 exclusively. Use out_scratch to pass its
+// arena offset plus one, reserving zero for ordinary scratch storage.
+fn save_partial(i: u32, value: f32) {
+    if (DECODE_INLINE) { arena[U.out_scratch - 1u + i] = bitcast<u32>(value); }
+    else { scratch_out[i] = bitcast<u32>(value); }
+}
+
+// One query and contiguous F32 keys and values permit direct addressing.
+// Merge 16-key stripes in local memory before spilling partial results.
+@compute @workgroup_size(DECODE_THREADS)
+fn sdpa_decode_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    if (wg.y >= U.p0 * U.p1) { return; }
+    let bhkv = wg.y / (U.p1 / U.p2);
+    var kbase = select(U.p8 + bhkv * U.p4 * U.p5, (bhkv * U.p13 + U.p8) * U.p5, DECODE_CACHED);
+    var vbase = select(U.p9 + bhkv * U.p4 * U.p6, (bhkv * U.p14 + U.p9) * U.p6, DECODE_CACHED);
+    if (DECODE_INLINE) {
+        kbase = bhkv * U.p13 * U.p5;
+        vbase = kbase;
+    }
+    let last = kbase + (U.p4 - 1u) * U.p5;
+    let dim = U.p5;
+    let width = U.p6;
+    let first = wg.z * (DECODE_THREADS / 8u);
+    let tk = first + (tid >> 3u);
+    let stripe = tid >> 7u;
+    let col = tid & 127u;
+    let stripe_first = first + stripe * 16u;
+    let stripe_row = min(stripe_first, U.p4 - 1u);
+    let tail = U.p4 - 1u - stripe_row;
+    let limit = tail - select(0u, 1u, DECODE_INLINE && tail > 0u);
+    let row = vbase + stripe_row * width + col;
+    let raw = U.p9 + bhkv * width + col;
+    var v: array<vec4<f32>, 4>;
+    if (col < width && stripe_first + select(0u, 1u, DECODE_INLINE) < U.p4) {
+        for (var i = 0u; i < 4u; i++) {
+            let j = 4u * i;
+            v[i] = vec4<f32>(
+                decode_v(row + min(j, limit) * width), decode_v(row + min(j + 1u, limit) * width),
+                decode_v(row + min(j + 2u, limit) * width), decode_v(row + min(j + 3u, limit) * width)
+            );
+        }
+    }
+    if (DECODE_INLINE) {
+        if (col < width && stripe_first < U.p4 && tail < 16u) {
+            let y = vec4<f32>(bitcast<f32>(arena[raw]));
+            for (var i = 0u; i < 4u; i++) {
+                let j = vec4<u32>(i * 4u) + vec4<u32>(0u, 1u, 2u, 3u);
+                v[i] = select(v[i], y, j == vec4<u32>(tail));
+            }
+        }
+        decode_prepare(wg.y, bhkv, last, tid, wg.z);
+    }
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    if (tk < U.p4) {
+        let packed = select(dim, dim & ~63u, SDPA_TAIL);
+        for (var j = tid & 7u; j < packed; j += 64u) {
+            let q = select(U.p7 + wg.y * dim, 0u, DECODE_INLINE) + j;
+            let k = kbase + tk * dim + j;
+            let q0 = vec4<f32>(decode_q(q), decode_q(q + 8u), decode_q(q + 16u), decode_q(q + 24u));
+            let q1 = vec4<f32>(decode_q(q + 32u), decode_q(q + 40u), decode_q(q + 48u), decode_q(q + 56u));
+            var k0: vec4<f32>;
+            var k1: vec4<f32>;
+            if (DECODE_INLINE && tk + 1u == U.p4) {
+                let z = 128u + j;
+                k0 = vec4<f32>(wg_q[z], wg_q[z + 8u], wg_q[z + 16u], wg_q[z + 24u]);
+                k1 = vec4<f32>(wg_q[z + 32u], wg_q[z + 40u], wg_q[z + 48u], wg_q[z + 56u]);
+            } else {
+                k0 = vec4<f32>(decode_k(k), decode_k(k + 8u), decode_k(k + 16u), decode_k(k + 24u));
+                k1 = vec4<f32>(decode_k(k + 32u), decode_k(k + 40u), decode_k(k + 48u), decode_k(k + 56u));
+            }
+            lo = fma(q0, k0, lo);
+            hi = fma(q1, k1, hi);
+        }
+        if (SDPA_TAIL) {
+            for (var j = packed + (tid & 7u); j < dim; j += 8u) {
+                let q = U.p7 + wg.y * dim + j;
+                lo.x = fma(decode_q(q), decode_k(kbase + tk * dim + j), lo.x);
+            }
+        }
+    }
+    let four = lo + hi;
+    let two = four.xy + four.zw;
+    decode_sums[tid] = two.x + two.y;
+    workgroupBarrier();
+    if (tid < DECODE_THREADS / 8u) {
+        let i = tid * 8u;
+        let a = decode_sums[i] + decode_sums[i + 4u];
+        let b = decode_sums[i + 1u] + decode_sums[i + 5u];
+        let c = decode_sums[i + 2u] + decode_sums[i + 6u];
+        let d = decode_sums[i + 3u] + decode_sums[i + 7u];
+        sdpa_tile[tid] = select(-3.402823466e+38, ((a + c) + (b + d)) * U.f0, first + tid < U.p4);
+    }
+    workgroupBarrier();
+    let off = stripe * 16u;
+    let m = max(stripe_fold8(off, 2u, true), stripe_fold8(off + 1u, 2u, true));
+    if (col < 16u) {
+        sdpa_weight[off + col] = select(0.0, exp(sdpa_tile[off + col] - m), stripe_first + col < U.p4);
+    }
+    workgroupBarrier();
+    var l = 0.0;
+    var acc = 0.0;
+    if (col < width) {
+        for (var i = 0u; i < 4u; i++) {
+            let j = off + i * 4u;
+            let p = vec4<f32>(sdpa_weight[j], sdpa_weight[j + 1u], sdpa_weight[j + 2u], sdpa_weight[j + 3u]);
+            l += (p.x + p.y) + (p.z + p.w);
+            acc = fma(p.x, v[i].x, acc);
+            acc = fma(p.y, v[i].y, acc);
+            acc = fma(p.z, v[i].z, acc);
+            acc = fma(p.w, v[i].w, acc);
+        }
+    }
+    decode_sums[tid] = acc;
+    if (col == 0u) { wg_reduce[stripe] = m; wg_reduce[stripe + 8u] = l; }
+    workgroupBarrier();
+    if (tid < width) {
+        var combined = merge_decoded(vec3<f32>(m, l, acc), decode_row(tid, 1u));
+        if (DECODE_THREADS >= 512u) {
+            combined = merge_decoded(combined, merge_decoded(decode_row(tid, 2u), decode_row(tid, 3u)));
+        }
+        let peak = combined.x;
+        let sum = combined.y;
+        let value = combined.z;
+        if (U.p12 > 1u) {
+            let dest = (wg.y * U.p12 + wg.z) * (width + 2u);
+            save_partial(dest + tid, value);
+            if (tid == 0u) {
+                save_partial(dest + width, peak);
+                save_partial(dest + width + 1u, sum);
+            }
+        } else {
+            arena[U.p10 + wg.y * width + tid] = bitcast<u32>(value * (1.0 / max(1.0, sum)));
+        }
+    }
+}
+
+// Merge at most 128 independently normalized KV stripes per attention row.
+@compute @workgroup_size(128)
+fn sdpa_merge_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    // Inline decoding binds only the output slice at arena and aliases
+    // the old query slice to scratch_out. Ordinary merges use the arena.
+    let sliced = U.out_scratch != 0u;
+    let queries = select(U.p3, 1u, sliced);
+    let row = wg.y * queries + wg.x;
+    let Dv = U.p6;
+    let shards = U.p12;
+    let off = row * shards * (Dv + 2u);
+    var m = -3.402823466e+38;
+    var l = 0.0;
+    if (tid < shards) {
+        let p = off + tid * (Dv + 2u) + Dv;
+        m = bitcast<f32>(scratch_out[p]);
+        l = bitcast<f32>(scratch_out[p + 1u]);
+    }
+    let maximum = stripe_reduce(tid, m, true);
+    let weight = select(0.0, exp(m - maximum), l > 0.0);
+    sdpa_weight[tid] = weight;
+    workgroupBarrier();
+    let sum = stripe_reduce(tid, weight * l, false);
+    if (tid < Dv) {
+        var acc = 0.0;
+        var i = 0u;
+        for (; i + 3u < shards; i += 4u) {
+            let a = off + i * (Dv + 2u) + tid;
+            let b = a + Dv + 2u;
+            let c = b + Dv + 2u;
+            let d = c + Dv + 2u;
+            acc = fma(sdpa_weight[i], bitcast<f32>(scratch_out[a]), acc);
+            acc = fma(sdpa_weight[i + 1u], bitcast<f32>(scratch_out[b]), acc);
+            acc = fma(sdpa_weight[i + 2u], bitcast<f32>(scratch_out[c]), acc);
+            acc = fma(sdpa_weight[i + 3u], bitcast<f32>(scratch_out[d]), acc);
+        }
+        for (; i < shards; i++) {
+            let v = bitcast<f32>(scratch_out[off + i * (Dv + 2u) + tid]);
+            acc = fma(sdpa_weight[i], v, acc);
+        }
+        let th = (wg.y / U.p1 * queries + wg.x) * U.p1 + wg.y % U.p1;
+        let out_row = select(row, th, ((U.p11 & 2u) != 0u) != (U.p15 != 0u));
+        arena[select(U.p10, 0u, sliced) + out_row * Dv + tid] = bitcast<u32>(acc * (1.0 / max(1.0, sum)));
+    }
 }
 
 // 9. sdpa_op: Multi-head scaled dot-product attention (GQA, causal mask, optional additive mask, online softmax)
@@ -1790,6 +3751,7 @@ fn sdpa_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
     let mask_const = (U.p11 & 4096u) != 0u;
     let mask_bool = (U.p11 & 8192u) != 0u;
     let mask_i64 = (U.p11 & 16384u) != 0u;
+    let mask_byte = (U.p11 & 32768u) != 0u;
 
     let q_base = select(
         ((b * Hq + hq) * Tq + tq) * Dh,
@@ -1799,7 +3761,7 @@ fn sdpa_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
     let out_base = select(
         ((b * Hq + hq) * Tq + tq) * Dv,
         ((b * Tq + tq) * Hq + hq) * Dv,
-        is_bthd
+        is_bthd != (U.p15 != 0u)
     );
 
     if (Dh <= 256u) {
@@ -1847,19 +3809,22 @@ fn sdpa_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) l
                     dot_p = fma(arena_load(U.p7, q_base + j, q_f16), sdpa_load_k(k_base + j, k_f16), dot_p);
                 }
             }
-            wg_reduce[tid] = dot_p;
-            workgroupBarrier();
-            for (var s: u32 = 32u; s > 0u; s = s >> 1u) {
-                if (tid < s) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + s]; }
-                workgroupBarrier();
-            }
+            let total_dot_p = sum64(tid, dot_p);
 
-            var score = wg_reduce[0] * U.f0;
+            var score = total_dot_p * U.f0;
             var excluded = false;
             if (has_mask) {
                 let mi = select(mask_row, mask_row * Tkv + tk, mask_key);
                 if (mask_bool) {
-                    if (mask_i64) {
+                    if (mask_const) {
+                        if (mask_byte) {
+                            excluded = ((w0[mi >> 2u] >> (8u * (mi & 3u))) & 255u) == 0u;
+                        } else if (mask_i64) {
+                            excluded = (w0[mi * 2u] | w0[mi * 2u + 1u]) == 0u;
+                        } else {
+                            excluded = w0[mi] == 0u;
+                        }
+                    } else if (mask_i64) {
                         let off = U.p12 + mi * 2u;
                         excluded = (arena[off] | arena[off + 1u]) == 0u;
                     } else {
@@ -1957,8 +3922,8 @@ fn conv1d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
         }
     }
-    let out_idx = (n * Cout + co) * Lout + lo;
-    arena_store_f32(U.p11, out_idx, acc);
+    let out_idx = select((n * Cout + co) * Lout + lo, (n * Lout + lo) * Cout + co, U.p14 != 0u);
+    arena_store_f32(U.p11, out_idx, apply_act_f32(acc, U.p13));
 }
 
 // 11. conv2d_op: NCHW with stride, padding, dilation, groups
@@ -2020,7 +3985,7 @@ fn conv2d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let out_idx = ((n * Cout + co) * Hout + ho) * Wout + wo;
-    arena_store_f32(U.p12, out_idx, acc);
+    arena_store_f32(U.p12, out_idx, apply_act_f32(acc, U.p14));
 }
 
 // 12. rope_op: Rotary Positional Embedding (half-split NeoX or interleaved, BHTD or BTHD, optional cos/sin tables, optional dynamic pos_offset)
@@ -2042,7 +4007,6 @@ fn rope_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     let rot_dim = U.p4;
     let interleaved = (U.p8 & 1u) != 0u;
     let is_bthd = (U.p8 & 2u) != 0u;
-    let has_tables = (U.p8 & 4u) != 0u;
     let in_f16 = (U.p8 >> 3u) & 1u;
     let has_dyn_pos = (U.p8 & 16u) != 0u;
     var dyn_off: u32 = 0u;
@@ -2070,18 +4034,9 @@ fn rope_op(@builtin(global_invocation_id) gid: vec3<u32>) {
         pair = select(d - half, d, d < half);
     }
 
-    var c_val: f32 = 1.0;
-    var s_val: f32 = 0.0;
-    if (has_tables) {
-        let tidx = pos * half + pair;
-        c_val = ld_w0_f32(tidx);
-        s_val = ld_w1_f32(tidx);
-    } else {
-        let inv_freq = exp(-2.0 * f32(pair) / f32(rot_dim) * log(U.f0));
-        let angle = f32(pos) * inv_freq;
-        c_val = cos(angle);
-        s_val = sin(angle);
-    }
+    let cs = rotary_phase(pair, pos, rot_dim, U.f0, U.p8, false);
+    let c_val = cs.x;
+    let s_val = cs.y;
 
     var y: f32 = 0.0;
     if (interleaved) {
@@ -2147,56 +4102,127 @@ fn glu_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let b_idx = a_idx + H * inner;
     let av = arena_load(U.p1, a_idx, U.p5);
     let bv = arena_load(U.p1, b_idx, U.p5);
-    arena_store_f32(U.p2, idx, av / (1.0 + exp(-bv)));
+    var dst = idx;
+    if (U.p6 != 0u) {
+        let row = idx / U.p7;
+        dst = (row / U.p6 * U.p7 + idx % U.p7) * U.p6 + row % U.p6;
+    }
+    arena_store_f32(U.p2, dst, av / (1.0 + exp(-bv)));
 }
 
 // 15. softmax_op: Numerically stable softmax / log_softmax along arbitrary axis
 //     p0=total_slices, p1=D, p2=inner, p3=in_wOff, p4=out_wOff, p5=is_log, p6=in_f16, p7=gridX
-@compute @workgroup_size(64)
-fn softmax_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
-    let s = wg.y * U.p7 + wg.x;
-    if (s >= U.p0) { return; }
+//     p5 bit 1: F32 last-axis scores with alpha and a broadcast mask.
+//     p2,p6=middle dimensions, p8..12=mask and strides, p13..15=optional relative scores, T and P.
+fn softmax_row(s: u32, tid: u32, project: bool) {
     let D = U.p1;
-    let inner = U.p2;
-    let tid = lid.x;
-    let o = s / inner;
-    let in_i = s % inner;
-    let base = o * D * inner + in_i;
-    let in_f16 = U.p6;
+    let first = select(tid, D, tid >= 64u);
+    let is_log = (U.p5 & 1u) != 0u;
+    let scores = (U.p5 & 2u) != 0u;
+    let inner = select(U.p2, 1u, scores || project);
+    let base = s / inner * D * inner + s % inner;
+    let cached = D <= 256u;
+    var mask = 0u;
+    var pos = 0u;
+    if (scores) {
+        let b = s / U.p6;
+        mask = U.p8 + b / U.p2 * U.p9 + b % U.p2 * U.p10 + s % U.p6 * U.p11;
+        if (U.p14 != 0u) { pos = U.p13 + s * U.p15 + U.p14 - 1u - s % U.p14; }
+    }
 
-    var mx: f32 = -3.402823466e+38;
-    for (var d: u32 = tid; d < D; d = d + 64u) {
-        mx = max(mx, arena_load(U.p3, base + d * inner, in_f16));
+    var row = vec4<f32>(0.0);
+    var mx = -3.402823466e+38;
+    for (var d = first; d < D; d += 64u) {
+        var x = arena_load(U.p3, base + d * inner, select(U.p6, 0u, scores || project));
+        if (scores) {
+            if (U.p14 != 0u) { x += bitcast<f32>(arena[pos + d]); }
+            x = U.f0 * x + bitcast<f32>(arena[mask + d * U.p12]);
+        }
+        if (cached) { row[d >> 6u] = x; }
+        mx = max(mx, x);
     }
-    wg_reduce[tid] = mx;
+    if (tid < 64u) { sdpa_tile[tid] = mx; }
     workgroupBarrier();
-    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
-        if (tid < st) { wg_reduce[tid] = max(wg_reduce[tid], wg_reduce[tid + st]); }
-        workgroupBarrier();
-    }
-    let max_val = wg_reduce[0];
+    if (tid < 8u) { sdpa_tile[tid] = stripe_fold8(tid, 8u, true); }
     workgroupBarrier();
+    let max_val = stripe_fold8(0u, 1u, true);
 
-    var sum: f32 = 0.0;
-    for (var d: u32 = tid; d < D; d = d + 64u) {
-        sum = sum + exp(arena_load(U.p3, base + d * inner, in_f16) - max_val);
+    var sum = 0.0;
+    for (var d = first; d < D; d += 64u) {
+        var x: f32;
+        if (cached) { x = row[d >> 6u]; }
+        else { x = arena_load(U.p3, base + d * inner, U.p6); }
+        let e = exp(x - max_val);
+        sum += e;
+        if (cached && !is_log) { row[d >> 6u] = e; }
     }
-    wg_reduce[tid] = sum;
-    workgroupBarrier();
-    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
-        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
-        workgroupBarrier();
-    }
-    let total_sum = wg_reduce[0];
-    let is_log = U.p5 != 0u;
+    let total_sum = sum64(tid, sum);
     let inv_s = 1.0 / total_sum;
     let lse = max_val + log(total_sum);
 
-    for (var d: u32 = tid; d < D; d = d + 64u) {
+    for (var d = first; d < D; d += 64u) {
         let idx = base + d * inner;
-        let x = arena_load(U.p3, idx, in_f16);
-        let y = select(exp(x - max_val) * inv_s, x - lse, is_log);
-        arena_store_f32(U.p4, idx, y);
+        var x: f32;
+        if (cached) { x = row[d >> 6u]; }
+        else {
+            x = arena_load(U.p3, idx, U.p6);
+            if (!is_log) { x = exp(x - max_val); }
+        }
+        if (project) { sdpa_weight[d] = x * inv_s; }
+        else { arena_store_f32(U.p4, idx, select(x * inv_s, x - lse, is_log)); }
+    }
+}
+
+@compute @workgroup_size(64)
+fn softmax_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    let s = wg.y * U.p7 + wg.x;
+    if (s < U.p0) { softmax_row(s, tid, false); }
+}
+
+// Consume a short probability row directly as matmul's left operand.
+// Four lanes per column emulate the existing 64-way tree in registers.
+override VALUE_THREADS: u32 = 256;
+var<workgroup> value_sums: array<f32, VALUE_THREADS>;
+
+fn value_term(k: u32, column: u32, stride: u32) -> f32 {
+    if (k >= U.p1) { return 0.0; }
+    var y = sdpa_weight[k] * bitcast<f32>(arena[column + k * stride]);
+    if (k + 64u < U.p1) {
+        y = fma(sdpa_weight[k + 64u], bitcast<f32>(arena[column + (k + 64u) * stride]), y);
+    }
+    return y;
+}
+
+fn value_four(k: u32, col: u32, stride: u32) -> vec4<f32> {
+    return vec4<f32>(value_term(k, col, stride), value_term(k + 4u, col, stride),
+                     value_term(k + 8u, col, stride), value_term(k + 12u, col, stride));
+}
+
+@compute @workgroup_size(VALUE_THREADS)
+fn softmax_product(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
+    let s = wg.y * U.p7 + wg.x;
+    if (s >= U.p0) { return; }
+    softmax_row(s, tid, true);
+    workgroupBarrier();
+    let n = U.p5 >> 8u;
+    let tile = VALUE_THREADS / 4u;
+    let lane = tid / tile;
+    let j = wg.z * tile + tid % tile;
+    let batch = s / U.p6;
+    if (j < n) {
+        let col = U.extra + batch * U.p1 * n + j;
+        let a = value_four(lane, col, n) + value_four(lane + 32u, col, n);
+        let b = value_four(lane + 16u, col, n) + value_four(lane + 48u, col, n);
+        let v = a + b;
+        value_sums[tid] = (v.x + v.z) + (v.y + v.w);
+    }
+    workgroupBarrier();
+    if (lane == 0u && j < n) {
+        let a = value_sums[tid] + value_sums[tid + tile * 2u];
+        let b = value_sums[tid + tile] + value_sums[tid + tile * 3u];
+        let swapped = (batch / U.p2 * U.p6 + s % U.p6) * U.p2 + batch % U.p2;
+        let row = select(s, swapped, (U.p5 & 4u) != 0u);
+        arena[U.p4 + row * n + j] = bitcast<u32>((a + b) * U.f1);
     }
 }
 
@@ -2258,13 +4284,8 @@ fn group_norm_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
     for (var i: u32 = tid; i < group_n; i = i + 64u) {
         sum = sum + arena_load(U.p4, g_base + i, in_f16);
     }
-    wg_reduce[tid] = sum;
-    workgroupBarrier();
-    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
-        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
-        workgroupBarrier();
-    }
-    let mean = wg_reduce[0] / f32(group_n);
+    let total_sum = sum64(tid, sum);
+    let mean = total_sum / f32(group_n);
     workgroupBarrier();
 
     var vsum: f32 = 0.0;
@@ -2272,13 +4293,8 @@ fn group_norm_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
         let d = arena_load(U.p4, g_base + i, in_f16) - mean;
         vsum = vsum + d * d;
     }
-    wg_reduce[tid] = vsum;
-    workgroupBarrier();
-    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
-        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
-        workgroupBarrier();
-    }
-    let inv_std = inverseSqrt(wg_reduce[0] / f32(group_n) + U.f0);
+    let total_vsum = sum64(tid, vsum);
+    let inv_std = inverseSqrt(total_vsum / f32(group_n) + U.f0);
     let has_w = U.p6 != 0u;
     let has_b = U.p7 != 0u;
 
@@ -2288,6 +4304,34 @@ fn group_norm_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation
         if (has_w) { v = v * ld_w0_f32(c); }
         if (has_b) { v = v + ld_w1_f32(c); }
         arena_store_f32(U.p5, g_base + i, v);
+    }
+}
+
+// Each source is an absolute element offset, row stride and copy width.
+// The destination is dense even when either end of the window was sliced.
+@compute @workgroup_size(64)
+fn concat_spans(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
+    let i = gid.y * grid.x * 64u + gid.x;
+    if (i >= U.p0) { return; }
+    let row = i / U.p1;
+    let col = i % U.p1;
+    var src: u32;
+    if (col < U.p6) {
+        src = U.p4 + row * U.p5 + col;
+    } else if (col < U.p6 + U.p9) {
+        src = U.p7 + row * U.p8 + col - U.p6;
+    } else if (col < U.p6 + U.p9 + U.p12) {
+        src = U.p10 + row * U.p11 + col - U.p6 - U.p9;
+    } else {
+        src = U.p13 + row * U.p14 + col - U.p6 - U.p9 - U.p12;
+    }
+    if (U.p3 == 3u) {
+        arena[U.p2 + 2u*i] = arena[2u*src];
+        arena[U.p2 + 2u*i + 1u] = arena[2u*src + 1u];
+    } else if (U.p3 == 1u) {
+        arena_store_f32(U.p2, i, arena_load(0u, src, 1u));
+    } else {
+        arena[U.p2 + i] = arena[src];
     }
 }
 
@@ -2504,14 +4548,9 @@ fn reduce_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id)
     for (var d: u32 = tid; d < D; d = d + 64u) {
         sum = sum + arena_load(U.p3, base + d * inner, U.p6);
     }
-    wg_reduce[tid] = sum;
-    workgroupBarrier();
-    for (var st: u32 = 32u; st > 0u; st = st >> 1u) {
-        if (tid < st) { wg_reduce[tid] = wg_reduce[tid] + wg_reduce[tid + st]; }
-        workgroupBarrier();
-    }
+    let total_sum = sum64(tid, sum);
     if (tid == 0u) {
-        var res = wg_reduce[0];
+        var res = total_sum;
         if (U.p5 != 0u) { res = res / f32(D); }
         arena_store_f32(U.p4, s, res);
     }
@@ -2727,19 +4766,6 @@ fn pool2d_op(@builtin(global_invocation_id) gid: vec3<u32>) {
     arena_store_f32(U.p10, (bc * Hout + ho) * Wout + wo, out_v);
 }
 
-// 30. ffn_act_mul_op: In-place h0 = act(h0) * (has_mul ? w0[i] : 1.0) on arena (bound to tmp0)
-//     p0=N, p1=act_kind (0=silu,1=gelu,2=gelu_tanh,3=relu), p2=has_mul
-@compute @workgroup_size(64)
-fn ffn_act_mul_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
-    let i = gid.y * grid.x * 64u + gid.x;
-    if (i >= U.p0) { return; }
-    var v = apply_act_f32(bitcast<f32>(arena[i]), U.p1);
-    if (U.p2 != 0u) {
-        v = v * ld_w0_f32(i);
-    }
-    arena[i] = bitcast<u32>(v);
-}
-
 // 31. fill_bias_op: Fill [M, N] with bias w0[n] (if p3!=0) or 0.0
 //     p0=M*N, p1=N, p2=out_wOff, p3=has_bias
 @compute @workgroup_size(64)
@@ -2778,7 +4804,9 @@ fn kv_cache_commit_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(nu
     let col = tid % U.p8;
     let o = row / U.p2;
     let t = row % U.p2;
-    let src_row = o * U.p7 + (U.p7 - U.p2) + t;
+    let t_src = U.p7 - U.p2 + t;
+    var src_row = o * U.p7 + t_src;
+    if (U.p9 != 0u) { src_row = (o / U.p9 * U.p7 + t_src) * U.p9 + o % U.p9; }
     let dst = (o * U.p1 + (U.p6 + t) % U.p1) * U.p8 + col;
     if (U.p5 == 1u && (U.p3 & 1u) != 0u) {
         let i = src_row * U.p3 + col * 2u;
@@ -2820,8 +4848,279 @@ fn kv_cache_assemble_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(
 `;
 
 // ============================================================================
-// Scalar / JS math helpers for WASM arena non-quantized ops
+// Sampling and session helpers
 // ============================================================================
+
+function sampleOrder(scores, cutoff, topK, scratch) {
+  const n = scores.length;
+  const limit = Number.isInteger(topK) && topK > 0 ? Math.min(topK, n) : n;
+  const rank = (a, b) => scores[b] - scores[a] || a - b;
+  // A small top-k only needs to retain k candidates. Keep the worst one
+  // at the root of the heap and prefer earlier IDs on ties.
+  if (limit > 0 && limit * 16 <= n && limit < 4096) {
+    const ids = scratch.best ??= [];
+    ids.length = 0;
+    function siftDown(i, id) {
+      while (2 * i + 1 < ids.length) {
+        let child = 2 * i + 1;
+        if (child + 1 < ids.length && rank(ids[child + 1], ids[child]) > 0) child++;
+        if (rank(ids[child], id) <= 0) break;
+        ids[i] = ids[child];
+        i = child;
+      }
+      ids[i] = id;
+    }
+    for (let i = 0; i < n; i++) {
+      if (!(scores[i] >= cutoff)) continue;
+      if (ids.length < limit) {
+        ids.push(i);
+        if (ids.length === limit) {
+          for (let j = Math.floor(limit / 2) - 1; j >= 0; j--) siftDown(j, ids[j]);
+        }
+      } else if (scores[i] > scores[ids[0]]) {
+        siftDown(0, i);
+      }
+    }
+    return ids.sort(rank);
+  }
+  if (!scratch.ids || scratch.ids.length < n) {
+    scratch.ids = new Uint32Array(n);
+    scratch.tmp = new Uint32Array(n);
+    scratch.keys = new Uint32Array(n);
+    scratch.hist = new Uint32Array(2048);
+  }
+  let { ids, tmp, keys, hist } = scratch;
+  const bits = new Int32Array(scores.buffer, scores.byteOffset, n);
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const score = scores[i];
+    if (!(score >= cutoff)) continue;
+    const word = score === 0 ? 0 : bits[i];
+    keys[i] = word ^ (word >> 31 | 0x80000000);
+    ids[count++] = i;
+  }
+  // Stable descending radix order on float32 keys, preserving the original
+  // vocabulary order for ties including -0 and +0.
+  if (count < 1024) {
+    ids.subarray(0, count).sort(rank);
+    return ids.subarray(0, Math.min(count, limit));
+  }
+  for (let shift = 0; shift < 32; shift += 11) {
+    hist.fill(0);
+    for (let i = 0; i < count; i++) hist[(keys[ids[i]] >>> shift) & 2047]++;
+    let offset = 0;
+    for (let i = 2047; i >= 0; i--) {
+      const size = hist[i];
+      hist[i] = offset;
+      offset += size;
+    }
+    for (let i = 0; i < count; i++) {
+      const id = ids[i];
+      tmp[hist[(keys[id] >>> shift) & 2047]++] = id;
+    }
+    [ids, tmp] = [tmp, ids];
+  }
+  return ids.subarray(0, Math.min(count, limit));
+}
+
+// Scratch is scoped to one generation. Keep Float64 probability sums and
+// stable token order identical to a full sort followed by nucleus sampling.
+export function sampleScores(scores, maxScaled, topP, topK, scratch, cutoff = -Infinity, hasNaN = false) {
+  const order = hasNaN
+    ? Array.from({ length: scores.length }, (_, i) => i).sort((a, b) => scores[b] - scores[a])
+    : sampleOrder(scores, cutoff, topK, scratch);
+  return drawSample(scores, order, maxScaled, topP, topK, scratch);
+}
+
+function drawSample(scores, order, maxScaled, topP, topK, scratch) {
+  const limit = topK > 0 ? Math.min(topK, order.length) : order.length;
+  if (!limit) return undefined;
+  if (!scratch.probs || scratch.probs.length < limit) scratch.probs = new Float64Array(limit);
+  const probs = scratch.probs;
+  let sum = 0;
+  for (let i = 0; i < limit; i++) {
+    const p = Math.exp(scores[order[i]] - maxScaled);
+    probs[i] = p;
+    sum += p;
+  }
+  let cut = limit;
+  if (topP > 0 && topP < 1 && sum > 0) {
+    const target = topP * sum;
+    sum = 0;
+    for (let i = 0; i < limit; i++) {
+      sum += probs[i];
+      if (sum >= target) { cut = i + 1; break; }
+    }
+  }
+  const r = (scratch.pendingDraw ?? Math.random()) * sum;
+  scratch.pendingDraw = undefined;
+  let acc = 0;
+  for (let i = 0; i < cut; i++) {
+    acc += probs[i];
+    if (r <= acc) return order[i];
+  }
+  return order[cut - 1];
+}
+
+// Bound each tail bucket's softmax mass by the probabilities of its
+// smallest and largest scores. Cutoffs and cumulative probabilities
+// inside the prefix use the same order as the full sampler. Accept a
+// token only if both ends of the possible draw interval select it.
+// Otherwise reuse the draw after reading back the full vocabulary.
+function samplePrefix(scores, order, max, bound, limit, topP, scratch, masses, temperature) {
+  if (!Number.isFinite(bound) || !Number.isFinite(max)) return;
+  if (!scratch.prefix || scratch.prefix.length < order.length) scratch.prefix = new Float64Array(order.length);
+  const sums = scratch.prefix;
+  let n = 0, lo = 0;
+  for (; n < order.length; n++) {
+    const score = scores[order[n]];
+    if (score <= bound) break;
+    lo += Math.exp(score - max);
+    sums[n] = lo;
+  }
+  if (!n || !Number.isFinite(lo) || !lo) return;
+  const next = Math.exp(bound - max);
+  const pad = 8 * Number.EPSILON * limit;
+  const bits = scratch.scoreBits ??= new Uint32Array(1);
+  const value = scratch.scoreValue ??= new Float32Array(bits.buffer);
+  const weight = key => {
+    bits[0] = key >= 0x80000000 ? key ^ 0x80000000 : ~key;
+    return Math.exp(Math.fround(value[0] / temperature) - max);
+  };
+  const prefix = lo;
+  lo += (order.length - n) * next;
+  let hi = lo;
+  let previous = 0xffffffff, left = limit - order.length;
+  for (let j = 0; j < masses.length; j += 3) {
+    const size = masses[j];
+    if (!size) continue;
+    const largest = masses[j + 1], smallest = ~masses[j + 2] >>> 0;
+    if (largest > previous || smallest > largest) return;
+    previous = smallest;
+    if (left > 0) {
+      const count = Math.min(size, left);
+      hi += count * weight(largest);
+      lo += count * weight(smallest);
+      left -= count;
+    }
+  }
+  if (left || !Number.isFinite(hi)) return;
+  // Bound Float64 summation error as well as the omitted scores.
+  const margin = Math.max(1, hi) * pad;
+  lo = Math.max(prefix, lo - margin);
+  hi += margin;
+  const lower = x => {
+    let a = 0, b = n;
+    while (a < b) {
+      const m = (a + b) >>> 1;
+      if (sums[m] < x) a = m + 1;
+      else b = m;
+    }
+    return a;
+  };
+  if (topP > 0 && topP < 1) {
+    const low = lower(lo * topP), high = lower(hi * topP);
+    lo = low < n ? sums[low] : lo * topP;
+    hi = high < n ? sums[high] : Math.min(hi, hi * topP + next + margin);
+  }
+  const draw = Math.random();
+  const i = lower(lo * draw);
+  if (i < n && sums[i] >= hi * draw) return order[i];
+  scratch.pendingDraw = draw;
+}
+
+function sampleCandidates(mapped, capacity, { temperature, topP, topK, scratch }, vocab) {
+  const data = new Uint32Array(mapped);
+  const count = data[0];
+  if (!count || count > capacity) return undefined;
+  const floats = new Float32Array(mapped);
+  // GPU append order is arbitrary. Sort by original ID before resolving
+  // equal scaled scores, retaining the compacted index in the low bits.
+  scratch.tagged ??= new Float64Array(capacity);
+  scratch.filtered ??= new Float32Array(capacity);
+  const ids = scratch.tagged.subarray(0, count);
+  const scores = scratch.filtered.subarray(0, count);
+  for (let i = 0; i < count; ++i) ids[i] = data[2 * i + 2] * capacity + i;
+  ids.sort();
+  let max = -Infinity;
+  for (let i = 0; i < count; ++i) {
+    const v = floats[(ids[i] % capacity) * 2 + 3] / temperature;
+    scores[i] = v;
+    if (v > max) max = v;
+  }
+  const order = sampleOrder(scores, -Infinity, topK, scratch);
+  // Rounding after scaling can create ties across the filter boundary.
+  // Only trust scores strictly above it without examining the tail.
+  const bound = Math.fround(floats[1] / temperature);
+  const fixed = topK && topK <= count && scores[order[topK - 1]] > bound;
+  if (!fixed && topK && topK <= SAMPLE_LANES / 2) return undefined;
+  const index = fixed ? drawSample(scores, order, max, topP, topK, scratch) :
+    samplePrefix(scores, order, max, bound, Math.min(topK || vocab, vocab), topP, scratch,
+      data.subarray((capacity + 1) * 2), temperature);
+  if (index === undefined) return undefined;
+  return Math.floor(ids[index] / capacity);
+}
+
+// Prefilling multiple tokens at once is valid when the only cross-token
+// dependency is causal attention. Follow the dynamic axis through the DAG,
+// including head reshapes. Unknown operators keep one-token execution.
+function promptCapacity({ inputs, ops, tensorMeta }, tokenInput, posInput) {
+  const token = tensorMeta.get(tokenInput);
+  const symbol = token?.symShape?.at(-1);
+  const limit = token?.shape.at(-1);
+  if (typeof symbol !== "string" || !symbol || !Number.isSafeInteger(limit) || limit <= 1 ||
+      token.shape.slice(0, -1).some(n => n !== 1) || tokenInput === posInput ||
+      inputs.some(t => !["I64", "I32"].includes(t.dtype) ||
+        (t.name !== tokenInput && (t.name !== posInput || numelOf(t.shape) !== 1)))) return 1;
+  const axes = new Map([[tokenInput, token.shape.length - 1]]);
+  const cache = new Set();
+  for (const { op, inputs: names, outputs: [dst], attrs: a, weights } of ops) {
+    const src = names[0];
+    const axis = axes.get(src);
+    if (axis === undefined) return 1;
+    const shape = tensorMeta.get(src).shape;
+    const out = tensorMeta.get(dst);
+    const time = shape.length === 4 && String(a.layout).toLowerCase() === "bthd" ? 1 : shape.length - 2;
+    let next = axis;
+    if (axis === -1) {
+      // The final-token slice may feed logits, never a cache or positional op.
+      if (op === "kv_cache_update" || op === "rope" || names.some(n => axes.get(n) !== -1)) return 1;
+    } else if (op === "rope") {
+      if (!posInput || names.length !== 2 || names[1] !== posInput || axis !== time) return 1;
+    } else if (op === "kv_cache_update") {
+      if (normalizeAxis(a.axis ?? 2, shape.length) !== axis) return 1;
+      cache.add(dst);
+      continue;
+    } else if (op === "sdpa") {
+      if (names.length !== 3 || !cache.has(names[1]) || !cache.has(names[2]) || axis !== time ||
+          !(a.is_causal ?? a.causal) || a.causal_alignment === "upper_left" || weights.attn_mask) return 1;
+    } else if (op === "transpose" || op === "permute") {
+      next = transposeAxes(a, shape.length).indexOf(axis);
+      if (next < 0) return 1;
+    } else if (op === "reshape") {
+      const target = a.shape ?? a.target_shape ?? out.symShape;
+      if (!Array.isArray(target)) return 1;
+      next = target.findIndex(d => d === -1 || d === symbol);
+      if (next < 0 || target.some((d, i) => i !== next && d !== out.shape[i]) ||
+          numelOf(shape.slice(0, axis)) !== numelOf(out.shape.slice(0, next)) ||
+          numelOf(shape.slice(axis + 1)) !== numelOf(out.shape.slice(next + 1))) return 1;
+    } else if (op === "slice") {
+      if (normalizeAxis(a.axis ?? a.dim ?? -1, shape.length) !== axis ||
+          Number(a.start) !== -1 || a.end != null) return 1;
+      next = -1;
+    } else if (op === "embedding") {
+      if (src !== tokenInput) return 1;
+    } else {
+      if (!["w4_linear", "w8_linear", "e8_linear", "linear", "rms_norm", "layer_norm", "shared_fwht",
+            "fwht_block", "add", "sub", "residual_add", "mul", "div", "silu", "gelu", "relu",
+            "sigmoid", "tanh", "scale", "cast"].includes(op) || axis === shape.length - 1 ||
+          names.some(n => axes.get(n) !== axis || tensorMeta.get(n).shape.length !== shape.length)) return 1;
+    }
+    if (next >= 0 && (out.symShape?.[next] !== symbol || out.shape[next] !== limit)) return 1;
+    axes.set(dst, next);
+  }
+  return cache.size ? limit : 1;
+}
 
 function readCString(memBuf, ptr) {
   if (!ptr) return "";
@@ -3001,9 +5300,10 @@ function resolveInputShape(name, data, actualShape, max, sym, current) {
 // Internal hand-off between autoregressive functions on the same GPUDevice.
 // Each buffer outlives the next run's arena writes and is owned by the producer.
 class DeviceState {
-  constructor(device, buffer, dtype, shape) {
+  constructor(device, buffer, dtype, shape, offset = 0) {
     this.device = device;
     this.buffer = buffer;
+    this.offset = offset;
     this.dtype = dtype;
     this.shape = shape.slice();
     this.length = numelOf(shape);
@@ -3049,18 +5349,12 @@ export class KiriWebSession {
     this._shapesDirty = false;
 
     this._gpuArenaBuf = null;
-    this._gpuScratchInBuf = null;
-    this._gpuScratchInBytes = 0;
+    this._gpuGreedy = null;
+    this._gpuAttentionBuf = null;
     this._gpuScratchOutBuf = null;
     this._gpuScratchOutFloats = 0;
-    this._gpuBasisTmpBuf = null;
-    this._gpuFwhtTmpBuf = null;
-    this._gpuLrqTmpBuf = null;
-    this._gpuFfnTmp0Buf = null;
-    this._gpuFfnTmp1Buf = null;
-    this._gpuGraphModule = null;
-    this._gpuGraphPipelines = null;
-    this._gpuGraphBgl = null;
+    this._gpuProjectionTmpBuf = null;
+    this._gpuGraphProgram = null;
     this._gpuDummyBuf = null;
     this._gpuDummyRwBuf = null;
     /** @type {Array<{name: string, buf: GPUBuffer, curLen: number, prevLen: number, newLen: number, tNew: number, keep: number, srcShift: number, inSkip: number, maxLen: number, axis: number, ring: boolean, dtype: string, elemBytes: number, opIndex: number}>} */
@@ -3069,18 +5363,30 @@ export class KiriWebSession {
     this._gpuKvSlotByOp = new Map();
     this._gpuKvByOutput = new Map();
     this._hasKvCacheOps = false;
+    this._gpuPrefixEnd = undefined;
     /** @type {Map<string, GPUBuffer>} */
     this._gpuWeightBufs = new Map();
+    this._gpuWeightQueued = 0;
     /** @type {Map<string, GPUBuffer>} */
     this._gpuWeightF32Bufs = new Map();
     /** @type {Array<GPUBuffer>} */
     this._gpuOwnedBufs = [];
-    /** @type {Map<string, {buf: GPUBuffer, maxNumel: number, offset: number, maxBytes: number, dtype: string, elemBytes: number}>} */
+    /** @type {Map<string, {page: object, offset: number, maxBytes: number, dtype: string, elemBytes: number}>} */
     this._gpuOutputReadbacks = new Map();
+    this._gpuReadbackPages = [];
+    this._hasMappedOutputs = false;
+    this._gpuOutputStages = null;
     /** @type {Map<string, Uint16Array | Float32Array | Int32Array | BigInt64Array>} */
     this._gpuOutputRawCache = new Map();
     this._gpuStateInputs = new Map();
     this._gpuCompiledOps = [];
+    this._graphUniformPages = [];
+    this._kvUniformPages = [];
+    this._kvReplay = false;
+    this._kvReplayReady = false;
+    this._gpuPrepared = null;
+    this._gpuTransfers = null;
+    this._kvConsumers = [];
   }
 
   /**
@@ -3095,9 +5401,8 @@ export class KiriWebSession {
       throw new Error(`Invalid device/backend '${rawReq}': expected 'auto', 'webgpu', 'wasm', or 'cpu'`);
     }
 
-    const graphJsonStr = typeof graphJson === "string" ? graphJson : JSON.stringify(graphJson);
     const rawGraph = typeof graphJson === "string" ? JSON.parse(graphJson) : graphJson;
-    const gpuSupportedGraph = canExecuteOnWebGPU(rawGraph);
+    const gpuSupportedGraph = requested !== "wasm" && canExecuteOnWebGPU(rawGraph);
 
     // A bundle creates one resource map per safetensors image. Sessions
     // retain independent mutable arenas while sharing immutable weights.
@@ -3106,7 +5411,7 @@ export class KiriWebSession {
     if (strictGPU && !gpuSupportedGraph) throw new Error("Graph is unsupported by the requested WebGPU backend");
 
     let fallbackReason;
-    if (requested !== "wasm" && gpuSupportedGraph) {
+    if (gpuSupportedGraph) {
       let session;
       try {
         let shared = resources.get("webgpu");
@@ -3124,8 +5429,9 @@ export class KiriWebSession {
         session._gpuWeightBufs = shared.raw;
         session._gpuWeightF32Bufs = shared.f32;
         session._graph = normalizeGraph(rawGraph, shared.safetensors.tensors);
-        session._plan = planStaticArena(session._graph, WEBGPU_ALIGN);
         const limit = Math.min(webgpu.device.limits.maxStorageBufferBindingSize, webgpu.device.limits.maxBufferSize);
+        shared.uses ??= countWeightUses(options._bundleGraphs ?? [rawGraph]);
+        session._plan = planWebGpuArena(session._graph, shared.safetensors.tensors, shared.uses, limit, webgpu);
         if (session._plan.arenaBytes > limit) throw new RangeError("WebGPU arena exceeds device limits");
         session._symBindings = { ...session._graph.maxDims };
         for (const [name, alloc] of session._plan.allocations) session._activeShapes.set(name, alloc.shape.slice());
@@ -3152,12 +5458,35 @@ export class KiriWebSession {
     session._retainResources(resources, shared);
     session.fallbackReason = fallbackReason;
     try {
-      session._initWasmSession(graphJsonStr, rawGraph, safetensorsBuffer);
+      const graphJsonStr = typeof graphJson === "string" ? graphJson : JSON.stringify(graphJson);
+      let source = safetensorsBuffer;
+      if (!shared.weightsPtr && source !== shared.runtime.memory.buffer && source?.buffer !== shared.runtime.memory.buffer) {
+        const parsed = resources.get("webgpu")?.safetensors;
+        source = wasmWeightSubset(parsed, options._bundleGraphs, rawGraph) ?? source;
+      }
+      await session._initWasmSession(graphJsonStr, rawGraph, source);
       return session;
     } catch (error) {
       session.destroy();
       throw error;
     }
+  }
+
+  // Fetch decodes compressed bodies before exposing their bytes. Validate
+  // the tensor table before reserving a destination of an inferred length.
+  static _safetensorsPayloadSize(header) {
+    const entries = JSON.parse(new TextDecoder().decode(header));
+    let size = 0, payload = 0;
+    for (const [name, info] of Object.entries(entries)) {
+      if (name === "__metadata__") continue;
+      // The native parser accepts additional dtype aliases. Only reserve
+      // space in advance when the whole table can be validated here.
+      if (!SAFETENSORS_DTYPE_BYTES[String(info?.dtype).toUpperCase()]) return Infinity;
+      const { start, len } = tensorLayout(name, info, Number.MAX_SAFE_INTEGER);
+      size = Math.max(size, start + len);
+      payload += len;
+    }
+    return size === payload ? size : Infinity;
   }
 
   // Upload is complete. Dynamic shape propagation only uses weight metadata.
@@ -3195,7 +5524,7 @@ export class KiriWebSession {
   // Initialization: C++20 Static-Arena Graph IR Session inside WASM32+SIMD128
   // --------------------------------------------------------------------------
 
-  _initWasmSession(graphJsonStr, rawGraph, safetensorsBuffer) {
+  async _initWasmSession(graphJsonStr, rawGraph, safetensorsBuffer) {
     const wasm = this._wasm;
     const ex = wasm.exports;
     if (typeof ex.kiri_session_load_memory !== "function") {
@@ -3204,8 +5533,22 @@ export class KiriWebSession {
 
     const enc = new TextEncoder();
     const jsonBytes = enc.encode(graphJsonStr);
-    const stSlice = toArrayBufferSlice(safetensorsBuffer);
-    const stBytes = new Uint8Array(stSlice.buffer, stSlice.byteOffset, stSlice.byteLength);
+    if (!this._shared.weightsPtr) {
+      const stream = !(safetensorsBuffer instanceof ArrayBuffer) && !ArrayBuffer.isView(safetensorsBuffer) &&
+        typeof safetensorsBuffer?.readInto === "function";
+      const source = stream ? safetensorsBuffer : toArrayBufferSlice(safetensorsBuffer);
+      const size = source.byteLength;
+      if (size > 0xffffffff) throw new RangeError("Safetensors image exceeds wasm32 capacity");
+      const resident = source.buffer === wasm.memory.buffer;
+      const ptr = ex.kiri_wasm_alloc(size) >>> 0;
+      if (!ptr) throw new Error("WASM allocation failed for safetensors weights");
+      this._shared.weightsPtr = ptr;
+      this._shared.weightBytes = size;
+      // The same runtime can grow while network reads are pending.
+      const destination = () => new Uint8Array(wasm.memory.buffer, ptr, size);
+      if (stream) await source.readInto(destination);
+      else destination().set(new Uint8Array(resident ? wasm.memory.buffer : source.buffer, source.byteOffset, size));
+    }
 
     const jsonPtr = ex.kiri_wasm_alloc(jsonBytes.byteLength) >>> 0;
     if (jsonPtr === 0) {
@@ -3215,14 +5558,8 @@ export class KiriWebSession {
 
     let sessPtr;
     try {
-      if (!this._shared.weightsPtr) {
-        const ptr = ex.kiri_wasm_alloc(stBytes.byteLength) >>> 0;
-        if (!ptr) throw new Error("WASM allocation failed for safetensors weights");
-        this._shared.weightsPtr = ptr;
-        new Uint8Array(wasm.memory.buffer, ptr, stBytes.byteLength).set(stBytes);
-      }
       sessPtr = ex.kiri_session_load_memory(
-        jsonPtr, jsonBytes.byteLength, this._shared.weightsPtr, stBytes.byteLength,
+        jsonPtr, jsonBytes.byteLength, this._shared.weightsPtr, this._shared.weightBytes,
         0, // keep the shared backing store alive until the final session is freed
         0, // opts == NULL (default options)
       ) >>> 0;
@@ -3327,15 +5664,24 @@ export class KiriWebSession {
       this._wasmShapes.set(name, meta.shape.slice());
     }
 
-    // Pre-allocate ONE reusable input staging buffer so setInput() does 0 heap allocs
-    const stageCap = alignUp(maxInputBytes, WASM_ALIGN);
-    const stagePtr = ex.kiri_wasm_alloc(stageCap) >>> 0;
-    if (stagePtr === 0) {
-      this.destroy();
-      throw new Error(`kiri_wasm_alloc(${stageCap}) failed for input staging buffer`);
+    // setInput and generate never use the staging area concurrently.
+    // Reserve room for short token sequences even for a single-token input.
+    for (const meta of this._wasmInputs.values()) {
+      if (meta.dtype === "I64") maxInputBytes = Math.max(4096, maxInputBytes);
     }
-    this._wasmStagePtr = stagePtr;
-    this._wasmStageCap = stageCap;
+    this._reserveWasmStage(maxInputBytes);
+  }
+
+  _reserveWasmStage(bytes) {
+    if (bytes <= this._wasmStageCap) return;
+    const capacity = alignUp(bytes, WASM_ALIGN);
+    if (!Number.isSafeInteger(capacity) || capacity > 0x7fffffff) throw new RangeError("WASM staging size exceeds wasm32 capacity");
+    const ex = this._wasm.exports;
+    const ptr = ex.kiri_wasm_alloc(capacity) >>> 0;
+    if (!ptr) throw new Error(`kiri_wasm_alloc(${capacity}) failed for input staging buffer`);
+    if (this._wasmStagePtr) ex.kiri_wasm_free(this._wasmStagePtr);
+    this._wasmStagePtr = ptr;
+    this._wasmStageCap = capacity;
   }
 
   // --------------------------------------------------------------------------
@@ -3346,26 +5692,87 @@ export class KiriWebSession {
     const rt = this._webgpu;
     const device = rt.device;
 
-    // 1. Compile Core WGSL Graph-Op pipelines
-    this._gpuGraphModule = device.createShaderModule({
-      label: "kiri_graph_ops_wgsl",
-      code: GRAPH_OPS_WGSL,
-    });
-    if (typeof this._gpuGraphModule.getCompilationInfo === "function") {
-      const info = await this._gpuGraphModule.getCompilationInfo();
-      const errs = (info.messages || []).filter((m) => m.type === "error");
-      if (errs.length > 0) {
-        throw new Error(
-          `KIRI Graph Ops WGSL error:\n${errs.map((e) => `L${e.lineNum}:${e.linePos} ${e.message}`).join("\n")}`,
-        );
-      }
+    let program = GRAPH_PROGRAMS.get(device);
+    if (!program) {
+      const module = device.createShaderModule({ label: "kiri_graph_ops_wgsl", code: GRAPH_OPS_WGSL });
+      program = {
+        module, info: module.getCompilationInfo?.(), pipelines: Object.create(null), flat: new Set(),
+      };
+      GRAPH_PROGRAMS.set(device, program);
     }
+    this._gpuGraphProgram = program;
+    const info = await program.info;
+    const errors = info?.messages?.filter(m => m.type === "error");
+    if (errors?.length) {
+      throw new Error(
+        `KIRI Graph Ops WGSL error:\n${errors.map(e => `L${e.lineNum}:${e.linePos} ${e.message}`).join("\n")}`,
+      );
+    }
+    await checkedGPU(device, () => this._buildPipelines(() => this._compileWebGPUGraph(rt, device)));
+  }
 
-    await checkedGPU(device, () => this._compileWebGPUGraph(rt, device));
+  // Start compiling independent variants as the plan is built. Pending
+  // entries stay local to this session so a concurrent user of the same
+  // device can never see a placeholder in its shared pipeline cache.
+  _buildPipelines(build) {
+    const device = this._webgpu.device;
+    if (!device.createComputePipelineAsync) return build();
+    const caches = new Map(), ready = new Map(), jobs = [];
+    this._gpuPipelineBatch = (cache, key, descriptor, flat = null) => {
+      if (!caches.has(cache)) caches.set(cache, new Map());
+      const pending = caches.get(cache);
+      if (pending.has(key)) return pending.get(key);
+      const ticket = { flat };
+      pending.set(key, ticket);
+      jobs.push(device.createComputePipelineAsync(descriptor).then(pipeline => {
+        cache[key] ??= pipeline;
+        flat?.add(cache[key]);
+        ready.set(ticket, cache[key]);
+      }));
+      return ticket;
+    };
+    try {
+      build();
+    } catch (error) {
+      if (!jobs.length) throw error;
+      jobs.push(Promise.reject(error));
+    } finally {
+      this._gpuPipelineBatch = null;
+    }
+    if (!jobs.length) return;
+    return Promise.allSettled(jobs).then(results => {
+      // Settle every request before an error can release the device.
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+      for (const step of this._gpuCompiledOps) step.pipeline = ready.get(step.pipeline) ?? step.pipeline;
+      const greedy = this._gpuGreedy;
+      if (greedy) {
+        greedy.tiles = ready.get(greedy.tiles) ?? greedy.tiles;
+        greedy.feedback = ready.get(greedy.feedback) ?? greedy.feedback;
+      }
+    });
+  }
+
+  _graphPipeline(entryPoint, variant = "", constants = undefined) {
+    const program = this._gpuGraphProgram;
+    const key = entryPoint + variant;
+    let pipeline = program.pipelines[key];
+    if (!pipeline) {
+      const descriptor = {
+        label: `kiri_graph_${key}`, layout: program.layout,
+        compute: { module: program.module, entryPoint, constants },
+      };
+      const flat = FLAT_GRAPH_KERNELS.has(entryPoint) ? program.flat : null;
+      if (this._gpuPipelineBatch) return this._gpuPipelineBatch(program.pipelines, key, descriptor, flat);
+      pipeline = this._webgpu.device.createComputePipeline(descriptor);
+      program.pipelines[key] = pipeline;
+      flat?.add(pipeline);
+    }
+    return pipeline;
   }
 
   _compileWebGPUGraph(rt, device) {
-    this._gpuGraphBgl = device.createBindGroupLayout({
+    const program = this._gpuGraphProgram;
+    program.bgl ??= device.createBindGroupLayout({
       label: "kiri_graph_ops_bgl",
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
@@ -3376,75 +5783,9 @@ export class KiriWebSession {
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       ],
     });
-    const pl = device.createPipelineLayout({
-      label: "kiri_graph_ops_pl",
-      bindGroupLayouts: [this._gpuGraphBgl],
+    program.layout ??= device.createPipelineLayout({
+      label: "kiri_graph_ops_pl", bindGroupLayouts: [program.bgl],
     });
-    this._gpuGraphPipelines = {};
-    this._flatPipelines = new Set();
-    for (const ep of [
-      "layer_norm",
-      "rms_norm",
-      "unary_op",
-      "binary_op",
-      "cast_op",
-      "dense_linear",
-      "dense_linear_ext",
-      "matmul_op",
-      "sdpa_op",
-      "conv1d_op",
-      "conv2d_op",
-      "rope_op",
-      "transpose_op",
-      "glu_op",
-      "softmax_op",
-      "rel_shift_op",
-      "batch_norm_op",
-      "group_norm_op",
-      "concat_copy_op",
-      "slice_op",
-      "gather_take_op",
-      "gather_torch_op",
-      "where_op",
-      "embedding_op",
-      "reduce_op",
-      "argmax_op",
-      "conv_transpose1d_op",
-      "pool1d_op",
-      "pool2d_op",
-      "ffn_act_mul_op",
-      "fill_bias_op",
-      "accum_x_op",
-      "kv_cache_assemble_op",
-      "kv_cache_commit_op",
-    ]) {
-      this._gpuGraphPipelines[ep] = device.createComputePipeline({
-        label: `kiri_graph_${ep}`,
-        layout: pl,
-        compute: { module: this._gpuGraphModule, entryPoint: ep },
-      });
-    }
-
-    for (const name of [
-      "unary_op",
-      "binary_op",
-      "cast_op",
-      "transpose_op",
-      "glu_op",
-      "rel_shift_op",
-      "batch_norm_op",
-      "concat_copy_op",
-      "slice_op",
-      "gather_take_op",
-      "gather_torch_op",
-      "where_op",
-      "embedding_op",
-      "ffn_act_mul_op",
-      "fill_bias_op",
-      "accum_x_op",
-      "kv_cache_assemble_op",
-      "kv_cache_commit_op",
-    ]) this._flatPipelines.add(this._gpuGraphPipelines[name]);
 
     this._gpuDummyBuf = device.createBuffer({
       label: "kiri_graph_dummy",
@@ -3471,17 +5812,29 @@ export class KiriWebSession {
     });
     this._gpuOwnedBufs.push(this._gpuArenaBuf);
 
-    // 3. Determine max scratch sizes (kernel input copy + F16 output staging + FWHT/shared_basis/LRQ/FFN tmp)
-    let maxKernelInBytes = 0;
-    let maxFwhtTmpFloats = 0;
-    let maxBasisTmpFloats = 0;
-    let maxLrqTmpFloats = 0;
-    let maxFfnTmp0Floats = 0;
-    let maxFfnTmp1Floats = 0;
+    // 3. Determine max scratch sizes (F16 output staging + FWHT/shared_basis/LRQ/FFN tmp)
+    // A transform, basis, low-rank or FFN intermediate is consumed by
+    // the next dispatch. These lifetimes never overlap, even with both
+    // FWHT and low-rank correction on a single projection.
+    let maxProjectionFloats = 0;
     let maxF16OutFloats = 0;
+    let maxAttentionBytes = 0;
 
     for (const op of this._graph.ops) {
       const outAlloc = this._plan.allocations.get(op.outputs[0]);
+      if (op.op === "sdpa" && outAlloc.dtype === "F32" && op.inputs.length === 3 && !op.weights.attn_mask) {
+        const q = this._plan.allocations.get(op.inputs[0]).shape;
+        const k = this._plan.allocations.get(op.inputs[1]).shape;
+        const time = q.length === 4 && op.attrs.layout?.toLowerCase() === "bthd" ? 1 : q.length - 2;
+        const heads = numelOf(q) / (q[time] * q.at(-1));
+        const dv = outAlloc.shape.at(-1);
+        if (k[time] > 16 && supportsAttentionTile(q.at(-1), dv)) {
+          const shards = Math.min(128, ceilDiv(k[time], 16));
+          // A bounded scratch region is shared across all attention ops.
+          const stripes = Math.min(2048, heads * q[time] * shards);
+          maxAttentionBytes = Math.max(maxAttentionBytes, stripes * (dv + 2) * 4);
+        }
+      }
       if (
         outAlloc &&
         outAlloc.dtype === "F16" &&
@@ -3492,28 +5845,19 @@ export class KiriWebSession {
         if (outAlloc.numel > maxF16OutFloats) maxF16OutFloats = outAlloc.numel;
       }
 
-      if (
-        op.op === "e8_linear" ||
-        op.op === "w4_linear" ||
-        op.op === "w8_linear" ||
-        op.op === "shared_fwht" ||
-        op.op === "fwht_block"
-      ) {
+      if (op.op === "e8_linear") {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
-        if (inAlloc.size > maxKernelInBytes) maxKernelInBytes = inAlloc.size;
-        if (op.op === "e8_linear") {
-          const sKey = op.weights.fwht_signs || op.weights.signs;
-          const isPreRot = op.attrs.pre_rotated !== undefined ? Boolean(op.attrs.pre_rotated) : !sKey;
-          if (!isPreRot && sKey && inAlloc.numel > maxFwhtTmpFloats) {
-            maxFwhtTmpFloats = inAlloc.numel;
-          }
+        const sKey = op.weights.fwht_signs || op.weights.signs;
+        const isPreRot = op.attrs.pre_rotated !== undefined ? Boolean(op.attrs.pre_rotated) : !sKey;
+        if (!isPreRot && sKey && inAlloc.numel > maxProjectionFloats) {
+          maxProjectionFloats = inAlloc.numel;
         }
-        if (op.op === "e8_linear" && op.weights.lrq_u && op.weights.lrq_v) {
+        if (op.weights.lrq_u && op.weights.lrq_v) {
           const K = inAlloc.shape[inAlloc.shape.length - 1];
           const M = inAlloc.numel / K;
           const vEntry = this._safetensors.tensors.get(op.weights.lrq_v);
           const R = vEntry ? vEntry.shape[0] : 0;
-          if (M * R > maxLrqTmpFloats) maxLrqTmpFloats = M * R;
+          if (M * R > maxProjectionFloats) maxProjectionFloats = M * R;
         }
       } else if (op.op === "shared_basis_linear") {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
@@ -3525,7 +5869,7 @@ export class KiriWebSession {
           : (op.weights.basis_weight || op.weights.basis || op.weights.V || op.weights.v || op.weights.basis_v || op.weights.v_weight);
         const firstEntry = firstKey ? this._safetensors.tensors.get(firstKey) : null;
         const R = op.attrs.rank || (firstEntry ? firstEntry.shape[0] : 0);
-        if (M * R > maxBasisTmpFloats) maxBasisTmpFloats = M * R;
+        if (M * R > maxProjectionFloats) maxProjectionFloats = M * R;
       } else if (op.op === "affine_bypass_ffn") {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
         const K = inAlloc.shape[inAlloc.shape.length - 1];
@@ -3535,35 +5879,30 @@ export class KiriWebSession {
         const bbKey = w.bypass_b || w.bypass_weight;
         const w1Key = w.w1 || w.up_weight || w.fc1_weight || w.inner_w1;
         const w2Key = w.w2 || w.down_weight || w.fc2_weight || w.inner_w2;
-        const wgKey = w.w_gate || w.gate_weight || w.inner_w_gate;
         if (baKey && bbKey) {
           const R = this._safetensors.tensors.get(baKey)?.shape[0] || 0;
-          if (M * R > maxFfnTmp0Floats) maxFfnTmp0Floats = M * R;
+          if (M * R > maxProjectionFloats) maxProjectionFloats = M * R;
         }
         if (w1Key && w2Key) {
           const R2 = this._safetensors.tensors.get(w1Key)?.shape[0] || 0;
-          if (M * R2 > maxFfnTmp0Floats) maxFfnTmp0Floats = M * R2;
-          if (wgKey && M * R2 > maxFfnTmp1Floats) maxFfnTmp1Floats = M * R2;
+          if (M * R2 > maxProjectionFloats) maxProjectionFloats = M * R2;
         }
       }
     }
 
-    if (maxKernelInBytes > 0) {
-      this._gpuScratchInBytes = align4(maxKernelInBytes);
-      this._gpuScratchInBuf = device.createBuffer({
-        label: "kiri_kernel_in_scratch",
-        size: this._gpuScratchInBytes,
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    if (maxAttentionBytes > 0) {
+      this._gpuAttentionBuf = device.createBuffer({
+        label: "kiri_sdpa_shards", size: maxAttentionBytes, usage: GPUBufferUsage.STORAGE,
       });
-      this._gpuOwnedBufs.push(this._gpuScratchInBuf);
+      this._gpuOwnedBufs.push(this._gpuAttentionBuf);
     }
-    if (maxFwhtTmpFloats > 0) {
-      this._gpuFwhtTmpBuf = device.createBuffer({
-        label: "kiri_fwht_tmp_scratch",
-        size: align4(maxFwhtTmpFloats * 4),
+    if (maxProjectionFloats > 0) {
+      this._gpuProjectionTmpBuf = device.createBuffer({
+        label: "kiri_projection_tmp",
+        size: align4(maxProjectionFloats * 4),
         usage: GPUBufferUsage.STORAGE,
       });
-      this._gpuOwnedBufs.push(this._gpuFwhtTmpBuf);
+      this._gpuOwnedBufs.push(this._gpuProjectionTmpBuf);
     }
 
     if (maxF16OutFloats > 0) {
@@ -3576,72 +5915,101 @@ export class KiriWebSession {
       this._gpuOwnedBufs.push(this._gpuScratchOutBuf);
     }
 
-    if (maxBasisTmpFloats > 0) {
-      this._gpuBasisTmpBuf = device.createBuffer({
-        label: "kiri_basis_tmp",
-        size: align4(maxBasisTmpFloats * 4),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this._gpuOwnedBufs.push(this._gpuBasisTmpBuf);
-    }
-
-    if (maxLrqTmpFloats > 0) {
-      this._gpuLrqTmpBuf = device.createBuffer({
-        label: "kiri_lrq_tmp",
-        size: align4(maxLrqTmpFloats * 4),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this._gpuOwnedBufs.push(this._gpuLrqTmpBuf);
-    }
-
-    if (maxFfnTmp0Floats > 0) {
-      this._gpuFfnTmp0Buf = device.createBuffer({
-        label: "kiri_ffn_tmp0",
-        size: align4(maxFfnTmp0Floats * 4),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this._gpuOwnedBufs.push(this._gpuFfnTmp0Buf);
-    }
-
-    if (maxFfnTmp1Floats > 0) {
-      this._gpuFfnTmp1Buf = device.createBuffer({
-        label: "kiri_ffn_tmp1",
-        size: align4(maxFfnTmp1Floats * 4),
-        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-      });
-      this._gpuOwnedBufs.push(this._gpuFfnTmp1Buf);
-    }
-
-    // 4. Pre-allocate output readback staging buffers (sized for max shape)
+    // Stage multiple outputs together. Each mapped page starts at zero,
+    // and every I64 result starts on an eight-byte boundary.
+    let page;
     for (const outName of this._graph.outputs) {
       const alloc = this._plan.allocations.get(outName);
       const rbSize = align4(alloc.size);
-      const buf = device.createBuffer({
-        label: `kiri_readback_${outName}`,
-        size: rbSize,
+      if (!page || alignUp(page.size, 8) + rbSize > device.limits.maxBufferSize) {
+        page = { size: 0, used: 0, outputs: [] };
+        this._gpuReadbackPages.push(page);
+      }
+      page.size = alignUp(page.size, 8) + rbSize;
+      this._gpuOutputReadbacks.set(outName, {
+        page, offset: alloc.offset, maxBytes: rbSize,
+        dtype: alloc.dtype, elemBytes: alloc.elemBytes,
+      });
+    }
+    for (const p of this._gpuReadbackPages) {
+      p.buf = device.createBuffer({
+        label: "kiri_readback", size: p.size,
         usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
       });
-      this._gpuOwnedBufs.push(buf);
-      this._gpuOutputReadbacks.set(outName, {
-        buf,
-        maxNumel: alloc.numel,
-        offset: alloc.offset,
-        maxBytes: rbSize,
-        dtype: alloc.dtype,
-        elemBytes: alloc.elemBytes,
-      });
+      this._gpuOwnedBufs.push(p.buf);
     }
 
     // 5. Compile all ops into static pre-bound GPU dispatch descriptors (zero per-run allocations!)
+    let stage = 0;
+    const stages = this._plan.stages;
     for (const op of this._graph.ops) {
+      if (stages?.[stage].end === op.index) stages[stage++].steps = this._gpuCompiledOps.length;
       op.inputs.forEach((name, i) => {
         const slot = this._gpuKvByOutput.get(name);
         if (slot && !(op.op === "sdpa" && (i === 1 || i === 2) &&
             slot.timeAxis && op.attrs.layout?.toLowerCase() !== "bthd")) slot.materialize = true;
       });
+      const dst = op.outputs[0];
+      if (op.gpuPairSkip || (this._plan.views.has(dst) && !op.gpuAccum) || this._plan.grouped.has(dst)) continue;
+      const group = this._plan.groups.get(dst);
+      if (group) {
+        if (group.accumParts) op.gpuAccum = null;
+        const [qweight, scales, bias] = group.parts;
+        op.gpuHorizontal = {
+          ...group, qweightBuf: this._uploadJoinedWeights(qweight), scalesBuf: this._uploadJoinedWeights(scales),
+          biasBuf: bias ? this._uploadJoinedWeights(bias) : null,
+        };
+      }
       this._compileWebGpuOp(op);
+      if (op.gpuEpilogue) this._appendProjectionEpilogue(op);
+      // A retained projection and its input comparison must run together.
+      if ((op.op === "kv_cache_update" || op.gpuInlineKV) && !this._plan.comparisons.size) {
+        this._gpuPrefixEnd = this._gpuCompiledOps.length;
+      }
+    }
+    if (stages) {
+      stages[stage].steps = this._gpuCompiledOps.length;
+      this._gpuOutputStages = stages.map(({ steps, names }) => ({
+        end: steps, outputs: names.map(name => this._gpuOutputReadbacks.get(name)),
+      }));
     }
     for (const step of this._gpuCompiledOps) this._prepareGrid(step);
+    this._flushGraphUniforms();
+    // A direct BHTD attention consumer changes only the score length
+    // and its KV split count. Other shapes and grids are invariant.
+    // A KV output symbol could affect unrelated shape expressions.
+    this._kvReplay = this._hasKvCacheOps && this._gpuKvSlots.every(slot =>
+      slot.timeAxis && !slot.materialize && !this._gpuOutputReadbacks.has(slot.outputName) &&
+      typeof this._plan.allocations.get(slot.outputName).symShape?.[slot.axis] !== "string");
+    if (this._graph.inputs.some(t => t.dtype === "I64" || t.dtype === "I32")) this._prepareGreedy(device);
+  }
+
+  _prepareGreedy(device) {
+    let vocab = 0;
+    for (const name of this._graph.outputs) {
+      const out = this._plan.allocations.get(name);
+      if (out.dtype === "F32" || out.dtype === "F16") vocab = Math.max(vocab, out.shape.at(-1) ?? 1);
+    }
+    const tiles = ceilDiv(vocab, GREEDY_TILE);
+    if (vocab < 128 || tiles > device.limits.maxComputeWorkgroupsPerDimension) return;
+    const sampleBytes = vocab >= SAMPLE_MIN_VOCAB ? SAMPLE_BYTES : 0;
+    const scratch = device.createBuffer({
+      label: "kiri_greedy_ids",
+      size: Math.max(sampleBytes ? sampleBytes + SAMPLE_LANES * 4 : 0, (1 + GREEDY_BATCH + tiles * 2) * 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const readback = device.createBuffer({
+      label: "kiri_greedy_readback", size: Math.max(sampleBytes, GREEDY_BATCH * 4),
+      usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+    });
+    this._gpuOwnedBufs.push(scratch, readback);
+    const uniform = this._allocGraphUniform();
+    const bindGroup = this._makeGraphBindGroup(uniform.uBuf, this._gpuArenaBuf, null, null, null, scratch);
+    this._gpuGreedy = {
+      vocab, uniform, bindGroup, scratch, readback, sampleBytes,
+      tiles: this._graphPipeline("greedy_tiles"),
+      feedback: this._graphPipeline("greedy_feedback"),
+    };
   }
 
   _prepareGrid(step) {
@@ -3652,11 +6020,11 @@ export class KiriWebSession {
     }
     if (gx <= limit && gy <= limit && gz <= limit) {
       step.grid = [gx, gy, gz];
-    } else if (this._flatPipelines.has(step.pipeline)) {
+    } else if (this._gpuGraphProgram.flat.has(step.pipeline) || step.pipeline.flat === this._gpuGraphProgram.flat) {
       const rows = ceilDiv(gx, limit);
       if (rows > limit) throw new RangeError("WebGPU dispatch exceeds 2D limits");
       step.grid = [ceilDiv(gx, rows), rows, 1];
-    } else if (Object.values(this._webgpu._pipelines).includes(step.pipeline)) {
+    } else if (step.kind === "kernel") {
       // Some graph steps pre-split columns at 32768. Keep their X tile
       // boundary while also folding excess rows into Z.
       const [x, y, z] = kernelGrid(gx, gy, limit);
@@ -3667,12 +6035,53 @@ export class KiriWebSession {
     }
   }
 
+  _uploadWeights(inputs) {
+    const device = this._webgpu.device;
+    const size = inputs.reduce((n, bytes) => n + bytes.byteLength, 0);
+    if (size > device.limits.maxBufferSize) throw new RangeError("Weight exceeds WebGPU buffer limit");
+    const buffer = device.createBuffer({
+      label: "kiri_projection_weights", size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    // Feed the queue in modest pages so completed staging memory can be
+    // recycled while loading a large model. The final partial page is
+    // ordered before the next dispatch by the same device queue.
+    const page = 2 * 1024 * 1024;
+    let queued = this._gpuWeightQueued;
+    let offset = 0;
+    for (const bytes of inputs) {
+      let pos = 0;
+      while (pos < bytes.byteLength) {
+        const n = Math.min(page - queued, bytes.byteLength - pos);
+        device.queue.writeBuffer(buffer, offset, bytes.buffer, bytes.byteOffset + pos, n);
+        pos += n;
+        offset += n;
+        queued += n;
+        if (queued >= page) {
+          device.queue.submit([]);
+          queued = 0;
+        }
+      }
+    }
+    this._gpuWeightQueued = queued;
+    return buffer;
+  }
+
+  _uploadJoinedWeights(names) {
+    // Grouping requires widths divisible by four, so every raw weight,
+    // scale and bias slice ends at a valid writeBuffer boundary.
+    const buf = this._uploadWeights(names.map(name => this._safetensors.tensors.get(name).bytes));
+    this._gpuOwnedBufs.push(buf);
+    return buf;
+  }
+
   _getGpuWeightRaw(name) {
     if (!name) return null;
     if (this._gpuWeightBufs.has(name)) return this._gpuWeightBufs.get(name);
     const entry = this._safetensors.tensors.get(name);
     if (!entry) throw new Error(`Missing weight tensor '${name}' in safetensors`);
-    const buf = this._webgpu.uploadBuffer(entry.bytes);
+    const buf = entry.bytes.byteLength > 0 && entry.bytes.byteLength % 4 === 0
+      ? this._uploadWeights([entry.bytes])
+      : this._webgpu.uploadBuffer(entry.bytes);
     this._gpuWeightBufs.set(name, buf);
     return buf;
   }
@@ -3684,69 +6093,90 @@ export class KiriWebSession {
     if (!entry) throw new Error(`Missing weight tensor '${name}' in safetensors`);
     if (entry.dtype === "F32") return this._getGpuWeightRaw(name);
     const f32 = entry.asFloat32();
-    const buf = this._webgpu.uploadBuffer(f32);
+    const buf = f32.length ? this._uploadWeights([f32]) : this._webgpu.uploadBuffer(f32);
     this._gpuWeightF32Bufs.set(name, buf);
     return buf;
   }
 
-  _allocGraphUniform() {
-    const uData = new ArrayBuffer(80);
-    const uBuf = this._webgpu.device.createBuffer({
-      size: 80,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this._gpuOwnedBufs.push(uBuf);
-    return { uBuf, uData, dv: new DataView(uData) };
+  // Static descriptors and the KV cursor updates use separate pages.
+  // Bind only the 80-byte graph record or 32-byte kernel record, so the
+  // page size is independent of the limit on a single uniform binding.
+  _allocGraphUniform(kv = false, bytes = 80) {
+    const pages = kv ? this._kvUniformPages : this._graphUniformPages;
+    const device = this._webgpu.device;
+    const stride = alignUp(bytes, device.limits.minUniformBufferOffsetAlignment || 256);
+    let page = pages.at(-1);
+    if (!page || page.used + stride > page.data.byteLength) {
+      const size = stride * 256;
+      const buffer = device.createBuffer({
+        size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this._gpuOwnedBufs.push(buffer);
+      page = { buffer, data: new ArrayBuffer(size), used: 0 };
+      pages.push(page);
+    }
+    const offset = page.used;
+    page.used += stride;
+    const uBuf = { buffer: page.buffer, offset, size: bytes };
+    return { uBuf, dv: new DataView(page.data, offset, bytes) };
   }
 
-  _writeGraphUniform(uRec, params, f0 = 0.0, f1 = 0.0, outScratch = 0) {
-    const { dv, uBuf, uData } = uRec;
+  _flushGraphUniforms(kvOnly = false) {
+    const queue = this._webgpu.device.queue;
+    if (!kvOnly) {
+      for (const page of this._graphUniformPages) queue.writeBuffer(page.buffer, 0, page.data, 0, page.used);
+    }
+    for (const page of this._kvUniformPages) {
+      queue.writeBuffer(page.buffer, 0, page.data, 0, page.used);
+    }
+  }
+
+  _writeGraphUniform(uRec, params, f0 = 0.0, f1 = 0.0, outScratch = 0, extra = 0) {
+    const { dv } = uRec;
     for (let i = 0; i < 16; i++) {
       dv.setUint32(i * 4, (params[i] ?? 0) >>> 0, true);
     }
     dv.setFloat32(64, f0, true);
     dv.setFloat32(68, f1, true);
     dv.setUint32(72, outScratch >>> 0, true);
-    dv.setUint32(76, 0, true);
-    this._webgpu.device.queue.writeBuffer(uBuf, 0, uData);
+    dv.setUint32(76, extra, true);
   }
 
   _allocKernelUniform() {
-    const uData = new Uint32Array(8);
-    const uBuf = this._webgpu.device.createBuffer({
-      size: 32,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this._gpuOwnedBufs.push(uBuf);
-    return { uBuf, uData };
+    return this._allocGraphUniform(false, 32);
   }
 
   _writeKernelUniform(uRec, words) {
-    for (let i = 0; i < 8; i++) uRec.uData[i] = (words[i] ?? 0) >>> 0;
-    this._webgpu.device.queue.writeBuffer(uRec.uBuf, 0, uRec.uData);
+    for (let i = 0; i < 8; i++) uRec.dv.setUint32(i * 4, (words[i] ?? 0) >>> 0, true);
   }
 
   _makeGraphBindGroup(uBuf, arenaBuf, w0Buf, w1Buf, w2Buf = null, scratchOutBuf = null) {
     return this._webgpu.device.createBindGroup({
-      layout: this._gpuGraphBgl,
+      layout: this._gpuGraphProgram.bgl,
       entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: arenaBuf } },
+        { binding: 0, resource: uBuf },
+        { binding: 1, resource: arenaBuf.buffer ? arenaBuf : { buffer: arenaBuf } },
         { binding: 2, resource: { buffer: w0Buf || this._gpuDummyBuf } },
         { binding: 3, resource: { buffer: w1Buf || this._gpuDummyBuf } },
-        { binding: 4, resource: { buffer: w2Buf || this._gpuDummyBuf } },
-        { binding: 5, resource: { buffer: scratchOutBuf || this._gpuDummyRwBuf } },
+        { binding: 4, resource: w2Buf?.buffer ? w2Buf : { buffer: w2Buf || this._gpuDummyBuf } },
+        { binding: 5, resource: scratchOutBuf?.buffer ? scratchOutBuf : { buffer: scratchOutBuf || this._gpuDummyRwBuf } },
       ],
     });
   }
 
-  _makeKernelBindGroup(uBuf, b1, b2, b3, b4, b5, outSlice) {
+  // The arena planner keeps both tensors live for this dispatch. Bind only
+  // the disjoint ranges, using storage access for both (see kernels.wgsl).
+  _kernelArenaSlice(alloc) {
+    return { buffer: this._gpuArenaBuf, offset: alloc.offset, size: align4(alloc.size) };
+  }
+
+  _makeKernelBindGroup(uBuf, inSlice, b2, b3, b4, b5, outSlice) {
     const rt = this._webgpu;
     return rt.device.createBindGroup({
       layout: rt._bindGroupLayout,
       entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 1, resource: { buffer: b1 || rt._dummyBuf } },
+        { binding: 0, resource: uBuf },
+        { binding: 1, resource: inSlice },
         { binding: 2, resource: { buffer: b2 || rt._dummyBuf } },
         { binding: 3, resource: { buffer: b3 || rt._dummyBuf } },
         { binding: 4, resource: { buffer: b4 || rt._dummyBuf } },
@@ -3765,7 +6195,7 @@ export class KiriWebSession {
     const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, this._gpuScratchOutBuf, null, null);
     const step = {
       kind: "graph",
-      pipeline: this._gpuGraphPipelines.cast_op,
+      pipeline: this._graphPipeline("cast_op"),
       bindGroup: bg,
       gx: ceilDiv(ceilDiv(outAlloc.numel, 2), 64),
       gy: 1,
@@ -3774,6 +6204,171 @@ export class KiriWebSession {
         const activeN = numelOf(this._activeShapes.get(opOutName));
         this._writeGraphUniform(uRec, [activeN, 0, outAlloc.offset >>> 2, 4]);
         step.gx = Math.max(1, ceilDiv(ceilDiv(activeN, 2), 64));
+      },
+    };
+    step.update();
+    this._gpuCompiledOps.push(step);
+  }
+
+  // Explicit IR epilogues apply after the complete projection, including
+  // bias and any low-rank correction. Use its output buffer in place.
+  _appendProjectionEpilogue(op) {
+    const { mode, residual, alpha } = op.gpuEpilogue;
+    const name = op.outputs[0];
+    const y = this._plan.allocations.get(name);
+    const r = residual ? this._plan.allocations.get(op.inputs[1]) : null;
+    const half = y.dtype === "F16" ? 1 : 0;
+    const uniform = this._allocGraphUniform();
+    const step = {
+      kind: "graph", pipeline: this._graphPipeline("projection_epilogue"),
+      bindGroup: this._makeGraphBindGroup(uniform.uBuf, this._gpuArenaBuf),
+      gx: 1, gy: 1, gz: 1,
+      update: () => {
+        const n = numelOf(this._activeShapes.get(name));
+        if (residual && numelOf(this._activeShapes.get(op.inputs[1])) !== n) {
+          throw new Error("fused_residual shape mismatch on " + op.op);
+        }
+        this._writeGraphUniform(uniform, [
+          n, y.offset >>> 2, half, mode, residual ? 1 : 0, r?.offset >>> 2, r?.dtype === "F16" ? 1 : 0,
+        ], alpha);
+        step.gx = Math.max(1, ceilDiv(n, 64 << half));
+      },
+    };
+    step.update();
+    this._gpuCompiledOps.push(step);
+  }
+
+  _licmComparison(name) {
+    const slot = this._plan.comparisons.get(name);
+    if (slot.buffer) return slot.buffer;
+    slot.buffer = this._webgpu.device.createBuffer({
+      label: "kiri_licm_input", size: slot.bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this._gpuOwnedBufs.push(slot.buffer);
+    const uniform = this._allocGraphUniform();
+    const bindGroup = this._makeGraphBindGroup(uniform.uBuf, this._gpuArenaBuf, null, null, null, slot.buffer);
+    const input = this._plan.allocations.get(name);
+    const compare = {
+      kind: "graph", pipeline: this._graphPipeline("licm_compare"), bindGroup,
+      gx: slot.lanes / 64, gy: 1, gz: 1,
+      update: () => {
+        const shape = this._activeShapes.get(name);
+        this._writeGraphUniform(uniform, [numelOf(shape), shape.at(-1), input.offset >>> 2, slot.lanes]);
+      },
+    };
+    compare.update();
+    this._gpuCompiledOps.push(compare, {
+      kind: "graph", pipeline: this._graphPipeline("licm_finish"), bindGroup,
+      gx: 1, gy: 1, gz: 1,
+    });
+    return slot.buffer;
+  }
+
+  _ropeParams(op) {
+    const { attrs: a, weights: w } = op;
+    const allocs = this._plan.allocations;
+    const isBthd = String(a.layout || "bhtd").toLowerCase() === "bthd";
+    const cosBuf = w.cos ? this._getGpuWeightF32(w.cos) : null;
+    const sinBuf = w.sin ? this._getGpuWeightF32(w.sin) : null;
+    const pos = allocs.get(op.inputs[1]);
+    return {
+      theta: Number(a.theta ?? a.rope_theta ?? a.base ?? 10000),
+      posOffset: Number(a.pos_offset ?? a.offset ?? 0),
+      isBthd, cosBuf, sinBuf, posWOff: pos?.offset >>> 2, posDt: pos ? dtypeCode(pos.dtype) : 0,
+      flags: (a.interleaved ? 1 : 0) | (isBthd ? 2 : 0) | (cosBuf && sinBuf ? 4 : 0) |
+        (allocs.get(op.inputs[0]).dtype === "F16" ? 8 : 0) | (pos ? 16 : 0),
+    };
+  }
+
+  _compileRopeCommit(op, slot) {
+    const { q, k, v } = op.gpuRopePair;
+    const rope = this._ropeParams(q.gpuRope);
+    const weight = n => this._getGpuWeightF32(n.weights.weight || n.weights.gamma);
+    const word = name => this._plan.allocations.get(name).offset >>> 2;
+    const uniform = slot.commit;
+    const flags = rope.flags | (rope.posDt << 5) | (q.gpuTransposeOutput ? 256 : 0) | (k.gpuTransposeOutput ? 512 : 0);
+    const step = {
+      kind: "graph", pipeline: this._graphPipeline("rms_rope_commit"),
+      skip: () => slot.inline,
+      bindGroup: this._makeGraphBindGroup(uniform.uBuf, this._gpuArenaBuf, weight(q), weight(k), null, slot.buf),
+      gx: 1, gy: 1, gz: 1,
+      update: () => {
+        const qs = this._activeShapes.get(q.gpuRope.inputs[0]);
+        const ks = this._activeShapes.get(k.gpuRope.inputs[0]);
+        const d = qs[3], queryRows = numelOf(qs) / d;
+        const rows = queryRows + numelOf(ks) / d;
+        const g = split2DGrid(rows);
+        const rot = Number(q.gpuRope.attrs.rotary_dim ?? d);
+        if (d !== ks[3] || rot > d || (rot & 1)) throw new Error("Invalid active rotary dimensions");
+        const value = v && this._gpuKvSlotByOp.get(v.index);
+        slot.valuesWritten = value && value.writePos === slot.writePos &&
+          shapesEqual(ks, this._activeShapes.get(v.inputs[0]));
+        const valueFlags = slot.valuesWritten ? 1024 | (v.gpuTransposeInput ? 2048 : 0) : 0;
+        this._writeGraphUniform(uniform, [
+          rows, d, word(q.inputs[0]), word(q.outputs[0]), word(k.inputs[0]), slot.maxLen, slot.writePos, g.strideX,
+          qs[2], qs[1], ks[1], queryRows, rot, rope.posOffset, rope.posWOff, flags | valueFlags,
+        ], Number(q.attrs.eps ?? 1e-6), rope.theta, v ? word(v.inputs[0]) : 0, ks[2]);
+        step.gx = g.gx;
+        step.gy = g.gy;
+      },
+    };
+    step.update();
+    this._gpuCompiledOps.push(step);
+  }
+
+  // Keep dense weights and biases in their original precision. Reuse a
+  // converted buffer if an earlier op already needed an F32 copy.
+  _denseWeight(name) {
+    const dtype = this._safetensors.tensors.get(name)?.kiriDtype;
+    if (dtype >= KIRI_DT.F32 && dtype <= KIRI_DT.I8 && !this._gpuWeightF32Bufs.has(name)) {
+      return { buffer: this._getGpuWeightRaw(name), dtype };
+    }
+    return { buffer: this._getGpuWeightF32(name), dtype: KIRI_DT.F32 };
+  }
+
+  // A rank selects the intermediate [M, rank] slice in place of the
+  // original input or final output. All intermediates accumulate in F32.
+  _appendDenseProjection(op, weight, bias, {
+    fromRank, toRank, activation, multiply = false, accumulate,
+  } = {}) {
+    const rt = this._webgpu;
+    const src = this._plan.allocations.get(op.inputs[0]);
+    const dst = this._plan.allocations.get(accumulate?.residual ?? op.outputs[0]);
+    const tmp = this._gpuProjectionTmpBuf;
+    const x = fromRank ? { buffer: tmp } : this._kernelArenaSlice(src);
+    const out = toRank ? { buffer: tmp } : dst.dtype === "F16"
+      ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(dst.numel * 4) }
+      : this._kernelArenaSlice(dst);
+    const w = this._denseWeight(weight);
+    const b = bias ? this._denseWeight(bias) : { buffer: null, dtype: KIRI_DT.F32 };
+    const xDt = !fromRank && src.dtype === "F16" ? KIRI_DT.F16 : KIRI_DT.F32;
+    const flags = xDt | (w.dtype << 4) | (b.dtype << 12) | (b.buffer ? 1 << 16 : 0);
+    const format = rt._linearFormat(flags, { activation, accumulate, multiply });
+    const uniform = this._allocKernelUniform();
+    const step = {
+      kind: "kernel",
+      pipeline: null,
+      bindGroup: this._makeKernelBindGroup(uniform.uBuf, x, w.buffer, null, null, b.buffer, out),
+      gx: 1, gy: 1, gz: 1,
+      update: () => {
+        const shape = this._activeShapes.get(op.inputs[0]);
+        const M = numelOf(shape) / shape.at(-1);
+        const N = toRank ?? this._activeShapes.get(op.outputs[0]).at(-1);
+        const K = fromRank ?? shape.at(-1);
+        this._writeKernelUniform(uniform, [M, N, K, 0, 1, flags, 0, 0]);
+        if (accumulate) {
+          if (accumulate.residual) {
+            const residual = this._activeShapes.get(accumulate.residual);
+            if (numelOf(residual) !== M * N || !shapesEqual(residual, this._activeShapes.get(op.outputs[0]))) {
+              throw new RangeError("In-place dense residual requires matching shapes");
+            }
+          }
+          uniform.dv.setFloat32(28, accumulate.alpha ?? 1, true);
+        }
+        const plan = rt._densePlan(M, N, K, xDt, w.dtype);
+        step.pipeline = rt._linearPipeline(plan, format, null, this._gpuPipelineBatch);
+        step.gx = ceilDiv(N, plan.nr);
+        step.gy = ceilDiv(M, plan.mr);
       },
     };
     step.update();
@@ -3808,7 +6403,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.layer_norm,
+          pipeline: null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -3818,7 +6413,16 @@ export class KiriWebSession {
             const D = s[s.length - 1];
             const M = numelOf(s) / D;
             const g = split2DGrid(M);
-            this._writeGraphUniform(uRec, [M, D, in0W, dstW, wBuf ? 1 : 0, bBuf ? 1 : 0, in0F16, g.strideX], eps, 0, outScratch);
+            const add = op.gpuResidual;
+            const left = add ? allocs.get(add.inputs[0]).offset >>> 2 : 0;
+            const right = add ? allocs.get(add.inputs[1]).offset >>> 2 : 0;
+            step.pipeline = D > 128 && D <= 2048 && D % 128 === 0
+              ? this._graphPipeline("layer_norm_cached", "_" + D, { NORM_WIDTH: D })
+              : this._graphPipeline(D > 128 || add?.enabled ? "layer_norm_cached" : "layer_norm");
+            this._writeGraphUniform(uRec, [
+              M, D, in0W, dstW, wBuf ? 1 : 0, bBuf ? 1 : 0, in0F16, g.strideX,
+              left, right, 0, 0, add?.enabled ? 1 : 0,
+            ], eps, add?.alpha ?? 0, outScratch);
             step.gx = g.gx;
             step.gy = g.gy;
           },
@@ -3833,10 +6437,12 @@ export class KiriWebSession {
         const wKey = w.weight || w.gamma;
         const wBuf = wKey ? this._getGpuWeightF32(wKey) : null;
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, null, null, outScratchBuf);
+        const rope = op.gpuRope ? this._ropeParams(op.gpuRope) : null;
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, rope?.cosBuf, rope?.sinBuf, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.rms_norm,
+          skip: op.gpuPreRms ? () => op.gpuPreRms.enabled : null,
+          pipeline: null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -3846,7 +6452,25 @@ export class KiriWebSession {
             const D = s[s.length - 1];
             const M = numelOf(s) / D;
             const g = split2DGrid(M);
-            this._writeGraphUniform(uRec, [M, D, in0W, dstW, wBuf ? 1 : 0, 0, in0F16, g.strideX], eps, 0, outScratch);
+            step.pipeline = !rope && D > 128 && D <= 2048 && D % 128 === 0
+              ? this._graphPipeline("rms_norm_cached", "_" + D, { NORM_WIDTH: D })
+              : this._graphPipeline(rope ? "rms_rope" : D > 128 ? "rms_norm_cached" : "rms_norm");
+            const add = op.gpuResidual;
+            let left = add ? allocs.get(add.inputs[0]).offset >>> 2 : 0;
+            let right = add ? allocs.get(add.inputs[1]).offset >>> 2 : 0;
+            let rot = 0;
+            if (rope) {
+              const shape = this._activeShapes.get(op.gpuRope.inputs[0]);
+              left = shape.length === 3 || rope.isBthd ? shape[1] : shape[2];
+              right = shape.length === 3 ? 1 : (rope.isBthd ? shape[2] : shape[1]);
+              rot = Number(op.gpuRope.attrs.rotary_dim ?? D);
+              if (rot > D || (rot & 1)) throw new Error("Invalid active rotary dimension");
+            }
+            this._writeGraphUniform(uRec, [
+              M, D, in0W, dstW, wBuf ? 1 : 0, add?.enabled ? 1 : 0, in0F16, g.strideX,
+              left, right, op.gpuTransposeOutput ? s[1] : 0, op.gpuTransposeOutput ? s[2] : 0,
+              rot, rope?.posOffset ?? 0, rope?.posWOff ?? 0, rope ? rope.flags | (rope.posDt << 5) : 0,
+            ], eps, rope?.theta ?? add?.alpha ?? 0, outScratch);
             step.gx = g.gx;
             step.gy = g.gy;
           },
@@ -3882,7 +6506,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, scaleBuf, shiftBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.batch_norm_op,
+          pipeline: this._graphPipeline("batch_norm_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -3911,7 +6535,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.group_norm_op,
+          pipeline: this._graphPipeline("group_norm_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -3948,21 +6572,11 @@ export class KiriWebSession {
       case "sqrt":
       case "tanh":
       case "sigmoid": {
-        let mode = 0;
+        let mode = activationMode(op);
         let alpha = 1.0;
-        if (op.op === "silu") mode = 0;
-        else if (op.op === "gelu") mode = a.approximate === "tanh" ? 2 : 1;
-        else if (op.op === "relu") mode = 3;
-        else if (op.op === "scale") {
+        if (op.op === "scale") {
           mode = 4;
-          if (w.scale && this._safetensors.tensors.has(w.scale)) {
-            alpha = this._safetensors.tensors.get(w.scale).asFloat32()[0];
-          } else {
-            alpha = Number(a.alpha ?? a.scale ?? a.factor ?? 1.0);
-            if ([a.alpha, a.scale, a.factor].some(v => v != null && Number(v) !== alpha)) {
-              throw new Error("Conflicting scale attributes");
-            }
-          }
+          alpha = scaleValue(op, this._safetensors.tensors);
         } else if (op.op === "neg") mode = 5;
         else if (op.op === "exp") mode = 6;
         else if (op.op === "log") mode = 7;
@@ -3974,7 +6588,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.unary_op,
+          pipeline: this._graphPipeline("unary_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4000,7 +6614,7 @@ export class KiriWebSession {
           const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
           const step = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.binary_op,
+            pipeline: this._graphPipeline("binary_op"),
             bindGroup: bg,
             gx: 1,
             gy: 1,
@@ -4051,7 +6665,7 @@ export class KiriWebSession {
           const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
           const step = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.unary_op,
+            pipeline: this._graphPipeline("unary_op"),
             bindGroup: bg,
             gx: 1,
             gy: 1,
@@ -4078,24 +6692,27 @@ export class KiriWebSession {
         const in1W = in1.offset >>> 2;
         const in1F16 = in1.dtype === "F16" ? 1 : 0;
         let mode = 0;
-        if (op.op === "mul") mode = 1;
+        if (op.op === "mul") mode = op.gpuSilu === undefined ? 1 : 5 + op.gpuSilu;
         else if (op.op === "sub") mode = 2;
         else if (op.op === "div") mode = 3;
-        const alpha = op.op === "residual_add" ? Number(a.alpha ?? 1.0) : 1.0;
+        else if (op.gpuScale?.first) mode = 7;
+        const alpha = op.op === "residual_add" ? Number(a.alpha ?? 1.0) : op.gpuScale?.alpha ?? 1;
+        if (op.gpuResidual) op.gpuResidual.alpha = alpha;
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.binary_op,
+          pipeline: this._graphPipeline("binary_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
           gz: 1,
           update: () => {
-            const sa = this._activeShapes.get(in0Name);
-            const sb = this._activeShapes.get(in1Name);
+            const sa = this._activeShapes.get(op.gpuLayout?.inputs[0] ?? in0Name);
+            const sb = this._activeShapes.get(op.gpuLayout?.inputs[1] ?? in1Name);
             const N = numelOf(this._activeShapes.get(out0Name));
             const fastFlat = shapesEqual(sa, sb) ? 1 : 0;
+            if (op.gpuResidual) op.gpuResidual.enabled = Boolean(fastFlat);
             const p4 = mode | (in0F16 << 8) | (in1F16 << 9) | (fastFlat << 10);
             if (fastFlat) {
               this._writeGraphUniform(uRec, [N, in0W, in1W, dstW, p4, 1, 1, 1], alpha, 0, outScratch);
@@ -4129,6 +6746,8 @@ export class KiriWebSession {
             step.gx = Math.max(1, ceilDiv(N, 64));
           },
         };
+        if (op.gpuResidual) step.skip = () => op.gpuResidual.enabled;
+        if (op.gpuScoreInput) step.skip = () => op.gpuScoreInput.enabled;
         step.update();
         this._gpuCompiledOps.push(step);
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
@@ -4155,7 +6774,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, descBuf, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.where_op,
+          pipeline: this._graphPipeline("where_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4196,7 +6815,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.glu_op,
+          pipeline: this._graphPipeline("glu_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4209,7 +6828,8 @@ export class KiriWebSession {
             let inner = 1;
             for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
             const total = numelOf(outS);
-            this._writeGraphUniform(uRec, [total, in0W, dstW, H, inner, in0F16], 0, 0, outScratch);
+            this._writeGraphUniform(uRec, [total, in0W, dstW, H, inner, in0F16,
+              op.gpuTransposeOutput ? outS.at(-2) : 0, outS.at(-1)], 0, 0, outScratch);
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
@@ -4223,9 +6843,12 @@ export class KiriWebSession {
         const isLog = op.op === "log_softmax" ? 1 : 0;
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
+        const product = op.gpuSoftmaxProduct;
+        const limits = rt.device.limits;
+        const threads = Math.min(limits.maxComputeWorkgroupSizeX, limits.maxComputeInvocationsPerWorkgroup) >= 512 ? 512 : 256;
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.softmax_op,
+          pipeline: null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4240,7 +6863,37 @@ export class KiriWebSession {
             for (let i = ax + 1; i < inS.length; i++) inner *= inS[i];
             const totalSlices = outer * inner;
             const g = split2DGrid(totalSlices);
-            this._writeGraphUniform(uRec, [totalSlices, D, inner, in0W, dstW, isLog, in0F16, g.strideX], 0, 0, outScratch);
+            const values = product && this._activeShapes.get(product.inputs[1]);
+            const width = values?.at(-1);
+            const fuse = product && D >= 32 && D <= 128 && width >= 16 && width <= 256 &&
+              inS.at(-2) >= 8 && values.at(-2) === D && shapesEqual(values.slice(0, -2), inS.slice(0, -2));
+            if (product) product.gpuFusedSoftmax = fuse;
+            step.pipeline = fuse
+              ? this._graphPipeline("softmax_product", "_" + threads, { VALUE_THREADS: threads })
+              : this._graphPipeline("softmax_op");
+            step.gz = fuse ? ceilDiv(width, threads / 4) : 1;
+            const dst = fuse ? allocs.get(product.outputs[0]).offset >>> 2 : dstW;
+            const flags = fuse ? (width << 8) | (product.gpuTransposeOutput ? 4 : 0) : isLog;
+            const scores = op.gpuScores;
+            let params;
+            if (scores) {
+              const { base, mask, relative, shifted } = scores;
+              const rel = this._activeShapes.get(relative);
+              scores.enabled = D <= 256 && shapesEqual(this._activeShapes.get(base), inS) &&
+                (!rel || shapesEqual(this._activeShapes.get(shifted), inS) && rel.at(-1) >= inS.at(-2) + D - 1);
+              if (scores.enabled) {
+                const { outD, bS } = compute4dBroadcast(inS, this._activeShapes.get(mask));
+                params = [
+                  totalSlices, D, outD[1], allocs.get(base).offset >>> 2, dst, flags | 2, outD[2], g.strideX,
+                  allocs.get(mask).offset >>> 2, ...bS, allocs.get(relative)?.offset >>> 2, rel?.at(-2) ?? 0, rel?.at(-1) ?? 0,
+                ];
+              }
+            }
+            params ??= [totalSlices, D, fuse ? inS.at(-3) ?? 1 : inner, in0W, dst, flags,
+              fuse ? inS.at(-2) : in0F16, g.strideX];
+            this._writeGraphUniform(uRec, params, scores?.enabled ? scores.alpha : 0,
+              fuse ? Number(product.attrs.scale ?? product.attrs.alpha ?? 1) : 0, outScratch,
+              fuse ? allocs.get(product.inputs[1]).offset >>> 2 : 0);
             step.gx = g.gx;
             step.gy = g.gy;
           },
@@ -4255,7 +6908,8 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.rel_shift_op,
+          pipeline: this._graphPipeline("rel_shift_op"),
+          skip: op.gpuScoreInput ? () => op.gpuScoreInput.enabled : null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4278,6 +6932,46 @@ export class KiriWebSession {
         break;
       }
       case "concat": {
+        if (op.gpuJoin) {
+          const { axis, spans, crop } = op.gpuJoin;
+          const output = crop ? crop.outputs[0] : out0Name;
+          const params = new Uint32Array(16);
+          params[2] = dstW;
+          params[3] = dtypeCode(out0.dtype);
+          const uRec = this._allocGraphUniform();
+          const step = {
+            kind: "graph", pipeline: this._graphPipeline("concat_spans"),
+            bindGroup: this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf),
+            gx: 1, gy: 1, gz: 1,
+            update: () => {
+              const shape = this._activeShapes.get(output);
+              const start = crop ? sliceRange(this._activeShapes.get(out0Name)[axis], crop.attrs)[0] : 0;
+              const end = start + shape[axis];
+              let inner = 1, pos = 0;
+              for (let i = axis + 1; i < shape.length; i++) inner *= shape[i];
+              params[0] = numelOf(shape);
+              params[1] = shape[axis] * inner;
+              for (let i = 0; i < spans.length; i++) {
+                const span = spans[i];
+                const source = allocs.get(span.src);
+                const width = this._activeShapes.get(span.src)[axis];
+                const next = pos + this._activeShapes.get(op.inputs[i])[axis];
+                const origin = span.crop ? sliceRange(width, span.crop)[0] : 0;
+                const left = Math.max(start, pos);
+                params[4 + 3*i] = source.offset / source.elemBytes + (origin + left - pos) * inner;
+                params[5 + 3*i] = width * inner;
+                params[6 + 3*i] = Math.max(0, Math.min(end, next) - left) * inner;
+                pos = next;
+              }
+              this._writeGraphUniform(uRec, params, 0, 0, outScratch);
+              step.gx = Math.max(1, ceilDiv(params[0], 64));
+            },
+          };
+          step.update();
+          this._gpuCompiledOps.push(step);
+          if (outIsF16) this._appendF16PostCast(out0, output);
+          break;
+        }
         const numIn = op.inputs.length;
         const inAllocs = op.inputs.map((n) => allocs.get(n));
         for (let ci = 0; ci < numIn; ci++) {
@@ -4288,7 +6982,7 @@ export class KiriWebSession {
           const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
           const step = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.concat_copy_op,
+            pipeline: this._graphPipeline("concat_copy_op"),
             bindGroup: bg,
             gx: 1,
             gy: 1,
@@ -4327,7 +7021,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.slice_op,
+          pipeline: this._graphPipeline("slice_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4379,7 +7073,7 @@ export class KiriWebSession {
         if (torchMode) {
           const step = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.gather_torch_op,
+            pipeline: this._graphPipeline("gather_torch_op"),
             bindGroup: bg,
             gx: 1,
             gy: 1,
@@ -4430,7 +7124,7 @@ export class KiriWebSession {
         } else {
           const step = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.gather_take_op,
+            pipeline: this._graphPipeline("gather_take_op"),
             bindGroup: bg,
             gx: 1,
             gy: 1,
@@ -4493,7 +7187,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, sBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.embedding_op,
+          pipeline: this._graphPipeline("embedding_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4516,7 +7210,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.reduce_op,
+          pipeline: this._graphPipeline("reduce_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4548,7 +7242,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.argmax_op,
+          pipeline: this._graphPipeline("argmax_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4586,17 +7280,20 @@ export class KiriWebSession {
           throw new Error("Invalid KV cache shape, capacity or dtype");
         }
         const capBytes = maxOuter * maxLen * align4(maxInner * out0.elemBytes);
-        const slotBuf = rt.device.createBuffer({
+        const parent = this._gpuKvSlotByOp.get(op.gpuValueFor);
+        const slotBuf = parent?.buf ?? rt.device.createBuffer({
           label: `kiri_kv_slot_${a.slot || op.index}`,
-          size: capBytes,
+          size: op.gpuRopePair?.v ? 2 * alignUp(capBytes, WEBGPU_ALIGN) : capBytes,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
-        this._gpuOwnedBufs.push(slotBuf);
+        if (!parent) this._gpuOwnedBufs.push(slotBuf);
+        const binding = parent ? { buffer: slotBuf, offset: slotBuf.size / 2, size: slotBuf.size / 2 } : slotBuf;
 
         const dtMode = out0.dtype === "F16" ? 1 : out0.dtype === "I64" ? 2 : 0;
         const slot = {
           name: String(a.slot || `kv_${op.index}`),
           buf: slotBuf,
+          binding,
           curLen: 0,
           start: 0,
           writePos: 0,
@@ -4616,12 +7313,19 @@ export class KiriWebSession {
         this._hasKvCacheOps = true;
 
         this._gpuKvByOutput.set(out0Name, slot);
-        const commit = this._allocGraphUniform();
-        const assemble = this._allocGraphUniform();
+        const commit = this._allocGraphUniform(true);
+        slot.outputName = out0Name;
+        slot.commit = commit;
+        if (op.gpuRopePair) {
+          this._compileRopeCommit(op, slot);
+          break;
+        }
+        const assemble = op.gpuCacheOnly ? null : this._allocGraphUniform();
         const store = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.kv_cache_commit_op,
-          bindGroup: this._makeGraphBindGroup(commit.uBuf, slotBuf, this._gpuArenaBuf, null),
+          pipeline: this._graphPipeline("kv_cache_commit_op"),
+          bindGroup: this._makeGraphBindGroup(commit.uBuf, binding, this._gpuArenaBuf, null),
+          skip: parent ? () => parent.valuesWritten : null,
           gx: 1, gy: 1, gz: 1,
           update: () => {
             const shape = this._activeShapes.get(in0Name);
@@ -4630,16 +7334,23 @@ export class KiriWebSession {
             const words = ceilDiv(inner * slot.elemBytes, 4);
             const count = Math.min(slot.tNew, maxLen);
             const total = outer * count * words;
-            this._writeGraphUniform(commit, [total, maxLen, count, inner, in0W, dtMode, slot.writePos, slot.tNew, words]);
+            this._writeGraphUniform(commit, [total, maxLen, count, inner, in0W, dtMode, slot.writePos, slot.tNew, words,
+              op.gpuTransposeInput ? shape[1] : 0]);
             store.gx = Math.max(1, ceilDiv(total, 64));
+            if (!assemble) return;
             const live = outer * slot.newLen * inner;
             this._writeGraphUniform(assemble, [live, maxLen, slot.newLen, inner, out0W, dtMode, slot.start]);
             read.gx = Math.max(1, ceilDiv(live, dtMode === 1 ? 128 : 64));
           },
         };
+        this._gpuCompiledOps.push(store);
+        if (!assemble) {
+          store.update();
+          break;
+        }
         const read = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.kv_cache_assemble_op,
+          pipeline: this._graphPipeline("kv_cache_assemble_op"),
           bindGroup: this._makeGraphBindGroup(assemble.uBuf, this._gpuArenaBuf, slotBuf, null),
           gx: 1, gy: 1, gz: 1,
           update: () => {}, // grid is updated alongside the commit above
@@ -4647,7 +7358,7 @@ export class KiriWebSession {
             (!this._requestedOutputs || this._requestedOutputs.has(out0Name))),
         };
         store.update();
-        this._gpuCompiledOps.push(store, read);
+        this._gpuCompiledOps.push(read);
         break;
       }
       case "cast": {
@@ -4660,7 +7371,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.cast_op,
+          pipeline: this._graphPipeline("cast_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4683,7 +7394,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.cast_op,
+          pipeline: this._graphPipeline("cast_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4706,7 +7417,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.transpose_op,
+          pipeline: this._graphPipeline("transpose_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4715,15 +7426,7 @@ export class KiriWebSession {
             const inS = this._activeShapes.get(in0Name);
             const rank = inS.length;
             if (rank > 4) throw new Error(`transpose supports up to 4D tensors, got ${rank}D`);
-            let perm = a.perm || a.dims;
-            if (!Array.isArray(perm)) {
-              perm = Array.from({ length: rank }, (_, i) => i);
-              const d0 = ((a.dim0 ?? rank - 2) + rank) % rank;
-              const d1 = ((a.dim1 ?? rank - 1) + rank) % rank;
-              const tmp = perm[d0];
-              perm[d0] = perm[d1];
-              perm[d1] = tmp;
-            }
+            const perm = transposeAxes(a, rank);
             const inStrides = new Array(rank);
             let s = 1;
             for (let i = rank - 1; i >= 0; i--) {
@@ -4775,13 +7478,14 @@ export class KiriWebSession {
         const transA = Boolean(a.transpose_a);
         const transB = Boolean(a.transpose_b);
         const scale = Number(a.scale ?? a.alpha ?? 1.0);
-        const flags = (transA ? 1 : 0) | (transB ? 2 : 0) | (in0F16 << 2) | (in1F16 << 3);
+        const flags = in0F16 | (in1F16 << 1) | (op.gpuTransposeOutput ? 4 : 0);
 
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.matmul_op,
+          skip: () => op.gpuFusedSoftmax,
+          pipeline: null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4791,33 +7495,27 @@ export class KiriWebSession {
             const sb = this._activeShapes.get(in1Name);
             const M = transA ? sa[sa.length - 1] : sa[sa.length - 2];
             const K = transA ? sa[sa.length - 2] : sa[sa.length - 1];
-            const N = transB ? sb[sb.length - 2] : sb[sb.length - 1];
-            const aMat = M * K;
-            const bMat = K * N;
-
-            const aBatch = sa.slice(0, -2);
-            const bBatch = sb.slice(0, -2);
-            const aB0 = aBatch.length >= 2 ? aBatch[aBatch.length - 2] : 1;
-            const aB1 = aBatch.length >= 1 ? aBatch[aBatch.length - 1] : 1;
-            const bB0 = bBatch.length >= 2 ? bBatch[bBatch.length - 2] : 1;
-            const bB1 = bBatch.length >= 1 ? bBatch[bBatch.length - 1] : 1;
-            const B0 = Math.max(aB0, bB0);
-            const B1 = Math.max(aB1, bB1);
-
-            const aB1Stride = aB1 === 1 ? 0 : aMat;
-            const aB0Stride = aB0 === 1 ? 0 : aB1 * aMat;
-            const bB1Stride = bB1 === 1 ? 0 : bMat;
-            const bB0Stride = bB0 === 1 ? 0 : bB1 * bMat;
+            const columns = transB ? sb[sb.length - 2] : sb[sb.length - 1];
+            const crop = op.gpuCrop;
+            const N = crop ? this._activeShapes.get(crop.outputs[0]).at(-1) : columns;
+            const B0 = Math.max(sa.at(-4) ?? 1, sb.at(-4) ?? 1);
+            const B1 = Math.max(sa.at(-3) ?? 1, sb.at(-3) ?? 1);
+            const [a0, a1, ar, ac] = matrixStrides(sa, op.gpuAxes[0], transA);
+            const [b0, b1, br, bc] = matrixStrides(sb, op.gpuAxes[1], transB);
 
             this._writeGraphUniform(
               uRec,
-              [M, N, K, B0, B1, in0W, in1W, dstW, aB0Stride, aB1Stride, bB0Stride, bB1Stride, flags],
+              [M, N, K, flags, B1, in0W, in1W + (crop ? sliceRange(columns, crop.attrs)[0] * bc : 0),
+               dstW, a0, a1, b0, b1, ar, ac, br, bc],
               scale,
               0,
               outScratch,
             );
-            step.gx = Math.max(1, ceilDiv(N, 8));
-            step.gy = Math.max(1, ceilDiv(M, 8));
+            const tiled = M >= 8 && columns >= 16 && K >= 32 &&
+              ceilDiv(Math.max(M, columns), 4) <= rt.device.limits.maxComputeWorkgroupsPerDimension;
+            step.pipeline = this._graphPipeline(tiled ? "matmul_tiled_op" : "matmul_op");
+            step.gx = Math.max(1, ceilDiv(N, tiled ? 4 : 8));
+            step.gy = Math.max(1, ceilDiv(M, tiled ? 4 : 8));
             step.gz = Math.max(1, B0 * B1);
           },
         };
@@ -4843,18 +7541,50 @@ export class KiriWebSession {
         const mF16 = maskAlloc && maskAlloc.dtype === "F16" ? 1 : 0;
         const maskWeight = w.attn_mask ? this._safetensors.tensors.get(w.attn_mask) : null;
         if (w.attn_mask && (!maskWeight || maskName)) throw new Error("Invalid SDPA mask weight");
-        const maskBuf = maskWeight ? this._getGpuWeightF32(w.attn_mask) : null;
+        const maskType = (maskWeight ?? maskAlloc)?.dtype;
+        const maskByte = maskType === "I8" || maskType === "U8";
+        const maskBool = maskByte || maskType === "I32" || maskType === "I64";
+        const maskBuf = !maskWeight ? null : maskBool
+          ? this._getGpuWeightRaw(w.attn_mask) : this._getGpuWeightF32(w.attn_mask);
 
-        const uRec = this._allocGraphUniform();
         const direct = name => {
           const slot = this._gpuKvByOutput.get(name);
           return slot?.timeAxis && !isBthd ? slot : null;
         };
         const keySlot = direct(kName), valueSlot = direct(vName);
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, maskBuf, keySlot?.buf, valueSlot?.buf, outScratchBuf);
+        const uRec = this._allocGraphUniform(keySlot || valueSlot);
+        const pair = op.gpuInlineKV;
+        let inline;
+        if (pair && keySlot && valueSlot && keySlot.buf === valueSlot.buf) {
+          const { q, k, v } = pair;
+          const rope = this._ropeParams(q.gpuRope);
+          const weight = n => this._getGpuWeightF32(n.weights.weight || n.weights.gamma);
+          const offset = n => allocs.get(n.inputs[0]).offset >>> 2;
+          inline = {
+            q: offset(q), k: offset(k), v: offset(v),
+            eps: Number(q.attrs.eps ?? 1e-6), rot: q.gpuRope.attrs.rotary_dim, rope,
+            bindGroup: this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, weight(q), weight(k), null, keySlot.buf),
+            merge: this._makeGraphBindGroup(uRec.uBuf, this._kernelArenaSlice(out0), null, null, null, this._kernelArenaSlice(in0)),
+          };
+        }
+        const scratch = outScratchBuf || this._gpuAttentionBuf;
+        const scratchBytes = this._gpuAttentionBuf?.size ?? 0;
+        const limits = rt.device.limits;
+        const maxWG = Math.min(limits.maxComputeInvocationsPerWorkgroup, limits.maxComputeWorkgroupSizeX);
+        // Wider stripes can eliminate the merge. Prefer more parallel
+        // partial sums until a long sequence makes merging expensive.
+        const stripeSize = (keys, rows) => maxWG >= 512 &&
+          ((keys > 32 && keys <= 64) || (keys > 256 && rows <= 32)) ? 64 : 32;
+        let decodeKeys = 32, replayLimit = 0;
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, maskBuf, keySlot?.binding, valueSlot?.binding, scratch);
+        const merge = {
+          kind: "graph", pipeline: this._graphPipeline("sdpa_merge_op"), bindGroup: bg,
+          gx: 1, gy: 1, gz: 1, skip: () => step.gz === 1,
+          update: () => { merge.gx = step.gx; merge.gy = step.gy; },
+        };
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.sdpa_op,
+          pipeline: this._graphPipeline("sdpa_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4912,10 +7642,49 @@ export class KiriWebSession {
               (a.causal_alignment === "upper_left" ? 128 : 0) |
               (maskAxes << 8) |
               (maskWeight ? 4096 : 0) |
-              (maskAlloc?.dtype === "I32" || maskAlloc?.dtype === "I64" ? 8192 : 0) |
-              (maskAlloc?.dtype === "I64" ? 16384 : 0);
+              (maskBool ? 8192 : 0) |
+              (maskType === "I64" ? 16384 : 0) |
+              (maskByte ? 32768 : 0);
 
-            this._writeGraphUniform(
+            const tiled = !maskName && !maskWeight && supportsAttentionTile(Dh, Dv);
+            const tail = Dh % 64 ? 1 : 0;
+            decodeKeys = stripeSize(Tkv, B * Hq);
+            const stripes = ceilDiv(Tkv, decodeKeys);
+            const contiguous = (!keySlot && !valueSlot) || (keySlot && valueSlot &&
+              keySlot.start + Tkv <= keySlot.maxLen && valueSlot.start + Tkv <= valueSlot.maxLen);
+            const maxShards = Math.floor(scratchBytes / (B * Hq * Tq * (Dv + 2) * 4));
+            const decode = tiled && contiguous && !isBthd && Tq === 1 && Tkv > 0 && Dh > 0 && Dv > 0 &&
+              !qF16 && !kF16 && !vF16 && !outIsF16 && !(isCausal && a.causal_alignment === "upper_left") &&
+              (stripes === 1 || stripes <= Math.min(128, maxShards));
+            let shards = 1;
+            if (decode) shards = stripes;
+            else if (tiled && Tkv > 16 && !outIsF16 && scratchBytes) {
+              const keys = isCausal && a.causal_alignment === "upper_left" ? Math.min(Tkv, Tq) : Tkv;
+              // When rows already fill the grid, merging two partial
+              // results costs more than a handful of causal key tiles.
+              if (!isCausal || maxShards > 2 || keys > 64) {
+                shards = Math.max(1, Math.min(128, maxShards, ceilDiv(keys, 16)));
+              }
+            }
+            // Bound repeated normalization across stripes, and use only
+            // the live, private query allocation for the partial rows.
+            const rows = B * Hq;
+            const inlineCapacity = !inline || rows > 32 ? 1
+              : Math.max(1, Math.floor(Math.min(256, in0.size / (4 * (Dv + 2))) / rows));
+            const commit = inline && decode && !tail && shards <= inlineCapacity && Dh === Dv && Dh <= 128 &&
+              keySlot.valuesWritten && keySlot.tNew === 1 && valueSlot.tNew === 1 &&
+              !keySlot.start && !valueSlot.start && keySlot.writePos + 1 === Tkv;
+            if (inline) keySlot.inline = Boolean(commit);
+            merge.bindGroup = commit ? inline.merge : bg;
+            step.bindGroup = commit ? inline.bindGroup : bg;
+            if (commit) {
+              const { q, k, v, rope, eps, rot } = inline;
+              this._writeGraphUniform(uRec, [
+                B, Hq, Hkv, 0, Tkv, Dh, Dv, q, k, v, dstW, rope.flags | (rope.posDt << 5), shards,
+                keySlot.maxLen, rope.posOffset, rope.posWOff,
+              ], scale, rope.theta, in0W + 1, rot ?? Dh);
+              uRec.dv.setFloat32(12, eps, true);
+            } else this._writeGraphUniform(
               uRec,
               [
                 B,
@@ -4930,21 +7699,58 @@ export class KiriWebSession {
                 valueSlot ? valueSlot.start : vAlloc.offset >>> 2,
                 dstW,
                 flags,
-                maskAlloc ? maskAlloc.offset >>> 2 : 0,
+                maskAlloc ? maskAlloc.offset >>> 2 : shards,
                 keySlot?.maxLen ?? 0,
                 valueSlot?.maxLen ?? 0,
+                op.gpuTransposeOutput ? 1 : 0,
               ],
               scale,
               0,
               outScratch,
             );
+            if (decode) {
+              const tag = commit ? "_commit_" : keySlot ? "_" : "_arena_";
+              step.pipeline = this._graphPipeline("sdpa_decode_op", tag + decodeKeys + (tail ? "_tail" : ""), {
+                DECODE_CACHED: keySlot ? 1 : 0, DECODE_INLINE: commit ? 1 : 0,
+                DECODE_THREADS: decodeKeys * 8, SDPA_TAIL: tail,
+              });
+            } else if (tiled) {
+              step.pipeline = this._graphPipeline("sdpa_tiled_op", tail ? "_tail" : "", { SDPA_TAIL: tail });
+            } else {
+              step.pipeline = this._graphPipeline("sdpa_op");
+            }
+            replayLimit = decode && keySlot && !keySlot.start && !valueSlot.start
+              ? decodeKeys * Math.min(commit ? inlineCapacity : 128, Math.max(1, maxShards)) : 0;
             step.gx = Math.max(1, Tq);
             step.gy = Math.max(1, B * Hq);
-            step.gz = 1;
+            step.gz = shards;
+            if (step.grid) step.grid[2] = shards;
           },
         };
+        if (keySlot || valueSlot) this._kvConsumers.push(() => {
+          // Before a ring wraps, only the number of keys and its split
+          // count change. Reuse the shape checks and pipeline from update.
+          if (!replayLimit || keySlot.start || valueSlot.start || keySlot.curLen !== valueSlot.curLen ||
+              !keySlot.curLen || keySlot.curLen > replayLimit || decodeKeys !== stripeSize(keySlot.curLen, step.gy)) {
+            const pipeline = step.pipeline, shards = step.gz;
+            step.update();
+            if (pipeline !== step.pipeline || shards !== step.gz) this._gpuPrepared = null;
+            return;
+          }
+          uRec.dv.setUint32(4 * 4, keySlot.curLen, true);
+          const shards = ceilDiv(keySlot.curLen, decodeKeys);
+          if (step.gz !== shards) {
+            this._gpuPrepared = null;
+            step.gz = step.grid[2] = shards;
+            uRec.dv.setUint32(12 * 4, shards, true);
+          }
+        });
         step.update();
         this._gpuCompiledOps.push(step);
+        if (!outIsF16 && this._gpuAttentionBuf) {
+          merge.update();
+          this._gpuCompiledOps.push(merge);
+        }
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
@@ -4964,7 +7770,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.conv1d_op,
+          pipeline: this._graphPipeline("conv1d_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -4978,7 +7784,8 @@ export class KiriWebSession {
             const Lout = outS[outS.length - 1];
             this._writeGraphUniform(
               uRec,
-              [N, Cin, Lin, Cout, Lout, Kw, stride, pad, dil, groups, in0W, dstW, flags],
+              [N, Cin, Lin, Cout, Lout, Kw, stride, pad, dil, groups, in0W, dstW, flags,
+                op.gpuLinearAct ?? 4, op.gpuTransposeOutput ? 1 : 0],
               0,
               0,
               outScratch,
@@ -5009,7 +7816,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.conv_transpose1d_op,
+          pipeline: this._graphPipeline("conv_transpose1d_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5051,7 +7858,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.pool1d_op,
+          pipeline: this._graphPipeline("pool1d_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5095,7 +7902,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.pool2d_op,
+          pipeline: this._graphPipeline("pool2d_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5139,7 +7946,7 @@ export class KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.conv2d_op,
+          pipeline: this._graphPipeline("conv2d_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5154,7 +7961,7 @@ export class KiriWebSession {
             const p13 = (groups & 0xffff) | ((bBuf ? 1 : 0) << 16) | (in0F16 << 17);
             this._writeGraphUniform(
               uRec,
-              [N, Cin, Hin, Win, Cout, Hout, Wout, p7, p8, p9, p10, in0W, dstW, p13],
+              [N, Cin, Hin, Win, Cout, Hout, Wout, p7, p8, p9, p10, in0W, dstW, p13, op.gpuLinearAct ?? 4],
               0,
               0,
               outScratch,
@@ -5170,30 +7977,12 @@ export class KiriWebSession {
         break;
       }
       case "rope": {
-        const theta = Number(a.theta ?? a.rope_theta ?? a.base ?? 10000.0);
-        const posOffset = Number(a.pos_offset ?? a.offset ?? 0);
-        const interleaved = Boolean(a.interleaved ?? false);
-        const isBthd = String(a.layout || "bhtd").toLowerCase() === "bthd";
-        const cosBuf = w.cos ? this._getGpuWeightF32(w.cos) : null;
-        const sinBuf = w.sin ? this._getGpuWeightF32(w.sin) : null;
-        const hasTables = Boolean(cosBuf && sinBuf);
-        const hasDynPos = op.inputs.length >= 2;
-        const posName = hasDynPos ? op.inputs[1] : null;
-        const posAlloc = hasDynPos ? allocs.get(posName) : null;
-        const posWOff = posAlloc ? (posAlloc.offset >>> 2) : 0;
-        const posDt = posAlloc ? dtypeCode(posAlloc.dtype) : 0;
-        const flags =
-          (interleaved ? 1 : 0) |
-          (isBthd ? 2 : 0) |
-          (hasTables ? 4 : 0) |
-          (in0F16 << 3) |
-          (hasDynPos ? 16 : 0);
-
+        const { theta, posOffset, isBthd, cosBuf, sinBuf, posWOff, posDt, flags } = this._ropeParams(op);
         const uRec = this._allocGraphUniform();
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, cosBuf, sinBuf, null, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.rope_op,
+          pipeline: this._graphPipeline("rope_op"),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5229,13 +8018,22 @@ export class KiriWebSession {
       }
       case "linear":
       case "licm_linear": {
+        if (!this._plan.retained.has(out0Name)) {
+          this._appendDenseProjection(op, w.weight, w.bias, {
+            activation: op.gpuLinearAct, accumulate: op.gpuAccum,
+          });
+          if (outIsF16) this._appendF16PostCast(out0, out0Name);
+          break;
+        }
+        // Retained LICM outputs use a device-side input comparison.
         const wBuf = this._getGpuWeightF32(w.weight);
         const bBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
         const uRec = this._allocGraphUniform();
-        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, null, outScratchBuf);
+        const comparison = this._licmComparison(in0Name);
+        const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, bBuf, comparison, outScratchBuf);
         const step = {
           kind: "graph",
-          pipeline: this._gpuGraphPipelines.dense_linear,
+          pipeline: null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5244,12 +8042,25 @@ export class KiriWebSession {
             const inS = this._activeShapes.get(in0Name);
             const outS = this._activeShapes.get(out0Name);
             const K = inS[inS.length - 1];
-            const M = numelOf(inS) / K;
+            const M = Math.min(numelOf(inS) / K, op.gpuPrefixRows ?? Infinity);
             const N = outS[outS.length - 1];
-            this._writeGraphUniform(uRec, [M, N, K, in0W, dstW, bBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
-            step.gx = Math.max(1, Math.min(N, 32768));
-            step.gy = Math.max(1, M);
-            step.gz = Math.max(1, ceilDiv(N, 32768));
+            if (M >= 8 && N >= 16 && K >= 32 && ceilDiv(N, 4) <= rt.device.limits.maxComputeWorkgroupsPerDimension) {
+              this._writeGraphUniform(uRec, [
+                M, N, K, in0F16 | 8 | (bBuf ? 16 : 0) | (comparison ? 32 : 0),
+                1, in0W, 0, dstW, 0, 0, 0, 0, K, 1, 1, K,
+              ], 1, 0, outScratch);
+              step.pipeline = this._graphPipeline("matmul_tiled_op");
+              step.gx = ceilDiv(N, 4);
+              step.gy = Math.min(ceilDiv(M, 4), ceilDiv(1024, step.gx));
+              step.gz = 1;
+            } else {
+              this._writeGraphUniform(uRec, [M, N, K, in0W, dstW, bBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
+              const short = K <= 32;
+              step.pipeline = this._graphPipeline(short ? "dense_short_op" : "dense_linear");
+              step.gx = short ? Math.max(1, ceilDiv(M * N, 64)) : Math.max(1, Math.min(N, 32768));
+              step.gy = short ? 1 : Math.max(1, M);
+              step.gz = short ? 1 : Math.max(1, ceilDiv(N, 32768));
+            }
           },
         };
         step.update();
@@ -5267,56 +8078,8 @@ export class KiriWebSession {
           : (w.coeff_weight || w.coeff || w.C || w.c || w.coeffs || w.u_weight || w.U);
         const firstEntry = this._safetensors.tensors.get(firstKey);
         const R = Number(a.rank ?? firstEntry.shape[0]);
-        const firstBuf = this._getGpuWeightF32(firstKey);
-        const secondBuf = this._getGpuWeightF32(secondKey);
-        const biasBuf = w.bias ? this._getGpuWeightF32(w.bias) : null;
-
-        // Step 1: tmp = x @ W0^T -> write F32 into _gpuBasisTmpBuf via out_scratch=1 (supports in0F16!)
-        const u1 = this._allocGraphUniform();
-        const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, firstBuf, null, null, this._gpuBasisTmpBuf);
-        const step1 = {
-          kind: "graph",
-          pipeline: this._gpuGraphPipelines.dense_linear,
-          bindGroup: bg1,
-          gx: R,
-          gy: 1,
-          gz: 1,
-          update: () => {
-            const inS = this._activeShapes.get(in0Name);
-            const K = inS[inS.length - 1];
-            const M = numelOf(inS) / K;
-            this._writeGraphUniform(u1, [M, R, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
-            step1.gx = Math.max(1, R);
-            step1.gy = Math.max(1, M);
-          },
-        };
-        step1.update();
-        this._gpuCompiledOps.push(step1);
-
-        // Step 2: y = tmp @ W1^T + bias -> write to arena or _gpuScratchOutBuf
-        const u2 = this._allocGraphUniform();
-        const bg2 = this._makeGraphBindGroup(u2.uBuf, this._gpuArenaBuf, secondBuf, this._gpuBasisTmpBuf, biasBuf, outScratchBuf);
-        const step2 = {
-          kind: "graph",
-          pipeline: this._gpuGraphPipelines.dense_linear_ext,
-          bindGroup: bg2,
-          gx: 1,
-          gy: 1,
-          gz: 1,
-          update: () => {
-            const inS = this._activeShapes.get(in0Name);
-            const outS = this._activeShapes.get(out0Name);
-            const K = inS[inS.length - 1];
-            const M = numelOf(inS) / K;
-            const N = outS[outS.length - 1];
-            this._writeGraphUniform(u2, [M, N, R, 0, dstW, biasBuf ? 1 : 0, 0], 0, 0, outScratch);
-            step2.gx = Math.max(1, Math.min(N, 32768));
-            step2.gy = Math.max(1, M);
-            step2.gz = Math.max(1, ceilDiv(N, 32768));
-          },
-        };
-        step2.update();
-        this._gpuCompiledOps.push(step2);
+        this._appendDenseProjection(op, firstKey, null, { toRank: R });
+        this._appendDenseProjection(op, secondKey, w.bias, { fromRank: R });
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
@@ -5334,90 +8097,20 @@ export class KiriWebSession {
         const actStr = String(a.activation || "silu").toLowerCase();
         const actKind = actStr === "gelu" ? 1 : actStr === "gelu_tanh" ? 2 : actStr === "relu" ? 3 : 0;
 
-        // 1. Bypass branch into y (dstW / outScratch)
+        // Omit the zero fill when the inner FFN can write y directly.
         if (baKey && bbKey) {
           const R = this._safetensors.tensors.get(baKey).shape[0];
-          const baBuf = this._getGpuWeightF32(baKey);
-          const bbBuf = this._getGpuWeightF32(bbKey);
-          const bBiasBuf = bBiasKey ? this._getGpuWeightF32(bBiasKey) : null;
-
-          const uBa = this._allocGraphUniform();
-          const bgBa = this._makeGraphBindGroup(uBa.uBuf, this._gpuArenaBuf, baBuf, null, null, this._gpuFfnTmp0Buf);
-          const sBa = {
-            kind: "graph",
-            pipeline: this._gpuGraphPipelines.dense_linear,
-            bindGroup: bgBa,
-            gx: 1,
-            gy: 1,
-            gz: 1,
-            update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const K = inS[inS.length - 1];
-              const M = numelOf(inS) / K;
-              this._writeGraphUniform(uBa, [M, R, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
-              sBa.gx = Math.max(1, R);
-              sBa.gy = Math.max(1, M);
-            },
-          };
-          sBa.update();
-          this._gpuCompiledOps.push(sBa);
-
-          const uBb = this._allocGraphUniform();
-          const bgBb = this._makeGraphBindGroup(uBb.uBuf, this._gpuArenaBuf, bbBuf, this._gpuFfnTmp0Buf, bBiasBuf, outScratchBuf);
-          const sBb = {
-            kind: "graph",
-            pipeline: this._gpuGraphPipelines.dense_linear_ext,
-            bindGroup: bgBb,
-            gx: 1,
-            gy: 1,
-            gz: 1,
-            update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const outS = this._activeShapes.get(out0Name);
-              const K = inS[inS.length - 1];
-              const M = numelOf(inS) / K;
-              const N = outS[outS.length - 1];
-              this._writeGraphUniform(uBb, [M, N, R, 0, dstW, bBiasBuf ? 1 : 0, 0], 0, 0, outScratch);
-              sBb.gx = Math.max(1, Math.min(N, 32768));
-              sBb.gy = Math.max(1, M);
-              sBb.gz = Math.max(1, ceilDiv(N, 32768));
-            },
-          };
-          sBb.update();
-          this._gpuCompiledOps.push(sBb);
+          this._appendDenseProjection(op, baKey, null, { toRank: R });
+          this._appendDenseProjection(op, bbKey, bBiasKey, { fromRank: R });
         } else if (bbKey) {
-          const bbBuf = this._getGpuWeightF32(bbKey);
-          const bBiasBuf = bBiasKey ? this._getGpuWeightF32(bBiasKey) : null;
-          const uBb = this._allocGraphUniform();
-          const bgBb = this._makeGraphBindGroup(uBb.uBuf, this._gpuArenaBuf, bbBuf, bBiasBuf, null, outScratchBuf);
-          const sBb = {
-            kind: "graph",
-            pipeline: this._gpuGraphPipelines.dense_linear,
-            bindGroup: bgBb,
-            gx: 1,
-            gy: 1,
-            gz: 1,
-            update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const outS = this._activeShapes.get(out0Name);
-              const K = inS[inS.length - 1];
-              const M = numelOf(inS) / K;
-              const N = outS[outS.length - 1];
-              this._writeGraphUniform(uBb, [M, N, K, in0W, dstW, bBiasBuf ? 1 : 0, in0F16, 0], 0, 0, outScratch);
-              sBb.gx = Math.max(1, Math.min(N, 32768));
-              sBb.gy = Math.max(1, M);
-              sBb.gz = Math.max(1, ceilDiv(N, 32768));
-            },
-          };
-          sBb.update();
-          this._gpuCompiledOps.push(sBb);
-        } else {
+          this._appendDenseProjection(op, bbKey, bBiasKey);
+        } else if (bBiasKey || !hasInner) {
           const bBiasBuf = bBiasKey ? this._getGpuWeightF32(bBiasKey) : null;
           const uFill = this._allocGraphUniform();
           const bgFill = this._makeGraphBindGroup(uFill.uBuf, this._gpuArenaBuf, bBiasBuf, null, null, outScratchBuf);
           const sFill = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.fill_bias_op,
+            pipeline: this._graphPipeline("fill_bias_op"),
             bindGroup: bgFill,
             gx: 1,
             gy: 1,
@@ -5434,151 +8127,24 @@ export class KiriWebSession {
           this._gpuCompiledOps.push(sFill);
         }
 
-        // 2. Optional inner FFN: y += act(x @ w_gate^T) * (x @ w1^T + b1) @ w2^T + b2  OR  act(x @ w1^T + b1) @ w2^T + b2
+        // Compute up first. A gate can apply its activation and multiply
+        // the up values in place, so no second FFN temporary is needed.
         if (hasInner) {
-          const R2 = this._safetensors.tensors.get(w1Key).shape[0];
-          const w1Buf = this._getGpuWeightF32(w1Key);
-          const w2Buf = this._getGpuWeightF32(w2Key);
-          const b1Buf = b1Key ? this._getGpuWeightF32(b1Key) : null;
-          const b2Buf = b2Key ? this._getGpuWeightF32(b2Key) : null;
-
+          const rank = this._safetensors.tensors.get(w1Key).shape[0];
+          this._appendDenseProjection(op, w1Key, b1Key, {
+            toRank: rank, activation: wgKey ? undefined : actKind,
+          });
           if (wgKey) {
-            const wgBuf = this._getGpuWeightF32(wgKey);
-            // h0 = x @ w_gate^T -> tmp0
-            const uG = this._allocGraphUniform();
-            const bgG = this._makeGraphBindGroup(uG.uBuf, this._gpuArenaBuf, wgBuf, null, null, this._gpuFfnTmp0Buf);
-            const sG = {
-              kind: "graph",
-              pipeline: this._gpuGraphPipelines.dense_linear,
-              bindGroup: bgG,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                this._writeGraphUniform(uG, [M, R2, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
-                sG.gx = Math.max(1, R2);
-                sG.gy = Math.max(1, M);
-              },
-            };
-            sG.update();
-            this._gpuCompiledOps.push(sG);
-
-            // h1 = x @ w1^T + b1 -> tmp1
-            const u1 = this._allocGraphUniform();
-            const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, w1Buf, b1Buf, null, this._gpuFfnTmp1Buf);
-            const s1 = {
-              kind: "graph",
-              pipeline: this._gpuGraphPipelines.dense_linear,
-              bindGroup: bg1,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                this._writeGraphUniform(u1, [M, R2, K, in0W, 0, b1Buf ? 1 : 0, in0F16, 0], 0, 0, 1);
-                s1.gx = Math.max(1, R2);
-                s1.gy = Math.max(1, M);
-              },
-            };
-            s1.update();
-            this._gpuCompiledOps.push(s1);
-
-            // tmp0 = act(tmp0) * tmp1
-            const uAct = this._allocGraphUniform();
-            const bgAct = this._makeGraphBindGroup(uAct.uBuf, this._gpuFfnTmp0Buf, this._gpuFfnTmp1Buf, null, null);
-            const sAct = {
-              kind: "graph",
-              pipeline: this._gpuGraphPipelines.ffn_act_mul_op,
-              bindGroup: bgAct,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const M = numelOf(inS) / inS[inS.length - 1];
-                const total = M * R2;
-                this._writeGraphUniform(uAct, [total, actKind, 1]);
-                sAct.gx = Math.max(1, ceilDiv(total, 64));
-              },
-            };
-            sAct.update();
-            this._gpuCompiledOps.push(sAct);
-          } else {
-            // h0 = x @ w1^T + b1 -> tmp0
-            const u1 = this._allocGraphUniform();
-            const bg1 = this._makeGraphBindGroup(u1.uBuf, this._gpuArenaBuf, w1Buf, b1Buf, null, this._gpuFfnTmp0Buf);
-            const s1 = {
-              kind: "graph",
-              pipeline: this._gpuGraphPipelines.dense_linear,
-              bindGroup: bg1,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                this._writeGraphUniform(u1, [M, R2, K, in0W, 0, b1Buf ? 1 : 0, in0F16, 0], 0, 0, 1);
-                s1.gx = Math.max(1, R2);
-                s1.gy = Math.max(1, M);
-              },
-            };
-            s1.update();
-            this._gpuCompiledOps.push(s1);
-
-            // tmp0 = act(tmp0)
-            const uAct = this._allocGraphUniform();
-            const bgAct = this._makeGraphBindGroup(uAct.uBuf, this._gpuFfnTmp0Buf, null, null, null);
-            const sAct = {
-              kind: "graph",
-              pipeline: this._gpuGraphPipelines.ffn_act_mul_op,
-              bindGroup: bgAct,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const M = numelOf(inS) / inS[inS.length - 1];
-                const total = M * R2;
-                this._writeGraphUniform(uAct, [total, actKind, 0]);
-                sAct.gx = Math.max(1, ceilDiv(total, 64));
-              },
-            };
-            sAct.update();
-            this._gpuCompiledOps.push(sAct);
+            this._appendDenseProjection(op, wgKey, null, {
+              toRank: rank, activation: actKind, multiply: true,
+            });
           }
-
-          // y += tmp0 @ w2^T + b2 (accum = 1)
-          const u2 = this._allocGraphUniform();
-          const bg2 = this._makeGraphBindGroup(u2.uBuf, this._gpuArenaBuf, w2Buf, this._gpuFfnTmp0Buf, b2Buf, outScratchBuf);
-          const s2 = {
-            kind: "graph",
-            pipeline: this._gpuGraphPipelines.dense_linear_ext,
-            bindGroup: bg2,
-            gx: 1,
-            gy: 1,
-            gz: 1,
-            update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const outS = this._activeShapes.get(out0Name);
-              const M = numelOf(inS) / inS[inS.length - 1];
-              const N = outS[outS.length - 1];
-              this._writeGraphUniform(u2, [M, N, R2, 0, dstW, b2Buf ? 1 : 0, 1], 0, 0, outScratch);
-              s2.gx = Math.max(1, Math.min(N, 32768));
-              s2.gy = Math.max(1, M);
-              s2.gz = Math.max(1, ceilDiv(N, 32768));
-            },
-          };
-          s2.update();
-          this._gpuCompiledOps.push(s2);
+          this._appendDenseProjection(op, w2Key, b2Key, {
+            fromRank: rank, accumulate: bbKey || bBiasKey ? { alpha: 1 } : null,
+          });
         }
 
-        // 3. Optional residual: y += x (when K === N)
+        // Optional residual: y += x (when K === N)
         const inK = in0.shape[in0.shape.length - 1];
         const outN = out0.shape[out0.shape.length - 1];
         if (hasResidual && inK === outN) {
@@ -5586,7 +8152,7 @@ export class KiriWebSession {
           const bgRes = this._makeGraphBindGroup(uRes.uBuf, this._gpuArenaBuf, null, null, null, outScratchBuf);
           const sRes = {
             kind: "graph",
-            pipeline: this._gpuGraphPipelines.accum_x_op,
+            pipeline: this._graphPipeline("accum_x_op"),
             bindGroup: bgRes,
             gx: 1,
             gy: 1,
@@ -5615,11 +8181,10 @@ export class KiriWebSession {
         const outSlice = outIsF16
           ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
           : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
-        const bg = this._makeKernelBindGroup(uRec.uBuf, this._gpuScratchInBuf, signsBuf, null, null, null, outSlice);
+        const bg = this._makeKernelBindGroup(uRec.uBuf, this._kernelArenaSlice(in0), signsBuf, null, null, null, outSlice);
         const step = {
           kind: "kernel",
-          copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-          pipeline: rt._pipelines.fwht_block,
+          pipeline: rt._fwhtPipeline(blockSize, xDt),
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -5629,9 +8194,8 @@ export class KiriWebSession {
             const K = inS[inS.length - 1];
             const M = numelOf(inS) / K;
             const nHead = Number(a.n_head ?? K);
-            step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
             this._writeKernelUniform(uRec, [M, nHead, blockSize, K, K, inverse, xDt, 0]);
-            step.gx = Math.max(1, Math.floor(nHead / blockSize));
+            step.gx = rt._fwhtGroups(nHead, blockSize);
             step.gy = Math.max(1, M);
           },
         };
@@ -5641,17 +8205,18 @@ export class KiriWebSession {
         break;
       }
       case "e8_linear": {
+        const horizontal = op.gpuHorizontal;
         const kLevel = Number(a.k ?? a.k_level ?? 4);
         const groupBlocks = Number(a.group_blocks ?? 0);
         const signsKey = w.fwht_signs || w.signs;
         const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !signsKey;
         const codesKey = w.codes || w.weight_codes || w.qweight;
         const scalesKey = w.scales || w.weight_scales;
-        const codesBuf = this._getGpuWeightRaw(codesKey);
+        const codesBuf = horizontal ? horizontal.qweightBuf : this._getGpuWeightRaw(codesKey);
         const scalesEntry = this._safetensors.tensors.get(scalesKey);
-        const scalesBuf = this._getGpuWeightRaw(scalesKey);
+        const scalesBuf = horizontal ? horizontal.scalesBuf : this._getGpuWeightRaw(scalesKey);
         const biasEntry = w.bias ? this._safetensors.tensors.get(w.bias) : null;
-        const biasBuf = w.bias ? this._getGpuWeightRaw(w.bias) : null;
+        const biasBuf = horizontal ? horizontal.biasBuf : this._getGpuWeightRaw(w.bias);
         const xDt = in0F16 ? KIRI_DT.F16 : KIRI_DT.F32;
         const sDtype = scalesEntry.kiriDtype;
         const bDtype = biasEntry ? biasEntry.kiriDtype : KIRI_DT.F32;
@@ -5662,190 +8227,78 @@ export class KiriWebSession {
           (biasBuf ? 1 << 16 : 0);
         const outSlice = outIsF16
           ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
-          : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
+          : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(horizontal?.byteLength ?? out0.size) };
 
-        const useGpuLut = kLevel === 2 || kLevel === 3 || kLevel === 4;
-        if (!preRotated && signsKey) {
-          const signsBuf = this._getGpuWeightRaw(signsKey);
-          const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
-          const inKStatic = in0.shape[in0.shape.length - 1];
-          const canSplitFwht =
-            this._gpuFwhtTmpBuf &&
-            blockSize > 0 &&
-            blockSize <= 256 &&
-            (blockSize & (blockSize - 1)) === 0 &&
-            (inKStatic % blockSize) === 0;
-
-          if (canSplitFwht) {
-            // Fast 2-step path: run FWHT ONCE into _gpuFwhtTmpBuf (keeping unrotated x in _gpuScratchInBuf for LRQ),
-            // then run the tiled GPU LUT E8 kernel (avoids recomputing FWHT N times!).
-            const uFwht = this._allocKernelUniform();
-            const fwhtOutSlice = {
-              buffer: this._gpuFwhtTmpBuf,
-              offset: 0,
-              size: align4(in0.numel * 4),
-            };
-            const bgFwht = this._makeKernelBindGroup(
-              uFwht.uBuf,
-              this._gpuScratchInBuf,
-              signsBuf,
-              null,
-              null,
-              null,
-              fwhtOutSlice,
-            );
-            const stepFwht = {
-              kind: "kernel",
-              copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-              pipeline: rt._pipelines.fwht_block,
-              bindGroup: bgFwht,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                stepFwht.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-                this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
-                stepFwht.gx = Math.max(1, Math.floor(K / blockSize));
-                stepFwht.gy = Math.max(1, M);
-                stepFwht.gz = 1;
-              },
-            };
-            stepFwht.update();
-            this._gpuCompiledOps.push(stepFwht);
-
-            const rotFlags =
-              (KIRI_DT.F32 & 0xf) |
-              ((sDtype & 0xf) << 4) |
-              ((bDtype & 0xf) << 12) |
-              (biasBuf ? 1 << 16 : 0);
-            const uRec = this._allocKernelUniform();
-            const lutBuf = useGpuLut ? rt.ensureE8Lut(kLevel) : null;
-            const bg = this._makeKernelBindGroup(
-              uRec.uBuf,
-              this._gpuFwhtTmpBuf,
-              codesBuf,
-              scalesBuf,
-              lutBuf,
-              biasBuf,
-              outSlice,
-            );
-            const step = {
-              kind: "kernel",
-              pipeline: rt._pipelines.e8_linear,
-              bindGroup: bg,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const outS = this._activeShapes.get(out0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                const N = outS[outS.length - 1];
-                const B = (K + 7) >> 3;
-                const rowBytes = (B * 4 * kLevel + 7) >> 3;
-                const useTiled = useGpuLut && M >= 4 && N >= 32;
-                step.pipeline = rt._pipelines[useTiled ? "e8_linear_lut_tiled" : useGpuLut ? "e8_linear_lut" : "e8_linear"];
-                this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, rotFlags, rowBytes, 0]);
-                if (useTiled) {
-                  step.gx = Math.max(1, ceilDiv(N, 32));
-                  step.gy = Math.max(1, ceilDiv(M, 32));
-                  step.gz = 1;
-                } else {
-                  step.gx = Math.max(1, Math.min(N, 32768));
-                  step.gy = Math.max(1, ceilDiv(M, 4));
-                  step.gz = Math.max(1, ceilDiv(N, 32768));
-                }
-              },
-            };
-            step.update();
-            this._gpuCompiledOps.push(step);
-          } else {
-            const uRec = this._allocKernelUniform();
-            const bg = this._makeKernelBindGroup(
-              uRec.uBuf,
-              this._gpuScratchInBuf,
-              signsBuf,
-              codesBuf,
-              scalesBuf,
-              biasBuf,
-              outSlice,
-            );
-            const step = {
-              kind: "kernel",
-              copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-              pipeline: rt._pipelines.fwht_e8_linear,
-              bindGroup: bg,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const outS = this._activeShapes.get(out0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                const N = outS[outS.length - 1];
-                const B = (K + 7) >> 3;
-                const rowBytes = (B * 4 * kLevel + 7) >> 3;
-                step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-                this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes]);
-                step.gx = Math.max(1, Math.min(N, 32768));
-                step.gy = Math.max(1, M);
-                step.gz = Math.max(1, ceilDiv(N, 32768));
-              },
-            };
-            step.update();
-            this._gpuCompiledOps.push(step);
-          }
-        } else {
-          const uRec = this._allocKernelUniform();
-          const lutBuf = useGpuLut ? rt.ensureE8Lut(kLevel) : null;
-          const bg = this._makeKernelBindGroup(
-            uRec.uBuf,
-            this._gpuScratchInBuf,
-            codesBuf,
-            scalesBuf,
-            lutBuf,
-            biasBuf,
-            outSlice,
-          );
-          const step = {
+        // Rotate once per input, preserving the original arena slice for LRQ.
+        const inputSlice = this._kernelArenaSlice(in0);
+        const signs = !preRotated && signsKey ? this._getGpuWeightRaw(signsKey) : null;
+        const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
+        const inKStatic = in0.shape[in0.shape.length - 1];
+        const split = signs && this._gpuProjectionTmpBuf &&
+          blockSize > 0 && blockSize <= 4096 && (blockSize & (blockSize - 1)) === 0 &&
+          inKStatic % blockSize === 0;
+        let matrixInput = inputSlice;
+        if (split) {
+          matrixInput = { buffer: this._gpuProjectionTmpBuf, offset: 0, size: align4(in0.numel * 4) };
+          const uFwht = this._allocKernelUniform();
+          const rotate = {
             kind: "kernel",
-            copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-            pipeline: rt._pipelines.e8_linear,
-            bindGroup: bg,
-            gx: 1,
-            gy: 1,
-            gz: 1,
+            pipeline: rt._fwhtPipeline(blockSize, xDt),
+            bindGroup: this._makeKernelBindGroup(uFwht.uBuf, inputSlice, signs, null, null, null, matrixInput),
+            gx: 1, gy: 1, gz: 1,
             update: () => {
               const inS = this._activeShapes.get(in0Name);
-              const outS = this._activeShapes.get(out0Name);
               const K = inS[inS.length - 1];
               const M = numelOf(inS) / K;
-              const N = outS[outS.length - 1];
-              const B = (K + 7) >> 3;
-              const rowBytes = (B * 4 * kLevel + 7) >> 3;
-              const useTiled = useGpuLut && M >= 4 && N >= 32;
-              step.pipeline = rt._pipelines[useTiled ? "e8_linear_lut_tiled" : useGpuLut ? "e8_linear_lut" : "e8_linear"];
-              step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-              this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, flags, rowBytes, 0]);
-              if (useTiled) {
-                step.gx = Math.max(1, ceilDiv(N, 32));
-                step.gy = Math.max(1, ceilDiv(M, 32));
-                step.gz = 1;
-              } else {
-                step.gx = Math.max(1, Math.min(N, 32768));
-                step.gy = Math.max(1, ceilDiv(M, 4));
-                step.gz = Math.max(1, ceilDiv(N, 32768));
-              }
+              this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
+              rotate.gx = rt._fwhtGroups(K, blockSize);
+              rotate.gy = M;
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          rotate.update();
+          this._gpuCompiledOps.push(rotate);
         }
+
+        const fused = signs && !split;
+        const matrixDt = split ? KIRI_DT.F32 : xDt;
+        const matrixFlags = (flags & ~15) | matrixDt;
+        const useGpuLut = !fused && (kLevel === 2 || kLevel === 3 || kLevel === 4);
+        const fixedK = typeof this._graph.tensorMeta.get(in0Name).symShape?.at(-1) !== "string";
+        const decoder = !fused && fixedK ? rt._e8Decoder(kLevel, inKStatic, matrixDt, useGpuLut) : 0;
+        const lut = useGpuLut ? rt._e8Lut(kLevel, decoder) : null;
+        const format = rt._linearFormat(matrixFlags, { horizontal, decoder, groupBlocks, activation: op.gpuLinearAct });
+        const uRec = this._allocKernelUniform();
+        const step = {
+          kind: "kernel",
+          pipeline: null,
+          bindGroup: fused
+            ? this._makeKernelBindGroup(uRec.uBuf, inputSlice, signs, codesBuf, scalesBuf, biasBuf, outSlice)
+            : this._makeKernelBindGroup(uRec.uBuf, matrixInput, codesBuf, scalesBuf, lut, biasBuf, outSlice),
+          gx: 1, gy: 1, gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const K = inS[inS.length - 1];
+            const M = numelOf(inS) / K;
+            const N = horizontal?.totalN ?? outS[outS.length - 1];
+            const rowBytes = ceilDiv(ceilDiv(K, 8) * kLevel, 2);
+            if (fused) {
+              this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes]);
+            } else if (horizontal) {
+              const [n0, n1] = horizontal.widths;
+              const f = matrixFlags | (groupBlocks << 17);
+              this._writeKernelUniform(uRec, [M, N, K, kLevel, n0, f, n0 + n1, horizontal.maxRows]);
+            } else {
+              this._writeKernelUniform(uRec, [M, N, K, kLevel, groupBlocks, matrixFlags, rowBytes, 0]);
+            }
+            const plan = rt._e8Plan(M, N, K, decoder || useGpuLut, matrixDt, fused);
+            step.pipeline = rt._linearPipeline(plan, format, null, this._gpuPipelineBatch);
+            step.gx = ceilDiv(N, plan.nr);
+            step.gy = ceilDiv(M, plan.mr);
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
 
         // Optional LRQ low-rank residual branch: out += (x @ V^T) @ U^T
         if (w.lrq_u && w.lrq_v) {
@@ -5854,19 +8307,21 @@ export class KiriWebSession {
           const R = vEntry.shape[0];
           const lrqUGroupAttr = Number(a.lrq_u_group_size ?? a.lrq_group_size ?? 0);
           const lrqVGroupAttr = Number(a.lrq_v_group_size ?? a.lrq_group_size ?? 0);
-          const lrqTmpSlice = { buffer: this._gpuLrqTmpBuf, offset: 0, size: this._gpuLrqTmpBuf.size };
+          const lrqTmpSlice = { buffer: this._gpuProjectionTmpBuf };
 
-          // Step 2a: h = x @ V^T -> _gpuLrqTmpBuf [M, R] (F32)
-          if (vEntry.dtype === "I8" && w.lrq_v_scales) {
+          // Step 2a: h = x @ V^T in the shared projection scratch.
+          if ((vEntry.dtype === "I8" || vEntry.dtype === "U8") && w.lrq_v_scales) {
+            const bits = vEntry.dtype === "U8" ? 4 : 8;
             const vBuf = this._getGpuWeightRaw(w.lrq_v);
             const vsEntry = this._safetensors.tensors.get(w.lrq_v_scales);
             const vsBuf = this._getGpuWeightRaw(w.lrq_v_scales);
             const vFlags = (xDt & 0xf) | ((vsEntry.kiriDtype & 0xf) << 4) | ((KIRI_DT.F32 & 0xf) << 8) | ((KIRI_DT.F32 & 0xf) << 12);
+            const vFormat = rt._linearFormat(vFlags, { groupSize: lrqVGroupAttr });
             const uV = this._allocKernelUniform();
-            const bgV = this._makeKernelBindGroup(uV.uBuf, this._gpuScratchInBuf, vBuf, vsBuf, null, null, lrqTmpSlice);
+            const bgV = this._makeKernelBindGroup(uV.uBuf, inputSlice, vBuf, vsBuf, null, null, lrqTmpSlice);
             const stepV = {
               kind: "kernel",
-              pipeline: rt._pipelines.w8_linear,
+              pipeline: null,
               bindGroup: bgV,
               gx: 1,
               gy: 1,
@@ -5879,69 +8334,23 @@ export class KiriWebSession {
                 if (gV <= 0 && vsEntry.shape.length >= 2 && vsEntry.shape[1] > 1) {
                   gV = ceilDiv(K, vsEntry.shape[1]);
                 }
-                this._writeKernelUniform(uV, [M, R, K, gV > 0 ? gV : K, 1, vFlags, 0, 0]);
-                stepV.gx = Math.max(1, R);
-                stepV.gy = Math.max(1, ceilDiv(M, 4));
-              },
-            };
-            stepV.update();
-            this._gpuCompiledOps.push(stepV);
-          } else if (vEntry.dtype === "U8" && w.lrq_v_scales) {
-            const vBuf = this._getGpuWeightRaw(w.lrq_v);
-            const vsEntry = this._safetensors.tensors.get(w.lrq_v_scales);
-            const vsBuf = this._getGpuWeightRaw(w.lrq_v_scales);
-            const vFlags = (xDt & 0xf) | ((vsEntry.kiriDtype & 0xf) << 4) | ((KIRI_DT.F32 & 0xf) << 8) | ((KIRI_DT.F32 & 0xf) << 12);
-            const uV = this._allocKernelUniform();
-            const bgV = this._makeKernelBindGroup(uV.uBuf, this._gpuScratchInBuf, vBuf, vsBuf, null, null, lrqTmpSlice);
-            const stepV = {
-              kind: "kernel",
-              pipeline: rt._pipelines.w4_linear,
-              bindGroup: bgV,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                let gV = lrqVGroupAttr;
-                if (gV <= 0 && vsEntry.shape.length >= 2 && vsEntry.shape[1] > 1) {
-                  gV = ceilDiv(K, vsEntry.shape[1]);
-                }
-                const kPacked = (K + 1) >> 1;
-                this._writeKernelUniform(uV, [M, R, K, gV > 0 ? gV : K, 1, vFlags, kPacked, 0]);
-                stepV.gx = Math.max(1, R);
-                stepV.gy = Math.max(1, ceilDiv(M, 4));
+                const group = gV > 0 ? gV : K;
+                const kPacked = bits === 4 ? (K + 1) >> 1 : 0;
+                this._writeKernelUniform(uV, [M, R, K, group, 1, vFlags, kPacked, 0]);
+                const plan = rt._quantPlan(bits, M, R, K, group, xDt);
+                stepV.pipeline = rt._linearPipeline(plan, vFormat, null, this._gpuPipelineBatch);
+                stepV.gx = ceilDiv(R, plan.nr);
+                stepV.gy = ceilDiv(M, plan.mr);
+                stepV.gz = 1;
               },
             };
             stepV.update();
             this._gpuCompiledOps.push(stepV);
           } else {
-            // Dense F16 / F32 / BF16 lrq_v
-            const vBuf = this._getGpuWeightF32(w.lrq_v);
-            const uV = this._allocGraphUniform();
-            const bgV = this._makeGraphBindGroup(uV.uBuf, this._gpuArenaBuf, vBuf, null, null, this._gpuLrqTmpBuf);
-            const stepV = {
-              kind: "graph",
-              pipeline: this._gpuGraphPipelines.dense_linear,
-              bindGroup: bgV,
-              gx: 1,
-              gy: 1,
-              gz: 1,
-              update: () => {
-                const inS = this._activeShapes.get(in0Name);
-                const K = inS[inS.length - 1];
-                const M = numelOf(inS) / K;
-                this._writeGraphUniform(uV, [M, R, K, in0W, 0, 0, in0F16, 0], 0, 0, 1);
-                stepV.gx = Math.max(1, R);
-                stepV.gy = Math.max(1, M);
-              },
-            };
-            stepV.update();
-            this._gpuCompiledOps.push(stepV);
+            this._appendDenseProjection(op, w.lrq_v, null, { toRank: R });
           }
 
-          // Step 2b: out += h @ U^T in-place via kernels.wgsl `lrq_u_add` (W8 / W4 / dense F16/F32)
+          // Step 2b: out += h @ U^T, reusing the packed projections in-place.
           const uBuf = this._getGpuWeightRaw(w.lrq_u);
           const usEntry = w.lrq_u_scales ? this._safetensors.tensors.get(w.lrq_u_scales) : null;
           const usBuf = w.lrq_u_scales ? this._getGpuWeightRaw(w.lrq_u_scales) : null;
@@ -5964,11 +8373,12 @@ export class KiriWebSession {
             ((uSDtype & 0xf) << 8) |
             ((KIRI_DT.F32 & 0xf) << 12) |
             ((KIRI_DT.F32 & 0xf) << 16);
+          const uFormat = rt._lrqFormat(uMode, uFlags, gU);
           const uRecU = this._allocKernelUniform();
-          const bgU = this._makeKernelBindGroup(uRecU.uBuf, this._gpuLrqTmpBuf, uBuf, usBuf, null, null, outSlice);
+          const bgU = this._makeKernelBindGroup(uRecU.uBuf, lrqTmpSlice, uBuf, usBuf, null, null, outSlice);
           const stepU = {
             kind: "kernel",
-            pipeline: rt._pipelines.lrq_u_add,
+            pipeline: null,
             bindGroup: bgU,
             gx: 1,
             gy: 1,
@@ -5980,8 +8390,10 @@ export class KiriWebSession {
               const M = numelOf(inS) / K;
               const N = outS[outS.length - 1];
               this._writeKernelUniform(uRecU, [M, N, R, uMode, gU, 1, uFlags, uRowBytes]);
-              stepU.gx = Math.max(1, ceilDiv(N, 64));
-              stepU.gy = Math.max(1, M);
+              const plan = rt._lrqPlan(uMode, M, N, R, gU, KIRI_DT.F32, uWDtype);
+              stepU.pipeline = rt._linearPipeline(plan, uFormat, null, this._gpuPipelineBatch);
+              stepU.gx = ceilDiv(N, plan.nr);
+              stepU.gy = ceilDiv(M, plan.mr);
             },
           };
           stepU.update();
@@ -5991,79 +8403,25 @@ export class KiriWebSession {
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
-      case "w4_linear": {
-        const qwKey = w.qweight_packed || w.qweight || w.weight;
-        const scalesKey = w.scales || w.weight_scales;
-        const zerosKey = w.zeros || w.qzeros;
-        const qwBuf = this._getGpuWeightRaw(qwKey);
-        const scalesEntry = this._safetensors.tensors.get(scalesKey);
-        const scalesBuf = this._getGpuWeightRaw(scalesKey);
-        const zerosEntry = zerosKey ? this._safetensors.tensors.get(zerosKey) : null;
-        const zerosBuf = zerosKey ? this._getGpuWeightRaw(zerosKey) : null;
-        const biasEntry = w.bias ? this._safetensors.tensors.get(w.bias) : null;
-        const biasBuf = w.bias ? this._getGpuWeightRaw(w.bias) : null;
-        const sym = a.symmetric !== undefined ? Boolean(a.symmetric) : !zerosBuf;
-        const hasZeros = Boolean(zerosBuf && !sym);
-        const xDt = in0F16 ? KIRI_DT.F16 : KIRI_DT.F32;
-        const flags =
-          (xDt & 0xf) |
-          ((scalesEntry.kiriDtype & 0xf) << 4) |
-          (((zerosEntry ? zerosEntry.kiriDtype : KIRI_DT.F32) & 0xf) << 8) |
-          (((biasEntry ? biasEntry.kiriDtype : KIRI_DT.F32) & 0xf) << 12) |
-          (biasBuf ? 1 << 16 : 0) |
-          (hasZeros ? 1 << 17 : 0);
-        const uRec = this._allocKernelUniform();
-        const outSlice = outIsF16
-          ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
-          : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
-        const bg = this._makeKernelBindGroup(
-          uRec.uBuf,
-          this._gpuScratchInBuf,
-          qwBuf,
-          scalesBuf,
-          zerosBuf,
-          biasBuf,
-          outSlice,
-        );
-        const step = {
-          kind: "kernel",
-          copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-          pipeline: rt._pipelines.w4_linear,
-          bindGroup: bg,
-          gx: 1,
-          gy: 1,
-          gz: 1,
-          update: () => {
-            const inS = this._activeShapes.get(in0Name);
-            const outS = this._activeShapes.get(out0Name);
-            const K = inS[inS.length - 1];
-            const M = numelOf(inS) / K;
-            const N = outS[outS.length - 1];
-            const groupSize = Number(a.group_size ?? K);
-            const kPacked = (K + 1) >> 1;
-            step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-            this._writeKernelUniform(uRec, [M, N, K, groupSize, sym ? 1 : 0, flags, kPacked, 0]);
-            step.gx = Math.max(1, Math.min(N, 32768));
-            step.gy = Math.max(1, ceilDiv(M, 4));
-            step.gz = Math.max(1, ceilDiv(N, 32768));
-          },
-        };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
-        break;
-      }
+      case "w4_linear":
       case "w8_linear": {
-        const qwKey = w.qweight || w.weight;
+        const horizontal = op.gpuHorizontal;
+        const swiGLU = Boolean(horizontal?.swiGLU);
+        const accum = op.gpuAccum;
+        const parts = horizontal?.accumParts;
+        const dst = parts ? horizontal.outputBase : accum?.residual;
+        const destination = dst ? this._plan.allocations.get(dst) : out0;
+        const bits = op.op === "w4_linear" ? 4 : 8;
+        const qwKey = (bits === 4 && w.qweight_packed) || w.qweight || w.weight;
         const scalesKey = w.scales || w.weight_scales;
         const zerosKey = w.zeros || w.qzeros;
-        const qwBuf = this._getGpuWeightRaw(qwKey);
+        const qwBuf = horizontal ? horizontal.qweightBuf : this._getGpuWeightRaw(qwKey);
         const scalesEntry = this._safetensors.tensors.get(scalesKey);
-        const scalesBuf = this._getGpuWeightRaw(scalesKey);
+        const scalesBuf = horizontal ? horizontal.scalesBuf : this._getGpuWeightRaw(scalesKey);
         const zerosEntry = zerosKey ? this._safetensors.tensors.get(zerosKey) : null;
         const zerosBuf = zerosKey ? this._getGpuWeightRaw(zerosKey) : null;
         const biasEntry = w.bias ? this._safetensors.tensors.get(w.bias) : null;
-        const biasBuf = w.bias ? this._getGpuWeightRaw(w.bias) : null;
+        const biasBuf = horizontal ? horizontal.biasBuf : this._getGpuWeightRaw(w.bias);
         const sym = a.symmetric !== undefined ? Boolean(a.symmetric) : !zerosBuf;
         const hasZeros = Boolean(zerosBuf && !sym);
         const xDt = in0F16 ? KIRI_DT.F16 : KIRI_DT.F32;
@@ -6074,23 +8432,36 @@ export class KiriWebSession {
           (((biasEntry ? biasEntry.kiriDtype : KIRI_DT.F32) & 0xf) << 12) |
           (biasBuf ? 1 << 16 : 0) |
           (hasZeros ? 1 << 17 : 0);
+        const format = rt._linearFormat(flags, {
+          horizontal, accumulate: accum, activation: op.gpuLinearAct, groupSize: Number(a.group_size ?? 0),
+        });
         const uRec = this._allocKernelUniform();
         const outSlice = outIsF16
           ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
-          : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
+          : { buffer: this._gpuArenaBuf, offset: destination.offset, size: align4(horizontal?.byteLength ?? destination.size) };
+        const inputSlice = parts ? {
+          buffer: this._gpuArenaBuf,
+          offset: this._plan.allocations.get(horizontal.input).offset,
+          size: horizontal.inputByteLength,
+        } : this._kernelArenaSlice(in0);
         const bg = this._makeKernelBindGroup(
           uRec.uBuf,
-          this._gpuScratchInBuf,
+          inputSlice,
           qwBuf,
           scalesBuf,
           zerosBuf,
           biasBuf,
           outSlice,
         );
+        const preRms = op.gpuPreRms;
+        const rmsBg = preRms ? this._makeKernelBindGroup(
+          uRec.uBuf,
+          this._kernelArenaSlice(this._plan.allocations.get(preRms.input)),
+          qwBuf, scalesBuf, this._getGpuWeightF32(preRms.weight), biasBuf, outSlice,
+        ) : null;
         const step = {
           kind: "kernel",
-          copyIn: { srcOffset: in0.offset, size: align4(in0.size) },
-          pipeline: rt._pipelines.w8_linear,
+          pipeline: null,
           bindGroup: bg,
           gx: 1,
           gy: 1,
@@ -6100,13 +8471,32 @@ export class KiriWebSession {
             const outS = this._activeShapes.get(out0Name);
             const K = inS[inS.length - 1];
             const M = numelOf(inS) / K;
-            const N = outS[outS.length - 1];
+            const N = horizontal?.totalN ?? outS[outS.length - 1];
             const groupSize = Number(a.group_size ?? K);
-            step.copyIn.size = align4(numelOf(inS) * in0.elemBytes);
-            this._writeKernelUniform(uRec, [M, N, K, groupSize, sym ? 1 : 0, flags, 0, 0]);
-            step.gx = Math.max(1, Math.min(N, 32768));
-            step.gy = Math.max(1, ceilDiv(M, 4));
-            step.gz = Math.max(1, ceilDiv(N, 32768));
+            if (horizontal) {
+              const [n0, n1] = horizontal.widths;
+              this._writeKernelUniform(uRec, [M, N, K, groupSize, n0, flags, n0 + n1, horizontal.maxRows]);
+            } else {
+              const kPacked = bits === 4 ? (K + 1) >> 1 : 0;
+              this._writeKernelUniform(uRec, [M, N, K, groupSize, sym ? 1 : 0, flags, kPacked, 0]);
+              if (accum) {
+                const residual = this._activeShapes.get(accum.residual);
+                if (numelOf(residual) !== M * N || !shapesEqual(residual, outS)) {
+                  throw new RangeError("In-place quantized residual requires matching shapes");
+                }
+                uRec.dv.setFloat32(28, accum.alpha, true);
+              }
+            }
+            const plan = rt._quantPlan(bits, M, N, K, groupSize, xDt, swiGLU);
+            const fuse = preRms && rt._fusePreRms(plan, M, N, K);
+            if (preRms) {
+              preRms.enabled = fuse;
+              step.bindGroup = fuse ? rmsBg : bg;
+            }
+            step.pipeline = rt._linearPipeline(plan, format, fuse ? preRms.eps : null, this._gpuPipelineBatch);
+            step.gx = ceilDiv(N, plan.nr);
+            step.gy = ceilDiv(M, plan.mr);
+            step.gz = 1;
           },
         };
         step.update();
@@ -6123,8 +8513,33 @@ export class KiriWebSession {
   // Dynamic Shape Propagation (Zero Arena Reallocation)
   // --------------------------------------------------------------------------
 
+  _advanceKvSlot(slot, tNew) {
+    if (!slot.ring && slot.curLen + tNew > slot.maxLen) {
+      throw new Error(`kv_cache_update '${slot.name}' overflow: curLen(${slot.curLen}) + tNew(${tNew}) > maxLen(${slot.maxLen})`);
+    }
+    if (!slot.curLen || tNew >= slot.maxLen) slot.start = 0;
+    slot.writePos = tNew >= slot.maxLen ? 0 : (slot.start + slot.curLen) % slot.maxLen;
+    slot.newLen = Math.min(slot.maxLen, slot.curLen + tNew);
+    slot.tNew = tNew;
+    slot.curLen = slot.newLen;
+    if (slot.curLen === slot.maxLen) slot.start = (slot.writePos + Math.min(slot.maxLen, tNew)) % slot.maxLen;
+  }
+
   _recomputeActiveShapes(advanceKv = false) {
     if (!this._shapesDirty && !(advanceKv && this._hasKvCacheOps)) return;
+    if (!this._shapesDirty && this._kvReplayReady) {
+      for (const slot of this._gpuKvSlots) {
+        this._advanceKvSlot(slot, slot.tNew);
+        this._activeShapes.get(slot.outputName)[slot.axis] = slot.curLen || slot.tNew;
+        // Commit grid and input extents are unchanged. Only p6 moves.
+        slot.commit.dv.setUint32(6 * 4, slot.writePos, true);
+      }
+      for (const advance of this._kvConsumers) advance();
+      this._flushGraphUniforms(true);
+      return;
+    }
+    this._kvReplayReady = false;
+    this._gpuPrepared = null;
     const allocs = this._plan.allocations;
 
     // 1. Seed active shapes from inputs
@@ -6154,15 +8569,7 @@ export class KiriWebSession {
         if (advanceKv) {
           if (slot.inputShape?.some((d, i) => i !== slot.axis && d !== inS[i])) slot.curLen = 0;
           slot.inputShape = inS.slice();
-          if (!slot.ring && slot.curLen + tNew > slot.maxLen) {
-            throw new Error(`kv_cache_update '${slot.name}' overflow: curLen(${slot.curLen}) + tNew(${tNew}) > maxLen(${slot.maxLen})`);
-          }
-          if (!slot.curLen || tNew >= slot.maxLen) slot.start = 0;
-          slot.writePos = tNew >= slot.maxLen ? 0 : (slot.start + slot.curLen) % slot.maxLen;
-          slot.newLen = Math.min(slot.maxLen, slot.curLen + tNew);
-          slot.tNew = tNew;
-          slot.curLen = slot.newLen;
-          if (slot.curLen === slot.maxLen) slot.start = (slot.writePos + Math.min(slot.maxLen, tNew)) % slot.maxLen;
+          this._advanceKvSlot(slot, tNew);
         }
         activeOut = inS.slice();
         activeOut[slot.axis] = slot.curLen > 0 ? slot.curLen : tNew;
@@ -6181,9 +8588,11 @@ export class KiriWebSession {
       }
 
       const activeBytes = numelOf(activeOut) * outAlloc.elemBytes;
-      if (activeBytes > outAlloc.size) {
+      const logical = op.gpuCacheOnly || op.gpuJoin?.crop || op.gpuCrop || op.gpuPrefixRows;
+      const capacity = logical ? outAlloc.numel * outAlloc.elemBytes : outAlloc.size;
+      if (activeBytes > capacity) {
         throw new Error(
-          `Dynamic shape [${activeOut}] (${activeBytes}B) for tensor '${outName}' exceeds static arena capacity (${outAlloc.size}B)`,
+          `Dynamic shape [${activeOut}] (${activeBytes}B) for tensor '${outName}' exceeds static arena capacity (${capacity}B)`,
         );
       }
       outAlloc.symShape?.forEach((sym, i) => {
@@ -6200,6 +8609,8 @@ export class KiriWebSession {
           this._prepareGrid(step);
         }
       }
+      this._flushGraphUniforms();
+      this._kvReplayReady = advanceKv && this._kvReplay;
     }
 
     this._shapesDirty = false;
@@ -6281,8 +8692,15 @@ export class KiriWebSession {
       };
     }
 
-    const scratchBytes = [this._gpuScratchInBuf, this._gpuScratchOutBuf, this._gpuBasisTmpBuf,
-      this._gpuFwhtTmpBuf, this._gpuLrqTmpBuf, this._gpuFfnTmp0Buf, this._gpuFfnTmp1Buf]
+    const fusedResiduals = this._plan.residuals.filter(r => r.enabled);
+    const skipped = this._graph.ops.filter(op => op.gpuFusedSoftmax || op.gpuScoreInput?.enabled ||
+      (op.op === "rms_norm" && op.gpuPreRms?.enabled)).length;
+    const opsAfter = this._plan.numOps - this._plan.views.size + this._plan.accumulations -
+      fusedResiduals.length - this._plan.grouped.size - this._plan.pairs - skipped -
+      this._gpuKvSlots.reduce((n, slot) => n + (slot.inline ? 2 : slot.valuesWritten ? 1 : 0), 0);
+    const cacheBytes = Array.from(this._plan.comparisons.values()).reduce((bytes, slot) => bytes + slot.bytes, 0);
+    const scratchBytes = cacheBytes + [this._gpuAttentionBuf, this._gpuScratchOutBuf, this._gpuProjectionTmpBuf,
+      this._gpuGreedy?.scratch]
       .reduce((bytes, buf) => bytes + (buf?.size ?? 0), 0);
     return {
       backend: this.backend,
@@ -6292,16 +8710,16 @@ export class KiriWebSession {
       naive_bytes: this._plan.naiveBytes,
       weight_bytes: this._safetensors.totalBytes,
       repacked_bytes: 0,
-      num_ops: this._plan.numOps,
+      num_ops: opsAfter,
       ops_before: this._plan.numOps,
-      ops_after: this._plan.numOps,
+      ops_after: opsAfter,
       num_tensors: this._plan.numTensors,
       num_slots: this._plan.numSlots,
-      zero_copy_reshapes: 0,
-      fused_residual_rms: 0,
-      fused_swiglu: 0,
-      fused_horiz_linears: 0,
-      gpu_ops_dispatched: this._plan.numOps,
+      zero_copy_reshapes: this._plan.reshapes,
+      fused_residual_rms: fusedResiduals.filter(r => !r.layer).length,
+      fused_swiglu: this._plan.swiglu,
+      fused_horiz_linears: this._plan.grouped.size,
+      gpu_ops_dispatched: this._gpuCompiledOps.reduce((n, step) => n + (step.skip?.() ? 0 : 1), 0),
       cpu_fallback_ops: 0,
       run_alloc_count: this._runAllocCount,
       readback_bytes: this._readbackBytes,
@@ -6451,9 +8869,11 @@ export class KiriWebSession {
       this._shapesDirty = true;
     }
 
-    this._gpuOutputRawCache.clear();
+    this._releaseReadbacks();
     if (deviceState) {
-      this._gpuStateInputs.set(name, { src: src.buffer, offset: alloc.offset, bytes: align4(src.length * alloc.elemBytes) });
+      this._gpuStateInputs.set(name, {
+        src: src.buffer, srcOffset: src.offset, offset: alloc.offset, bytes: align4(src.length * alloc.elemBytes),
+      });
       return;
     }
     this._gpuStateInputs.delete(name);
@@ -6501,24 +8921,44 @@ export class KiriWebSession {
     return this._runChecked(_deviceStates);
   }
 
-  async _runChecked(deviceStates) {
+  async _runChecked(deviceStates, decoder, prefixBatch = 0) {
     this._running = true;
     this._runAllocCount = 0;
     this._readbackBytes = 0;
-    this._gpuOutputRawCache.clear();
+    this._releaseReadbacks();
     try {
-      await checkedGPU(this._webgpu.device, () => {
-        if (this._shapesDirty || this._hasKvCacheOps) this._recomputeActiveShapes(true);
-        return this._runWebGPU(deviceStates);
+      const dirty = this._shapesDirty;
+      if (dirty) {
+        await checkedGPU(this._webgpu.device, () =>
+          this._buildPipelines(() => this._recomputeActiveShapes(true)));
+      }
+      return await checkedGPU(this._webgpu.device, () => {
+        if (!dirty && this._hasKvCacheOps) this._recomputeActiveShapes(true);
+        if (prefixBatch) {
+          const queue = this._webgpu.device.queue;
+          queue.submit([this._graphEncoder(0, this._gpuPrefixEnd ?? this._gpuCompiledOps.length).finish()]);
+          // Bound queued commands for long prompts on a slow device.
+          if (prefixBatch % PREFIX_BATCH === 0) return queue.onSubmittedWorkDone();
+          return;
+        }
+        return this._runWebGPU(deviceStates, decoder);
       });
     } catch (error) {
-      this._gpuOutputRawCache.clear();
+      this._releaseReadbacks();
+      this._gpuPrepared = this._gpuTransfers = null;
+      this._invalidateLicm();
       this._invalidState = this._hasKvCacheOps || Boolean(deviceStates?.size);
       this._shapesDirty = true;
       throw error;
     } finally {
       this._running = false;
       if (this._destroyPending) this.destroy();
+    }
+  }
+
+  _invalidateLicm() {
+    for (const slot of this._plan.comparisons.values()) {
+      this._webgpu.device.queue.writeBuffer(slot.buffer, 4, INVALID_LICM_DIMS);
     }
   }
 
@@ -6551,7 +8991,9 @@ export class KiriWebSession {
       }
       return;
     }
-    this._gpuOutputRawCache.clear();
+    this._releaseReadbacks();
+    this._gpuPrepared = this._gpuTransfers = null;
+    this._invalidateLicm();
     for (const slot of this._gpuKvSlots) {
       slot.curLen = 0;
       slot.inputShape = null;
@@ -6629,8 +9071,8 @@ export class KiriWebSession {
     return this._rawOutput(name).slice();
   }
 
-  // A mapped GPU output is already a standalone copy. Bundle calls can
-  // return it directly, as later submissions always create fresh arrays.
+  // Internal consumers may borrow the mapped bytes until the next
+  // submission. Public getters always return independent arrays.
   _rawOutput(name) {
     if (this.backend === "wasm") return this._readWasmOutput(name);
     const cached = this._gpuOutputRawCache.get(name);
@@ -6638,6 +9080,78 @@ export class KiriWebSession {
       throw new Error(`Output '${name}' not ready; await session.run() first`);
     }
     return cached;
+  }
+
+  // Reading WASM data already returns its shape in the same ABI call.
+  _bundleOutput(name, lastStep) {
+    const data = this.getOutputRaw(name);
+    const shape = this.backend === "wasm" ? this._wasmShapes.get(name) : this._activeShapes.get(name);
+    return { data, shape: lastStep && shape.length && data.length ? [shape.at(-1)] : shape };
+  }
+
+  _gpuDecoder(tokenInput, posInput, logitsOutput) {
+    const token = this._plan.allocations.get(tokenInput);
+    const position = posInput ? this._plan.allocations.get(posInput) : null;
+    const output = this._gpuOutputReadbacks.get(logitsOutput);
+    if (!token) throw new Error("Unknown token input");
+    if (!output) throw new Error("Unknown logits output");
+    const tokenShape = Array(token.shape.length).fill(1);
+    const posShape = position ? Array(position.shape.length).fill(1) : null;
+    const setStep = (tok, pos) => {
+      this.setInput(tokenInput, [tok], tokenShape);
+      if (position) this.setInput(posInput, [pos], posShape);
+    };
+    const isInt = alloc => alloc.dtype === "I32" || alloc.dtype === "I64";
+    const feedback = this._gpuGreedy && (output.dtype === "F32" || output.dtype === "F16") &&
+      isInt(token) && (!position || (isInt(position) && token !== position));
+    return { token, position, output, logitsOutput, tokenShape, posShape, setStep, feedback };
+  }
+
+  // Consume one token at a time on the GPU. A bundle can enter here
+  // after a separate prefill while keeping its position and final shape.
+  async _greedyTail(decoder, next, start, maxNewTokens, stopSet, lastOnly) {
+    if (this._invalidState) throw new Error("Call resetState() after a failed stateful run");
+    const { token, position, output, logitsOutput, setStep } = decoder;
+    this._requestedOutputs = new Set([logitsOutput]);
+    this._lastStepOutputs = lastOnly ? this._requestedOutputs : null;
+    const generated = [];
+    const batch = this._hasKvCacheOps && !this._kvReplay ? 1 : GREEDY_BATCH;
+    while (generated.length < maxNewTokens) {
+      setStep(next, start + generated.length);
+      const remaining = maxNewTokens - generated.length;
+      let count = Math.min(batch, remaining);
+      // A stop can truncate a batch only while the cache is append-only.
+      // Avoid speculating into a wrapped ring or across a shape change.
+      if (stopSet.size) {
+        count = Math.min(count, generated.length ? 8 : 2);
+        if (!this._kvReplayReady || this._shapesDirty) count = 1;
+        for (const slot of this._gpuKvSlots) {
+          if (count <= 1) break;
+          count = slot.tNew === 1 ? Math.max(1, Math.min(count, slot.maxLen - slot.curLen)) : 1;
+        }
+      }
+      const ids = await this._runChecked(null, {
+        token, position, output, logitsOutput, stopSet, count, final: count === remaining,
+      });
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        if (stopSet.has(id)) {
+          if (i + 1 < ids.length) {
+            // Rewind the unpublished suffix, then materialize exactly
+            // the stopping position's logits and input. No live key or
+            // value was overwritten since this batch started.
+            for (const slot of this._gpuKvSlots) slot.curLen -= ids.length - i;
+            this._shapesDirty = true;
+            setStep(next, start + generated.length);
+            await this.run({ outputs: [logitsOutput], lastStepOutputs: lastOnly ? [logitsOutput] : undefined });
+          }
+          return generated;
+        }
+        generated.push(id);
+        next = id;
+      }
+    }
+    return generated;
   }
 
   /**
@@ -6672,130 +9186,126 @@ export class KiriWebSession {
 
     if (this.backend === "wasm") {
       const ex = this._wasm.exports;
-      const enc = new TextEncoder();
-      const allocs = [];
-      const allocBytes = (n) => {
-        const p = ex.kiri_wasm_alloc(Math.max(8, n)) >>> 0;
-        if (!p) throw new Error(`kiri_wasm_alloc(${n}) failed in generate()`);
-        allocs.push(p);
-        return p;
-      };
-      const writeCStr = (s) => {
-        const b = enc.encode(s);
-        const p = allocBytes(b.byteLength + 1);
-        const heap = new Uint8Array(this._wasm.memory.buffer);
-        heap.set(b, p);
-        heap[p + b.byteLength] = 0;
-        return p;
-      };
-      try {
-        const pPtr = allocBytes(prompt.length * 8);
-        new BigInt64Array(this._wasm.memory.buffer, pPtr, prompt.length).set(prompt.map(BigInt));
-        let sPtr = 0;
-        if (stopIds.length > 0) {
-          sPtr = allocBytes(stopIds.length * 8);
-          new BigInt64Array(this._wasm.memory.buffer, sPtr, stopIds.length).set(stopIds.map(BigInt));
-        }
-        const outPtr = allocBytes(maxNewTokens * 8);
-        const tokNamePtr = writeCStr(tokenInput);
-        const posNamePtr = posInput ? writeCStr(posInput) : 0;
-        const logNamePtr = writeCStr(logitsOutput);
+      const tokNamePtr = this._wasmInputs.get(tokenInput || "input_ids")?.namePtr;
+      const posNamePtr = posInput ? this._wasmInputs.get(posInput).namePtr : 0;
+      const logNamePtr = this._wasmOutputs.get(logitsOutput || "logits")?.namePtr;
+      if (!tokNamePtr) throw new Error(`Unknown input tensor '${tokenInput}'`);
+      if (!logNamePtr) throw new Error(`Unknown output tensor '${logitsOutput}'`);
+      const count = prompt.length + stopIds.length;
+      this._reserveWasmStage((count + maxNewTokens) * 8);
+      const pPtr = this._wasmStagePtr;
+      const sPtr = stopIds.length ? pPtr + prompt.length * 8 : 0;
+      const outPtr = pPtr + count * 8;
+      const ids = new BigInt64Array(this._wasm.memory.buffer, pPtr, count);
+      for (let i = 0; i < prompt.length; i++) ids[i] = BigInt(prompt[i]);
+      for (let i = 0; i < stopIds.length; i++) ids[prompt.length + i] = BigInt(stopIds[i]);
 
-        const cfgPtr = this._wasmCtrlPtr + 296;
-        const outNumPtr = this._wasmCtrlPtr + 344;
-        ex.kiri_generate_config_default(cfgPtr);
-        const dv = new DataView(this._wasm.memory.buffer);
-        dv.setUint32(cfgPtr + 4, tokNamePtr, true);
-        dv.setUint32(cfgPtr + 8, posNamePtr, true);
-        dv.setUint32(cfgPtr + 12, logNamePtr, true);
-        dv.setUint32(cfgPtr + 16, sPtr, true);
-        dv.setInt32(cfgPtr + 20, stopIds.length, true);
-        dv.setInt32(cfgPtr + 24, maxNewTokens, true);
-        dv.setFloat32(cfgPtr + 28, temperature, true);
-        dv.setFloat32(cfgPtr + 32, topP, true);
-        dv.setInt32(cfgPtr + 36, topK, true);
-        dv.setBigUint64(cfgPtr + 40, seed, true);
-        dv.setInt32(outNumPtr, 0, true);
+      const cfgPtr = this._wasmCtrlPtr + 296;
+      const outNumPtr = this._wasmCtrlPtr + 344;
+      ex.kiri_generate_config_default(cfgPtr);
+      const dv = new DataView(this._wasm.memory.buffer);
+      dv.setUint32(cfgPtr + 4, tokNamePtr, true);
+      dv.setUint32(cfgPtr + 8, posNamePtr, true);
+      dv.setUint32(cfgPtr + 12, logNamePtr, true);
+      dv.setUint32(cfgPtr + 16, sPtr, true);
+      dv.setInt32(cfgPtr + 20, stopIds.length, true);
+      dv.setInt32(cfgPtr + 24, maxNewTokens, true);
+      dv.setFloat32(cfgPtr + 28, temperature, true);
+      dv.setFloat32(cfgPtr + 32, topP, true);
+      dv.setInt32(cfgPtr + 36, topK, true);
+      dv.setBigUint64(cfgPtr + 40, seed, true);
+      dv.setInt32(outNumPtr, 0, true);
 
-        const rc = ex.kiri_session_generate(this._wasmSessPtr, pPtr, prompt.length, cfgPtr, outPtr, outNumPtr);
-        if (rc !== 0) {
-          const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
-          const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
-          throw new Error(`kiri_session_generate failed: ${msg}`);
-        }
-        const dv2 = new DataView(this._wasm.memory.buffer);
-        const produced = dv2.getInt32(outNumPtr, true);
-        const outArr = new BigInt64Array(this._wasm.memory.buffer, outPtr, produced);
-        return Array.from(outArr, Number);
-      } finally {
-        for (let i = allocs.length - 1; i >= 0; i--) {
-          ex.kiri_wasm_free(allocs[i]);
-        }
+      const rc = ex.kiri_session_generate(this._wasmSessPtr, pPtr, prompt.length, cfgPtr, outPtr, outNumPtr);
+      if (rc !== 0) {
+        const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
+        const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
+        throw new Error(`kiri_session_generate failed: ${msg}`);
       }
+      const dv2 = new DataView(this._wasm.memory.buffer);
+      const produced = dv2.getInt32(outNumPtr, true);
+      const outArr = new BigInt64Array(this._wasm.memory.buffer, outPtr, produced);
+      this._requestedOutputs = this._lastStepOutputs = null;
+      return Array.from(outArr, Number);
     }
 
     // WebGPU path: single-step autoregressive loop using lastStepOutputs readback
     const stopSet = new Set(stopIds);
+    const scratch = {};
     const pickToken = (logits) => {
-      let bestIdx = 0;
-      let bestVal = -Infinity;
-      for (let i = 0; i < logits.length; i++) {
-        if (logits[i] > bestVal) { bestVal = logits[i]; bestIdx = i; }
+      if (temperature <= 0) {
+        let bestIdx = 0, bestVal = -Infinity;
+        for (let i = 0; i < logits.length; i++) {
+          if (logits[i] > bestVal) { bestVal = logits[i]; bestIdx = i; }
+        }
+        return bestIdx;
       }
-      if (temperature <= 0.0) return bestIdx;
-      const scores = new Float32Array(logits.length);
+      if (scratch.scores?.length !== logits.length) scratch.scores = new Float32Array(logits.length);
+      const scores = scratch.scores;
       let maxS = -Infinity;
+      let hasNaN = false;
       for (let i = 0; i < logits.length; i++) {
         const v = logits[i] / temperature;
         scores[i] = v;
         if (v > maxS) maxS = v;
+        if (Number.isNaN(v)) hasNaN = true;
       }
-      const order = Array.from({ length: scores.length }, (_, i) => i).sort((a, b) => scores[b] - scores[a]);
-      const kLim = topK > 0 ? Math.min(topK, order.length) : order.length;
-      const probs = new Float64Array(kLim);
-      let sum = 0.0;
-      for (let i = 0; i < kLim; i++) {
-        const p = Math.exp(scores[order[i]] - maxS);
-        probs[i] = p;
-        sum += p;
-      }
-      let cut = kLim;
-      if (topP > 0.0 && topP < 1.0 && sum > 0.0) {
-        let acc = 0.0;
-        let newSum = 0.0;
-        for (let i = 0; i < kLim; i++) {
-          acc += probs[i];
-          newSum += probs[i];
-          if (acc >= topP * sum) { cut = i + 1; break; }
-        }
-        sum = newSum;
-      }
-      let r = Math.random() * sum;
-      let acc = 0.0;
-      for (let i = 0; i < cut; i++) {
-        acc += probs[i];
-        if (r <= acc) return order[i];
-      }
-      return order[cut - 1];
+      return sampleScores(scores, maxS, topP, topK, scratch, -Infinity, hasNaN);
     };
 
+    const decoder = this._gpuDecoder(tokenInput, posInput, logitsOutput);
+    const { output, position, tokenShape, posShape, setStep } = decoder;
     const runStep = async (tok, pos) => {
-      const tokAlloc = this._plan.allocations.get(tokenInput);
-      const tokShape = Array(tokAlloc.shape.length).fill(1);
-      this.setInput(tokenInput, [tok], tokShape);
-      if (posInput) {
-        const pAlloc = this._plan.allocations.get(posInput);
-        this.setInput(posInput, [pos], Array(pAlloc.shape.length).fill(1));
-      }
+      setStep(tok, pos);
       await this.run({ outputs: [logitsOutput], lastStepOutputs: [logitsOutput] });
-      return this.getOutput(logitsOutput);
+      return output.dtype === "F32" ? this._rawOutput(logitsOutput) : this.getOutput(logitsOutput);
     };
-
-    let lastLogits = null;
-    for (let i = 0; i < prompt.length; i++) {
-      lastLogits = await runStep(prompt[i], i);
+    // Keep the last token separate so greedy feedback and final-logit
+    // shape are unchanged. Never evict keys needed by an earlier query.
+    let chunk = 1;
+    if (prompt.length >= 4 && this._kvReplay && this._gpuKvSlots.every(slot =>
+        slot.curLen === this._gpuKvSlots[0].curLen && slot.curLen + prompt.length <= slot.maxLen)) {
+      if (this._prefill?.tokenInput !== tokenInput || this._prefill.posInput !== posInput) {
+        this._prefill = { tokenInput, posInput, limit: promptCapacity(this._graph, tokenInput, posInput) };
+      }
+      chunk = this._prefill.limit;
+    }
+    if (this._invalidState) throw new Error("Call resetState() after a failed stateful run");
+    this._requestedOutputs = this._lastStepOutputs = new Set();
+    for (let i = 0, batch = 1; i < prompt.length - 1; i += chunk, ++batch) {
+      const count = Math.min(chunk, prompt.length - 1 - i);
+      if (count === 1) setStep(prompt[i], i);
+      else {
+        const shape = tokenShape.slice();
+        shape[shape.length - 1] = count;
+        this.setInput(tokenInput, prompt.slice(i, i + count), shape);
+        if (position) this.setInput(posInput, [i], posShape);
+      }
+      // No logits are consumed until the last token. Queue order protects
+      // KV writes, and the next readback synchronizes outstanding work.
+      await this._runChecked(null, null, batch);
+    }
+    const last = prompt.length - 1;
+    if (temperature <= 0 && decoder.feedback) {
+      return this._greedyTail(decoder, prompt[last], last, maxNewTokens, stopSet, true);
     }
     const generated = [];
+    if (this._gpuGreedy?.sampleBytes && temperature > 0 && Number.isFinite(temperature) &&
+        (output.dtype === "F32" || output.dtype === "F16")) {
+      this._requestedOutputs = this._lastStepOutputs = new Set([logitsOutput]);
+      const sampler = { output, logitsOutput, stopSet, pickToken, temperature, topP, topK, scratch, final: false };
+      let next = prompt[last];
+      for (let i = 0; i < maxNewTokens; ++i) {
+        setStep(next, last + i);
+        sampler.final = i + 1 === maxNewTokens;
+        next = await this._runChecked(null, sampler);
+        if (stopSet.has(next)) break;
+        generated.push(next);
+      }
+      return generated;
+    }
+
+    let lastLogits = await runStep(prompt[last], last);
     for (let step = 0; step < maxNewTokens; step++) {
       const next = pickToken(lastLogits);
       if (stopSet.has(next)) break;
@@ -6877,6 +9387,7 @@ export class KiriWebSession {
     }
 
     if (this.backend === "webgpu") {
+      this._releaseReadbacks();
       for (const buf of this._gpuOwnedBufs) {
         try {
           buf.destroy();
@@ -6887,9 +9398,13 @@ export class KiriWebSession {
       this._gpuOwnedBufs.length = 0;
       this._gpuWeightBufs = this._gpuWeightF32Bufs = null;
       this._gpuOutputReadbacks.clear();
+      this._gpuReadbackPages.length = 0;
+      this._gpuOutputStages = null;
       this._gpuStateInputs.clear();
-      this._gpuOutputRawCache.clear();
+      this._gpuGreedy = this._gpuGraphProgram = this._gpuPrepared = this._gpuTransfers = null;
       this._gpuCompiledOps.length = 0;
+      this._graphUniformPages.length = this._kvUniformPages.length = 0;
+      this._kvConsumers.length = 0;
       this._gpuKvSlots.length = 0;
       this._gpuKvSlotByOp.clear();
       this._gpuKvByOutput.clear();
@@ -6908,81 +9423,319 @@ export class KiriWebSession {
   // WebGPU Execution Loop (SINGLE GPUCommandEncoder for entire DAG, 0 allocs)
   // --------------------------------------------------------------------------
 
-  async _runWebGPU(deviceStates) {
-    const device = this._webgpu.device;
-    const encoder = device.createCommandEncoder({ label: "kiri_graph_run" });
-    for (const { src, offset, bytes } of this._gpuStateInputs.values()) {
-      encoder.copyBufferToBuffer(src, 0, this._gpuArenaBuf, offset, bytes);
-    }
-    this._gpuStateInputs.clear();
-
-    for (const step of this._gpuCompiledOps) {
+  // Each dispatch is a separate usage scope within the same compute pass.
+  _encodeWebGPU(encoder, tiles = 0, end = this._gpuCompiledOps.length, start = 0) {
+    const pass = encoder.beginComputePass();
+    let pipeline = null;
+    for (let i = start; i < end; ++i) {
+      const step = this._gpuCompiledOps[i];
       if (step.skip?.()) continue;
-      if (step.copyIn) {
-        encoder.copyBufferToBuffer(
-          this._gpuArenaBuf,
-          step.copyIn.srcOffset,
-          this._gpuScratchInBuf,
-          0,
-          step.copyIn.size,
-        );
+      if (pipeline !== step.pipeline) {
+        pipeline = step.pipeline;
+        pass.setPipeline(pipeline);
       }
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(step.pipeline);
       pass.setBindGroup(0, step.bindGroup);
-      pass.dispatchWorkgroups(...step.grid);
-      pass.end();
+      pass.dispatchWorkgroups(step.grid[0], step.grid[1], step.grid[2]);
     }
+    if (tiles) {
+      pass.setPipeline(this._gpuGreedy.tiles);
+      pass.setBindGroup(0, this._gpuGreedy.bindGroup);
+      pass.dispatchWorkgroups(tiles);
+      pass.setPipeline(this._gpuGreedy.feedback);
+      pass.dispatchWorkgroups(1);
+    }
+    pass.end();
+  }
 
+  async _runSample(sampler) {
+    const device = this._webgpu.device;
+    const { uniform, bindGroup, scratch, readback } = this._gpuGreedy;
+    const { output, logitsOutput, final, topK } = sampler;
+    const shape = this._activeShapes.get(logitsOutput);
+    const width = shape.at(-1) ?? 1;
+    const total = numelOf(shape);
+    let encoder = this._graphEncoder();
+    let next;
+    if (total && width >= SAMPLE_MIN_VOCAB) {
+      const shortList = topK && topK <= SAMPLE_LANES / 2;
+      const lanes = shortList ? Math.max(8, 2 ** Math.ceil(Math.log2(2 * topK))) : MASS_LANES;
+      const capacity = lanes * SAMPLE_PER_LANE;
+      const candidates = (capacity + 1) * 8;
+      const bytes = candidates + (shortList ? 0 : MASS_BUCKETS * 12);
+      this._writeGraphUniform(uniform, [
+        width, output.offset >>> 2, total - width, lanes, output.dtype === "F16" ? 1 : 0, capacity, bytes / 4,
+        shortList ? 0 : candidates / 4,
+      ], Math.min(1e30, 128 / sampler.temperature));
+      device.queue.writeBuffer(uniform.uBuf.buffer, uniform.uBuf.offset, uniform.dv.buffer, uniform.dv.byteOffset, uniform.dv.byteLength);
+      const groups = Math.min(256, ceilDiv(width, 1024));
+      encoder.clearBuffer(scratch, 0, 4);
+      encoder.clearBuffer(scratch, candidates, bytes - candidates + SAMPLE_LANES * 4);
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(this._graphPipeline("sample_maxima"));
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(groups);
+      pass.setPipeline(this._graphPipeline("sample_candidates"));
+      pass.dispatchWorkgroups(groups);
+      pass.end();
+      encoder.copyBufferToBuffer(scratch, 0, readback, 0, bytes);
+      device.queue.submit([encoder.finish()]);
+      encoder = null;
+      this._readbackBytes += bytes;
+      if (!final) this._prepareNextGraph(0);
+      await readback.mapAsync(GPUMapMode.READ, 0, bytes);
+      try {
+        next = sampleCandidates(readback.getMappedRange(0, bytes), capacity, sampler, width);
+      } finally {
+        readback.unmap();
+      }
+    }
+    if (next === undefined || final || sampler.stopSet.has(next)) {
+      await checkedGPU(device, () => this._readWebGPU(encoder ?? device.createCommandEncoder()));
+      if (next === undefined) {
+        const raw = this._rawOutput(logitsOutput);
+        next = sampler.pickToken(output.dtype === "F16" ? Float32Array.from(raw, f16BitsToF32) : raw);
+      }
+      if (final || sampler.stopSet.has(next)) this._gpuPrepared = null;
+    }
+    return next;
+  }
+
+  async _runGreedyBatch({ token, position, output, logitsOutput, stopSet, count, final }) {
+    const device = this._webgpu.device;
+    const { uniform, scratch, readback, vocab } = this._gpuGreedy;
+    const shape = this._activeShapes.get(logitsOutput);
+    const width = shape.at(-1) ?? 1;
+    const total = numelOf(shape);
+    if (!total || width > vocab) {
+      // Dynamic logits may have a larger last dimension than planned.
+      await this._readWebGPU(this._graphEncoder());
+      const logits = this._rawOutput(logitsOutput);
+      let id = 0, best = -Infinity;
+      const first = Math.max(0, logits.length - width);
+      for (let i = first; i < logits.length; i++) {
+        const x = output.dtype === "F16" ? f16BitsToF32(logits[i]) : logits[i];
+        if (x > best) { id = i - first; best = x; }
+      }
+      return [id];
+    }
+    const tiles = ceilDiv(width, GREEDY_TILE);
+    this._writeGraphUniform(uniform, [
+      width, output.offset >>> 2, total - width, tiles, output.dtype === "F16" ? 1 : 0,
+      token.offset >>> 2, position ? position.offset >>> 2 : 0, position ? 1 : 0, count, GREEDY_BATCH + 1,
+      token.dtype === "I64" ? 1 : 0,
+    ]);
+    device.queue.writeBuffer(uniform.uBuf.buffer, uniform.uBuf.offset, uniform.dv.buffer, uniform.dv.byteOffset, uniform.dv.byteLength);
+    let encoder = this._graphEncoder(tiles);
+    for (let i = 1; i < count; i++) {
+      // Queue the previous token before writing the next set of KV cursors.
+      // This also overlaps CPU encoding with GPU execution.
+      device.queue.submit([encoder.finish()]);
+      encoder = device.createCommandEncoder();
+      if (this._hasKvCacheOps) this._recomputeActiveShapes(true);
+      this._encodeWebGPU(encoder, tiles);
+    }
+    const bytes = count * 4;
+    encoder.copyBufferToBuffer(scratch, 4, readback, 0, bytes);
+    device.queue.submit([encoder.finish()]);
+    this._readbackBytes += bytes;
+    if (count === 1 && !final) this._prepareNextGraph(tiles);
+    await readback.mapAsync(GPUMapMode.READ, 0, bytes);
+    let ids;
+    try {
+      ids = new Uint32Array(readback.getMappedRange(0, bytes)).slice();
+    } finally {
+      readback.unmap();
+    }
+    // Preserve synchronous getOutput(logits) on completion without
+    // transferring the full vocabulary after every intermediate token.
+    if (final || stopSet.has(ids[ids.length - 1])) {
+      this._gpuPrepared = null;
+      await checkedGPU(device, () => this._readWebGPU(device.createCommandEncoder()));
+    }
+    return ids;
+  }
+
+  // Record the next pass on the CPU while the GPU finishes this one.
+  // No commands are submitted and no positions advance until the next
+  // run. Dynamic shape or attention grid changes discard the recording.
+  _prepareNextGraph(tiles) {
+    if (this._destroyPending) return;
+    if (this._hasKvCacheOps) {
+      if (!this._kvReplayReady || this._gpuKvSlots.some(s => s.tNew !== 1)) return;
+    } else if (this._gpuCompiledOps.length < 8) return;
+    const transfers = this._gpuTransfers;
+    this._gpuPrepared = { tiles, transfers, encoder: this._recordGraph(tiles, transfers) };
+  }
+
+  _graphEncoder(tiles = 0, end) {
+    const prepared = end === undefined ? this._gpuPrepared : null;
+    this._gpuPrepared = null;
+    // State pairs often occupy consecutive ranges on both sides.
+    // Merge exact neighbours without copying alignment gaps.
+    const transfers = this._gpuStateInputs.size ? [] : null;
+    if (transfers) {
+      for (const next of this._gpuStateInputs.values()) {
+        const prev = transfers.at(-1);
+        if (prev && prev.src === next.src && prev.offset + prev.bytes === next.offset &&
+            (!prev.src || prev.srcOffset + prev.bytes === next.srcOffset)) prev.bytes += next.bytes;
+        else transfers.push(next);
+      }
+      this._gpuStateInputs.clear();
+    }
+    this._gpuTransfers = transfers;
+    if (prepared?.tiles === tiles && prepared.transfers?.length === transfers?.length &&
+        (!transfers || transfers.every(({ src, srcOffset, offset, bytes }, i) => {
+          const t = prepared.transfers[i];
+          return t.src === src && t.srcOffset === srcOffset && t.offset === offset && t.bytes === bytes;
+        }))) return prepared.encoder;
+    return this._recordGraph(tiles, transfers, end);
+  }
+
+  _recordGraph(tiles, transfers, end) {
+    const encoder = this._webgpu.device.createCommandEncoder({ label: "kiri_graph_run" });
+    if (transfers) {
+      for (const { src, srcOffset, offset, bytes } of transfers) {
+        if (src) encoder.copyBufferToBuffer(src, srcOffset, this._gpuArenaBuf, offset, bytes);
+        else encoder.clearBuffer(this._gpuArenaBuf, offset, bytes);
+      }
+    }
+    if (tiles) encoder.clearBuffer(this._gpuGreedy.scratch, 0, 4);
+    if (this._gpuOutputStages && end === undefined) {
+      let start = 0;
+      for (const stage of this._gpuOutputStages) {
+        if (stage.end > start) this._encodeWebGPU(encoder, 0, stage.end, start);
+        for (const rb of stage.outputs) {
+          if (rb.dest) encoder.copyBufferToBuffer(this._gpuArenaBuf, rb.src, rb.dest, rb.dst, rb.bytes);
+        }
+        start = stage.end;
+      }
+    } else {
+      this._encodeWebGPU(encoder, tiles, end);
+    }
+    return encoder;
+  }
+
+  _runWebGPU(deviceStates, decoder) {
+    if (decoder?.pickToken) return this._runSample(decoder);
+    if (decoder) return this._runGreedyBatch(decoder);
+    return this._readWebGPU(this._gpuOutputStages ? null : this._graphEncoder(), deviceStates, true);
+  }
+
+  _zeroDeviceState(name) {
+    const input = this._plan.allocations.get(name);
+    return new DeviceState(this._webgpu.device, null, input.dtype, input.shape);
+  }
+
+  _reserveDeviceStates(deviceStates) {
+    // A separate transfer buffer keeps previous values valid across arena
+    // writes, including when earlier outputs reuse the same storage.
+    const device = this._webgpu.device;
+    const pending = [];
+    let bytes = 0;
+    const reserve = () => {
+      if (!pending.length) return;
+      const state = device.createBuffer({
+        label: "kiri_recurrent_states", size: bytes,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+      });
+      this._gpuOwnedBufs.push(state);
+      this._runAllocCount++;
+      for (const rb of pending) rb.state = state;
+      pending.length = 0;
+      bytes = 0;
+    };
+    for (const name of deviceStates.keys()) {
+      const rb = this._gpuOutputReadbacks.get(name);
+      if (!rb || rb.state) continue;
+      if (bytes + rb.maxBytes > device.limits.maxBufferSize) reserve();
+      rb.stateOffset = bytes;
+      bytes += rb.maxBytes;
+      pending.push(rb);
+    }
+    reserve();
+  }
+
+  _releaseReadbacks() {
+    this._gpuOutputRawCache.clear();
+    if (!this._hasMappedOutputs) return;
+    this._hasMappedOutputs = false;
+    for (const page of this._gpuReadbackPages) {
+      if (!page.mapped) continue;
+      page.buf.unmap();
+      page.mapped = false;
+    }
+  }
+
+  async _mapReadback(page) {
+    await page.buf.mapAsync(GPUMapMode.READ, 0, page.used);
+    page.mapped = this._hasMappedOutputs = true;
+    const mapped = page.buf.getMappedRange(0, page.used);
+    for (const {name, dtype, offset, count} of page.outputs) {
+      this._gpuOutputRawCache.set(name, new RAW_ARRAYS[dtype](mapped, offset, count));
+    }
+  }
+
+  _queueReadback(encoder, rb, src, dest, dst, bytes) {
+    if (encoder) {
+      encoder.copyBufferToBuffer(this._gpuArenaBuf, src, dest, dst, bytes);
+    } else if (rb.dest !== dest || rb.src !== src || rb.dst !== dst || rb.bytes !== bytes) {
+      // A previously recorded pass may target a different subset, active
+      // shape or destination. Do not submit stale transfers.
+      this._gpuPrepared = null;
+      rb.src = src;
+      rb.dest = dest;
+      rb.dst = dst;
+      rb.bytes = bytes;
+    }
+  }
+
+  async _readWebGPU(encoder, deviceStates, recordNext = false) {
+    const device = this._webgpu.device;
+    for (const page of this._gpuReadbackPages) {
+      page.used = 0;
+      page.outputs.length = 0;
+    }
     // Read back only requested tensors. For FP16 odd offsets include one
     // leading half to satisfy the 4-byte copy alignment, then trim it.
-    const plan = [];
     for (const [name, rb] of this._gpuOutputReadbacks) {
-      if (this._requestedOutputs && !this._requestedOutputs.has(name)) continue;
+      if (this._requestedOutputs && !this._requestedOutputs.has(name)) {
+        if (!encoder && rb.dest) this._queueReadback(null, rb);
+        continue;
+      }
       const shape = this._activeShapes.get(name);
       const activeNumel = numelOf(shape);
       if (activeNumel === 0) {
+        if (!encoder && rb.dest) this._queueReadback(null, rb);
         if (deviceStates?.has(name)) deviceStates.set(name, null);
         this._gpuOutputRawCache.set(name, new RAW_ARRAYS[rb.dtype](0));
         continue;
       }
       if (deviceStates?.has(name)) {
-        if (!rb.state) {
-          rb.state = device.createBuffer({
-            label: `kiri_state_${name}`,
-            size: rb.maxBytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-          });
-          this._gpuOwnedBufs.push(rb.state);
-          this._runAllocCount++;
-        }
-        encoder.copyBufferToBuffer(this._gpuArenaBuf, rb.offset, rb.state, 0, align4(activeNumel * rb.elemBytes));
-        deviceStates.set(name, new DeviceState(device, rb.state, rb.dtype, shape));
+        if (!rb.state) this._reserveDeviceStates(deviceStates);
+        this._queueReadback(encoder, rb, rb.offset, rb.state, rb.stateOffset, align4(activeNumel * rb.elemBytes));
+        deviceStates.set(name, new DeviceState(device, rb.state, rb.dtype, shape, rb.stateOffset));
         continue;
       }
       const count = this._lastStepOutputs?.has(name) ? shape.at(-1) ?? 1 : activeNumel;
       const start = (activeNumel - count) * rb.elemBytes;
       const skip = start % 4;
       const bytes = align4(skip + count * rb.elemBytes);
-      encoder.copyBufferToBuffer(this._gpuArenaBuf, rb.offset + start - skip, rb.buf, 0, bytes);
+      const page = rb.page;
+      const offset = alignUp(page.used, 8);
+      this._queueReadback(encoder, rb, rb.offset + start - skip, page.buf, offset, bytes);
       this._readbackBytes += bytes;
-      plan.push({ name, rb, count, bytes, skip });
+      page.used = offset + bytes;
+      page.outputs.push({name, dtype: rb.dtype, offset: offset + skip, count});
     }
-    device.queue.submit([encoder.finish()]);
-    if (!plan.length) await device.queue.onSubmittedWorkDone();
-    // Drain *all* mappings on failure before releasing the run lock.
-    const reads = await Promise.allSettled(plan.map(async ({ name, rb, count, bytes, skip }) => {
-      await rb.buf.mapAsync(GPUMapMode.READ, 0, bytes);
-      try {
-        const mapped = rb.buf.getMappedRange(0, bytes);
-        return [name, new RAW_ARRAYS[rb.dtype](mapped, skip, count).slice()];
-      } finally {
-        rb.buf.unmap();
-      }
-    }));
-    for (const read of reads) {
-      if (read.status === "rejected") throw read.reason;
-      this._gpuOutputRawCache.set(...read.value);
-    }
+    device.queue.submit([(encoder ?? this._graphEncoder()).finish()]);
+    if (recordNext && (this._readbackBytes || deviceStates?.size)) this._prepareNextGraph(0);
+    const pages = this._gpuReadbackPages;
+    if (pages.length === 1 && pages[0].used) return this._mapReadback(pages[0]);
+    const active = pages.filter(page => page.used);
+    if (!active.length) return device.queue.onSubmittedWorkDone();
+    // Drain every mapping on failure before releasing the run lock.
+    const reads = await Promise.allSettled(active.map(page => this._mapReadback(page)));
+    for (const result of reads) if (result.status === "rejected") throw result.reason;
   }
 }
 

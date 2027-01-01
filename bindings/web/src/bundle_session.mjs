@@ -5,7 +5,7 @@
  * `BigInt64Array`, `TextDecoder`, `JSON`). Zero Node.js or Deno dependencies.
  */
 
-import { KiriWebSession, bf16BitsToF32, extractGraphIoMeta, f16BitsToF32 } from "./graph_session.mjs";
+import { KiriWebSession, bf16BitsToF32, extractGraphIoMeta, f16BitsToF32, sampleScores } from "./graph_session.mjs";
 
 function _product(shape) {
   let n = 1;
@@ -50,13 +50,98 @@ async function _resolveGraphJson(graphUrlOrJson) {
   throw new TypeError("graphUrlOrJson must be a URL, JSON string, ArrayBuffer/TypedArray, or object");
 }
 
+// Chunked, compressed and CORS responses may not expose a usable decoded
+// length. Retain only the header and its final partial chunk. Reading the
+// prefix before allocating keeps truncated length fields cheap to reject.
+async function _weightPrefix(body, chunks) {
+  const reader = body.getReader();
+  let received = 0;
+  async function prefix(size) {
+    while (received < size) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("Truncated safetensors header");
+      chunks.push(value);
+      received += value.byteLength;
+    }
+    if (chunks[0].byteLength >= size) return chunks[0].subarray(0, size);
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      const part = chunk.subarray(0, size - offset);
+      bytes.set(part, offset);
+      offset += part.byteLength;
+    }
+    return bytes;
+  }
+  try {
+    const word = await prefix(8);
+    const size = Number(new DataView(word.buffer, word.byteOffset, 8).getBigUint64(0, true)) + 8;
+    const header = await prefix(size);
+    const length = size + KiriWebSession._safetensorsPayloadSize(header.subarray(8));
+    if (length <= 0x7fffffff) return length;
+    // For noncanonical or very large images, use the received length
+    // instead of reserving space based on unconfirmed offsets.
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return prefix(received);
+      chunks.push(value);
+      received += value.byteLength;
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function _resolveWeightsBuffer(weightsUrlOrBuf) {
   if (typeof weightsUrlOrBuf === "string" || weightsUrlOrBuf instanceof URL) {
     const resp = await fetch(weightsUrlOrBuf);
     if (!resp.ok) {
       throw new Error(`Failed to fetch model.safetensors from '${weightsUrlOrBuf}': HTTP ${resp.status}`);
     }
-    return await resp.arrayBuffer();
+    if (!resp.body?.getReader) return resp.arrayBuffer();
+    const encoding = resp.headers?.get?.("content-encoding");
+    let length = Number(resp.headers?.get?.("content-length"));
+    const declared = resp.type !== "cors" && (!encoding || encoding === "identity") &&
+      Number.isSafeInteger(length) && length > 0;
+    const chunks = [];
+    if (!declared) {
+      length = await _weightPrefix(resp.body, chunks);
+      if (length instanceof Uint8Array) return length;
+    } else if (length > 0x7fffffff) return resp.arrayBuffer();
+    return {
+      byteLength: length,
+      async readInto(destination) {
+        const reader = resp.body.getReader();
+        let offset = 0;
+        const append = value => {
+          if (value.byteLength > length - offset) {
+            if (declared) throw new Error("Safetensors response exceeds Content-Length");
+            // As in the binary parser, ignore bytes beyond all tensors.
+            value = value.subarray(0, length - offset);
+          }
+          destination().set(value, offset);
+          offset += value.byteLength;
+        };
+        try {
+          for (const chunk of chunks) append(chunk);
+          chunks.length = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            append(value);
+          }
+          if (offset !== length) throw new Error("Truncated safetensors response");
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          throw error;
+        } finally {
+          reader.releaseLock();
+        }
+      },
+    };
   }
   if (weightsUrlOrBuf instanceof ArrayBuffer || ArrayBuffer.isView(weightsUrlOrBuf)) {
     return weightsUrlOrBuf;
@@ -232,37 +317,7 @@ function _nowMs() {
     : Date.now();
 }
 
-function _sampleCandidates(scores, cutoff, topK) {
-  const ids = [];
-  const limit = Number.isInteger(topK) && topK > 0 ? topK : Infinity;
-  // Keep the worst retained token at the root. Ties favor the earlier ID,
-  // matching a stable sort of the vocabulary in its original order.
-  const rank = (a, b) => scores[b] - scores[a] || a - b;
-  function siftDown(i, id) {
-    while (2 * i + 1 < ids.length) {
-      let child = 2 * i + 1;
-      if (child + 1 < ids.length && rank(ids[child + 1], ids[child]) > 0) child++;
-      if (rank(ids[child], id) <= 0) break;
-      ids[i] = ids[child];
-      i = child;
-    }
-    ids[i] = id;
-  }
-  for (let i = 0; i < scores.length; i++) {
-    if (!(scores[i] >= cutoff)) continue;
-    if (ids.length < limit) {
-      ids.push(i);
-      if (ids.length === limit) {
-        for (let j = Math.floor(limit / 2) - 1; j >= 0; j--) siftDown(j, ids[j]);
-      }
-    } else if (scores[i] > scores[ids[0]]) {
-      siftDown(0, i);
-    }
-  }
-  return ids.sort(rank);
-}
-
-function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0, repetitionPenalty = 1.0, seenTokens = null } = {}) {
+function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0, repetitionPenalty = 1.0, seenTokens = null, scratch = {} } = {}) {
   const hasRepPen = repetitionPenalty !== 1.0 && repetitionPenalty > 0 && seenTokens && seenTokens.size > 0;
   if (!(temperature > 0) && !hasRepPen) {
     return _lastStepArgmax(logitsArr);
@@ -271,7 +326,8 @@ function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0
   const shape = Array.isArray(logitsArr.shape) ? logitsArr.shape : null;
   const vocab = shape && shape.length > 1 ? shape[shape.length - 1] : logitsArr.length;
   const start = logitsArr.length - vocab;
-  const scores = new Float32Array(vocab);
+  if (scratch.scores?.length !== vocab) scratch.scores = new Float32Array(vocab);
+  const scores = scratch.scores;
   const decode = _decoder(logitsArr);
   for (let i = 0; i < vocab; i += 1) {
     scores[i] = decode(logitsArr[start + i]);
@@ -298,45 +354,7 @@ function _sampleLastStepToken(logitsArr, { temperature = 0, topP = 1.0, topK = 0
   }
 
   // Prune numerically negligible tail (exp(-20) < 2.1e-9) before sorting for fast large-vocab sampling
-  const cands = _sampleCandidates(scores, maxScaled - 20.0, topK);
-  if (cands.length === 0) {
-    return _argmaxRange(scores, 0, vocab);
-  }
-
-  const limitK = topK > 0 && topK < cands.length ? topK : cands.length;
-
-  let probSum = 0.0;
-  const probs = new Float64Array(limitK);
-  for (let i = 0; i < limitK; i += 1) {
-    const p = Math.exp(scores[cands[i]] - maxScaled);
-    probs[i] = p;
-    probSum += p;
-  }
-
-  let activeCount = limitK;
-  if (topP > 0 && topP < 1.0 && probSum > 0) {
-    const target = topP * probSum;
-    let cum = 0.0;
-    activeCount = 0;
-    let newSum = 0.0;
-    for (let i = 0; i < limitK; i += 1) {
-      cum += probs[i];
-      newSum += probs[i];
-      activeCount = i + 1;
-      if (cum >= target) break;
-    }
-    probSum = newSum;
-  }
-
-  const r = Math.random() * probSum;
-  let acc = 0.0;
-  for (let i = 0; i < activeCount; i += 1) {
-    acc += probs[i];
-    if (r <= acc) {
-      return cands[i];
-    }
-  }
-  return cands[activeCount - 1];
+  return sampleScores(scores, maxScaled, topP, topK, scratch, maxScaled - 20.0) ?? _argmaxRange(scores, 0, vocab);
 }
 
 function _resolveFramesView(encFrames, fallbackSpec) {
@@ -380,14 +398,14 @@ function _resolveFramesView(encFrames, fallbackSpec) {
 function _extractEncFrame(framesView, t, targetSpec) {
   const { data, D, ndim } = framesView;
   const slice = data.subarray(t * D, (t + 1) * D);
-  const copy = Float32Array.from(slice, framesView.decode);
+  const frame = slice instanceof Float32Array ? slice : Float32Array.from(slice, framesView.decode);
   let shape;
   if (targetSpec && Array.isArray(targetSpec.shape) && _product(targetSpec.shape) === D) {
     shape = [...targetSpec.shape];
   } else {
     shape = ndim === 3 ? [1, 1, D] : [1, D];
   }
-  return _attachMeta(copy, shape, "f32");
+  return _attachMeta(frame, shape, "f32");
 }
 
 function _alignTensorShape(tensor, targetSpec) {
@@ -405,7 +423,8 @@ function _alignTensorShape(tensor, targetSpec) {
 function _sliceLeadingFrames(encFrames, count) {
   const view = _resolveFramesView(encFrames, null);
   const take = Math.max(0, Math.min(count, view.T));
-  const sub = Float32Array.from(view.data.subarray(0, take * view.D), view.decode);
+  const slice = view.data.subarray(0, take * view.D);
+  const sub = slice instanceof Float32Array ? slice : Float32Array.from(slice, view.decode);
   const shape = view.ndim === 3 ? [1, take, view.D] : [take, view.D];
   return _attachMeta(sub, shape, "f32");
 }
@@ -451,19 +470,31 @@ export class KiriBundleSession {
    * and instantiate one `KiriWebSession` per function honoring `preferred_backend`.
    */
   static async load(graphUrlOrJson, weightsUrlOrBuf, options = {}) {
-    const [rawDoc, weightsBuf] = await Promise.all([
+    const [rawDoc, source] = await Promise.all([
       _resolveGraphJson(graphUrlOrJson),
       _resolveWeightsBuffer(weightsUrlOrBuf),
     ]);
     const bundleDoc = _normalizeBundleDoc(rawDoc);
-    const sessions = new Map();
+    const sessions = new Map(Object.keys(bundleDoc.functions).map(name => [name, null]));
     const ioSpecs = new Map();
     const resources = new Map();
+    // Resolve GPU candidates first so the shared WASM image can omit
+    // GPU-only weights. Keep public session order identical to the IR.
+    const functions = Object.entries(bundleDoc.functions).map(([name, spec]) =>
+      [name, spec, _resolvePreferredBackend(spec, options)]);
+    functions.sort((a, b) => Number(a[2] === "wasm") - Number(b[2] === "wasm"));
+    const graphs = functions.map(([, spec]) => spec);
+    // A WASM-only bundle can stream directly to its shared linear memory.
+    // Mixed backends need one stable host image during all GPU uploads.
+    let weightsBuf = source;
+    if (source !== weightsUrlOrBuf && source.readInto && functions.some(([, , backend]) => backend !== "wasm")) {
+      weightsBuf = new Uint8Array(source.byteLength);
+      await source.readInto(() => weightsBuf);
+    }
 
     try {
-      for (const [fnName, fnSpec] of Object.entries(bundleDoc.functions)) {
-        const backend = _resolvePreferredBackend(fnSpec, options);
-        const fnOpts = { ...options, backend, device: backend, _bundleResources: resources };
+      for (const [fnName, fnSpec, backend] of functions) {
+        const fnOpts = { ...options, backend, device: backend, _bundleResources: resources, _bundleGraphs: graphs };
         const sess = await KiriWebSession.load(fnSpec, weightsBuf, fnOpts);
         sessions.set(fnName, sess);
         ioSpecs.set(fnName, _extractIOSpecs(fnSpec));
@@ -471,7 +502,7 @@ export class KiriBundleSession {
     } catch (err) {
       for (const sess of sessions.values()) {
         try {
-          sess.destroy();
+          sess?.destroy();
         } catch (_) {
           // ignore cleanup failure
         }
@@ -630,9 +661,8 @@ export class KiriBundleSession {
       }
       const outSpec = io.outputs[outName];
       const outDt = outSpec?.dtype || "f32";
-      const shape = sess.getShape(outName);
-      if (lastStepOutputs?.includes(outName) && !shape.includes(0)) shape.splice(0, Math.max(0, shape.length - 1));
-      outputs[outName] = _attachMeta(sess._rawOutput(outName), shape, outDt);
+      const { data, shape } = sess._bundleOutput(outName, lastStepOutputs?.includes(outName));
+      outputs[outName] = _attachMeta(data, shape, outDt);
     }
     return outputs;
   }
@@ -777,13 +807,18 @@ export class KiriBundleSession {
     const useTdtDurations = durations.length > 1;
     const vocabEnd = blankId + 1;
 
+    const jointPlan = { outputs: [jointOutName] };
+    let frameIndex = -1, encT;
     while (t < totalT) {
-      const encT = _extractEncFrame(framesView, t, jointEncSpec);
+      if (frameIndex !== t) {
+        frameIndex = t;
+        encT = _extractEncFrame(framesView, t, jointEncSpec);
+      }
       const predT = _alignTensorShape(predProj, jointPredSpec);
       const jointOut = await this._call(jointFn, {
         [jointEncIn]: encT,
         [jointPredIn]: predT,
-      });
+      }, jointPlan);
       const logits = jointOut[jointOutName];
       const label = _argmaxRange(logits, 0, vocabEnd);
 
@@ -858,6 +893,10 @@ export class KiriBundleSession {
     const chunkFn = String(cfg.chunk_function || "encoder_chunk");
     const statePairs = Array.isArray(cfg.state_pairs) ? cfg.state_pairs : [];
     const chunkSpecs = this._ioSpecs.get(chunkFn)?.inputs || {};
+    const sess = this.getSession(chunkFn);
+    const selected = options.outputs ?? cfg.outputs;
+    const requested = selected == null ? null : new Set(selected);
+    const keepStates = requested && (options.gpuState ?? cfg.gpuState) !== false && sess.backend === "webgpu";
 
     if (this._streamingStates === null) {
       this._streamingStates = {};
@@ -866,12 +905,35 @@ export class KiriBundleSession {
         if (!chunkSpecs[inName]) {
           throw new Error(`streaming_cached state_pairs input '${inName}' not found in function '${chunkFn}'`);
         }
-        this._streamingStates[inName] = _makeZeroTensor(chunkSpecs[inName]);
+        this._streamingStates[inName] = keepStates
+          ? { [deviceState]: sess._zeroDeviceState(inName) }
+          : _makeZeroTensor(chunkSpecs[inName]);
       }
     }
 
     const callInputs = { ...this._streamingStates, ...(inputs || {}) };
-    const chunkOut = await this._call(chunkFn, callInputs);
+    const decCfg = cfg.decoder && typeof cfg.decoder === "object" ? cfg.decoder : null;
+    const encOutKey = decCfg ? String(cfg.chunk_output || decCfg.encoder_output || "enc_proj") : null;
+    let plan;
+    if (requested) {
+      const names = new Set(requested);
+      if (encOutKey) names.add(encOutKey);
+      const host = new Set(names);
+      const specs = this._ioSpecs.get(chunkFn).outputs;
+      const deviceStates = new Map();
+      for (const [input, output] of statePairs) {
+        names.add(output);
+        if (!keepStates || host.has(output) || chunkSpecs[input]?.dtype !== specs[output]?.dtype) {
+          host.add(output);
+          deviceStates.delete(output);
+        } else {
+          deviceStates.set(output, null);
+        }
+      }
+      plan = { outputs: Array.from(names), _deviceStates: deviceStates.size ? deviceStates : null };
+    }
+    const chunkOut = await this._call(chunkFn, callInputs, plan);
+    const outputs = requested ? Object.fromEntries(Array.from(requested, name => [name, chunkOut[name]])) : chunkOut;
 
     for (const pair of statePairs) {
       const inName = String(pair[0]);
@@ -879,8 +941,7 @@ export class KiriBundleSession {
       this._streamingStates[inName] = chunkOut[outName];
     }
 
-    if (cfg.decoder && typeof cfg.decoder === "object") {
-      const decCfg = cfg.decoder;
+    if (decCfg) {
       const decType = String(decCfg.type || "tdt_greedy").toLowerCase();
       if (decType !== "tdt_greedy" && decType !== "rnnt_greedy") {
         throw new Error(`Unsupported streaming_cached decoder type '${decType}'`);
@@ -888,21 +949,20 @@ export class KiriBundleSession {
       if (this._streamingTdtState === null) {
         this._streamingTdtState = await this._initTdtState(decCfg);
       }
-      const encOutKey = String(cfg.chunk_output || decCfg.encoder_output || "enc_proj");
       let frames = chunkOut[encOutKey];
       if (cfg.commit_frames !== undefined && cfg.commit_frames !== null) {
         frames = _sliceLeadingFrames(frames, Number(cfg.commit_frames));
       }
       const decRes = await this._tdtDecodeFrames(frames, this._streamingTdtState, decCfg);
       return {
-        outputs: chunkOut,
+        outputs,
         tokens: decRes.tokens,
         timestamps: decRes.timestamps,
         all_tokens: [...this._streamingTdtState.tokens],
       };
     }
 
-    return { outputs: chunkOut };
+    return { outputs };
   }
 
   // --------------------------------------------------------------------------
@@ -1058,7 +1118,7 @@ export class KiriBundleSession {
     };
 
     const seenTokens = repetitionPenalty !== 1.0 ? new Set(promptIds) : null;
-    const sampleOpts = { temperature, topP, topK, repetitionPenalty, seenTokens };
+    const sampleOpts = { temperature, topP, topK, repetitionPenalty, seenTokens, scratch: {} };
     const tStart = _nowMs();
 
     // 1. Prefill phase
@@ -1144,6 +1204,26 @@ export class KiriBundleSession {
     }
 
     const promptLen = promptIds.length;
+
+    // The token-only greedy path needs no intermediate host logits.
+    // Keep the ordinary loop for callbacks, cancellation, external states
+    // or positions that would overflow the GPU feedback counter.
+    if (device && !onToken && !signal && !seenTokens && temperature <= 0 && !statePairs.length &&
+        maxTokens > 1 && Number.isSafeInteger(maxTokens) && start + promptLen + maxTokens <= 0x7fffffff &&
+        !stopSet.has(nextTok) && stepTokSpec && (!posInput || stepPosSpec) &&
+        Object.keys(stepSpecs).every(name => name === tokenInput || name === posInput)) {
+      const session = this.getSession(stepFn);
+      const decoder = session._gpuDecoder(tokenInput, posInput, logitsOutput);
+      if (decoder.feedback) {
+        const tail = await session._greedyTail(decoder, nextTok, start + promptLen, maxTokens - 1,
+          stopSet, Boolean(lastStepOutputs));
+        // A stop consumes its input without emitting a token.
+        consumed(promptLen + tail.length + Number(tail.length < maxTokens - 1));
+        const { data, shape } = session._bundleOutput(logitsOutput, Boolean(lastStepOutputs));
+        const dtype = this._ioSpecs.get(stepFn).outputs[logitsOutput].dtype;
+        return { tokens: [nextTok].concat(tail), logits: _attachMeta(data, shape, dtype) };
+      }
+    }
 
     // 2. Autoregressive decode loop
     let step = 0;

@@ -17,6 +17,11 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 
+# Keep the initial mapping small. Weights, activation buffers and the KV cache
+# can exceed 512 MiB together, even when a model's weights alone fit.
+_DEFAULT_MAX_MEMORY_MB = 2048
+
+
 _EXPECTED_EXPORTS = (
     # Memory & runtime metadata
     "kiri_wasm_alloc",
@@ -166,7 +171,7 @@ def _inspect_wasm_binary(wasm_path: Path) -> Tuple[List[Tuple[str, str]], List[s
 def build_wasm(
     out_path: Path,
     simd128: bool = True,
-    max_memory_mb: int = 512,
+    max_memory_mb: int = _DEFAULT_MAX_MEMORY_MB,
     cpp_std: str = "c++20",
 ) -> Path:
     script_dir = Path(__file__).resolve().parent
@@ -191,6 +196,7 @@ def build_wasm(
         "-O3",
         f"-std={cpp_std}",
         "-msimd128" if simd128 else "-mno-simd128",
+        "-mbulk-memory",
         "-nostdlib",
         "-fno-exceptions",
         "-fno-rtti",
@@ -199,6 +205,7 @@ def build_wasm(
         f"-I{include_dir}",
         "-Wl,--no-entry",
         "-Wl,--export-dynamic",
+        "-Wl,--export=__stack_pointer",
         "-Wl,--initial-memory=2097152",
         f"-Wl,--max-memory={max_mem_bytes}",
         "-o",
@@ -257,8 +264,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--max-memory-mb",
         type=int,
-        default=512,
-        help="Maximum WASM linear memory in MiB (default: 512)",
+        default=_DEFAULT_MAX_MEMORY_MB,
+        help=f"Maximum WASM linear memory in MiB (default: {_DEFAULT_MAX_MEMORY_MB})",
     )
     parser.add_argument(
         "--std",
