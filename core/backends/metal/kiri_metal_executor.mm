@@ -231,6 +231,7 @@ struct MetalContext {
     id<MTLComputePipelineState> pso_e8_gemm_tiled = nil;
     id<MTLComputePipelineState> pso_trellis_gemv_kpar = nil;
     id<MTLComputePipelineState> pso_trellis_gemm_kpar = nil;
+    id<MTLComputePipelineState> pso_trellis_gemm_mma = nil;
     std::mutex trellis_lut_mu;
     std::vector<std::tuple<int, int, uint32_t, id<MTLBuffer>>> trellis_luts;
 
@@ -347,6 +348,7 @@ struct MetalContext {
                 pso_e8_gemm_tiled     = make_pso("kiri_e8_gemm_tiled");
                 pso_trellis_gemv_kpar = make_pso("kiri_trellis_gemv_kpar");
                 pso_trellis_gemm_kpar = make_pso("kiri_trellis_gemm_kpar");
+                pso_trellis_gemm_mma  = make_pso("kiri_trellis_gemm_mma");
                 pso_shared_fwht       = make_pso("kiri_shared_fwht");
                 pso_embedding         = make_pso("kiri_embedding");
                 pso_rms_norm          = make_pso("kiri_rms_norm");
@@ -1157,7 +1159,10 @@ private:
                 p.res_alpha = op.fused_residual_alpha;
 
                 const uint32_t sub_per_tile = (p.tile_n + 63u) / 64u;
-                id<MTLComputePipelineState> t_pso = (p.M <= 4u) ? ctx.pso_trellis_gemv_kpar : ctx.pso_trellis_gemm_kpar;
+                const bool use_mma = (p.M >= 16u) && ((p.tile_n & 31u) == 0u) && (ctx.pso_trellis_gemm_mma != nil);
+                id<MTLComputePipelineState> t_pso = use_mma
+                    ? ctx.pso_trellis_gemm_mma
+                    : ((p.M <= 4u) ? ctx.pso_trellis_gemv_kpar : ctx.pso_trellis_gemm_kpar);
                 [enc setComputePipelineState:t_pso];
                 [enc setBuffer:x_buf offset:x_off atIndex:0];
                 [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
@@ -1168,7 +1173,11 @@ private:
                 [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:6];
                 [enc setBuffer:arena_buf_ offset:(op.fused_residual ? arena_off(sess, op.in_tensor_idx[1]) : 0) atIndex:7];
                 [enc setBytes:&p length:sizeof(p) atIndex:8];
-                if (p.M <= 4u) {
+                if (use_mma) {
+                    const NSUInteger gx = static_cast<NSUInteger>((p.N + 31u) / 32u);
+                    const NSUInteger gy = static_cast<NSUInteger>((p.M + 15u) / 16u);
+                    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else if (p.M <= 4u) {
                     [enc dispatchThreadgroups:MTLSizeMake(n_tiles * sub_per_tile, p.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
                 } else {
                     [enc dispatchThreadgroups:MTLSizeMake(n_tiles * sub_per_tile, (p.M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];

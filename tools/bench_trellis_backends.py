@@ -42,7 +42,7 @@ def _build_layers(n_out: int, k_in: int, seed: int = 0):
         lin.bias.normal_(0.0, 0.05)
 
     t_spec = make_trellis_spec(
-        "trellis_1p5",
+        "1.5bit",
         L=12,
         codebook_mode="ih4",
         group_size=64,

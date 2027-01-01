@@ -3236,7 +3236,10 @@ static void test_trellis_v1_golden_cpu_and_metal() {
           ]
         })";
 
-        KiriSession* s_cpu = v2_load_mem(reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(), blob.data(), blob.size(), 1);
+        KiriSessionOptions cpu_opts{};
+        cpu_opts.struct_size = sizeof(cpu_opts);
+        cpu_opts.backend = KIRI_BACKEND_CPU;
+        KiriSession* s_cpu = v2_load_mem(reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(), blob.data(), blob.size(), 1, &cpu_opts);
         CHECK(s_cpu != nullptr, "N.3 CPU trellis session load failed");
         int64_t xsh[2] = {M_g, K_g};
         CHECK(v2_set_f32(s_cpu, "x", x_g.data(), xsh, 2) == KIRI_OK, "N.3 CPU set_input");

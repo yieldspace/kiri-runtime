@@ -345,6 +345,223 @@ __global__ void kiri_cuda_trellis_gemm_kpar(
     }
 }
 
+// Hardware Tensor Core Trellis GEMM (ih4): warp-level split-K BM=16, BN=16, BK=16, 4 warps (128 threads).
+// Zero K-loop __syncthreads() and zero shared memory for weights; redistributes decoded Trellis words via __shfl_sync.
+// Uses Tf32Pair (2x m16n8k8) for exact FP32 parity (DT==0) and m16n8k16 for FP16/BF16 (DT==1/2).
+// Dispatched when M >= 16, codebook_mode == 1 (ih4), (tile_n & 15) == 0, (group_size & 15) == 0, group_size >= 16.
+template<int DT>
+__global__ void kiri_cuda_trellis_gemm_mma(
+    const uint8_t* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const uint8_t* __restrict__ scales,
+    const uint8_t* __restrict__ scale_row,
+    const uint8_t* __restrict__ bias,
+    uint8_t* __restrict__ out,
+    const uint8_t* __restrict__ res,
+    TrellisCudaParams p
+) {
+#if __CUDA_ARCH__ >= 800
+    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t n0 = blockIdx.x * 16u;
+    if (m0 >= p.M || n0 >= p.N) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t row = lane >> 2u;   // 0..7 -> trellis step offset (even/odd rows) or MMA row
+    const uint32_t col = lane & 3u;    // 0..3 -> 4 K columns per thread
+
+    const uint32_t tile_p = n0 / p.tile_n;
+    const uint32_t r0_tile = tile_p * p.tile_n;
+    const uint32_t tb = (tile_p < p.n_full) ? p.tb_full : p.tb_last;
+    const uint64_t tile_base = (tile_p < p.n_full)
+        ? (uint64_t(tile_p) * uint64_t(p.K) * uint64_t(p.tb_full))
+        : p.full_region;
+    const uint32_t w_mask = (1u << p.L) - 1u;
+
+    // Each lane decodes 1 trellis step (2 output rows: gn0, gn0+1) x 4 K cols per BK=16 step.
+    const uint32_t gn0 = n0 + (row << 1u);
+    const uint32_t gn1 = gn0 + 1u;
+    const bool valid0 = (gn0 < p.N);
+    const bool valid1 = (gn1 < p.N);
+    const uint32_t t = ((n0 - r0_tile) >> 1u) + row;
+    const uint32_t bit_pos = t * p.k_bits;
+    const uint32_t byte_off = bit_pos >> 3u;
+    const uint32_t bit_off = bit_pos & 7u;
+    const uint64_t code_row_off = tile_base + uint64_t(byte_off);
+
+    const uint32_t src0 = ((row >> 1u) << 2u) | col;
+    const uint32_t src1 = ((4u + (row >> 1u)) << 2u) | col;
+    const bool is_odd = (row & 1u) != 0u;
+
+    const uint32_t m_a = m0 + row;
+    const uint32_t m_b = m_a + 8u;
+    uint32_t source[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) source[j] = min(n0 + uint32_t(j * 8) + row, p.N - 1u);
+
+    const bool vec_k = ((p.K & 3u) == 0u);
+    const __half2 h_off = __float2half2_rn(1152.f);
+
+    float4 result[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
+
+    for (uint32_t g = warp; g < p.n_groups; g += 4u) {
+        const uint32_t k_start = g * p.group_size;
+        const uint32_t k_end = min(p.K, k_start + p.group_size);
+        float4 dot[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
+        float4 corr[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
+
+        for (uint32_t kb = k_start; kb < k_end; kb += 16u) {
+            const uint32_t kc = kb + (col << 2u);
+            uint32_t even_pack = 0u;
+            uint32_t odd_pack = 0u;
+            if (valid0) {
+                #pragma unroll
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const uint32_t gk = kc + i;
+                    if (gk < k_end) {
+                        const uint8_t* ptr = codes + code_row_off + uint64_t(gk) * uint64_t(tb);
+                        const uint32_t word = uint32_t(ptr[0]) | (uint32_t(ptr[1]) << 8u) |
+                                              (uint32_t(ptr[2]) << 16u) | (uint32_t(ptr[3]) << 24u);
+                        const uint32_t w = (word >> bit_off) & w_mask;
+                        const uint32_t h = kiri::trellis::hash32(w, p.seed);
+                        const int u0 = int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
+                                       int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30;
+                        const int u1 = int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
+                                       int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30;
+                        even_pack |= uint32_t(static_cast<uint8_t>(int8_t(u0))) << (i * 8u);
+                        if (valid1) {
+                            odd_pack |= uint32_t(static_cast<uint8_t>(int8_t(u1))) << (i * 8u);
+                        }
+                    }
+                }
+            }
+
+            // Redistribute 8 decoded trellis steps (16 rows) to MMA B-fragment rows (j=0: 0..7, j=1: 8..15).
+            const uint32_t e0 = __shfl_sync(0xffffffff, even_pack, src0);
+            const uint32_t o0 = __shfl_sync(0xffffffff, odd_pack, src0);
+            const uint32_t e1 = __shfl_sync(0xffffffff, even_pack, src1);
+            const uint32_t o1 = __shfl_sync(0xffffffff, odd_pack, src1);
+            const uint32_t packs[2] = {is_odd ? o0 : e0, is_odd ? o1 : e1};
+
+            auto load_x_scalar = [&](uint32_t mr, uint32_t c) -> float {
+                return (mr < p.M && c < k_end) ? trellis_cuda_load_f32(x, size_t(mr) * size_t(p.K) + c, p.x_dt) : 0.f;
+            };
+
+            if constexpr (DT == 0) {
+                float4 xa, xb;
+                if (vec_k && kc + 4u <= k_end) {
+                    const uint32_t k4_off = kc >> 2u;
+                    const uint32_t k4_stride = p.K >> 2u;
+                    xa = (m_a < p.M) ? reinterpret_cast<const float4*>(x)[size_t(m_a) * size_t(k4_stride) + k4_off] : float4{};
+                    xb = (m_b < p.M) ? reinterpret_cast<const float4*>(x)[size_t(m_b) * size_t(k4_stride) + k4_off] : float4{};
+                } else {
+                    xa = make_float4(load_x_scalar(m_a, kc + 0u), load_x_scalar(m_a, kc + 1u),
+                                     load_x_scalar(m_a, kc + 2u), load_x_scalar(m_a, kc + 3u));
+                    xb = make_float4(load_x_scalar(m_b, kc + 0u), load_x_scalar(m_b, kc + 1u),
+                                     load_x_scalar(m_b, kc + 2u), load_x_scalar(m_b, kc + 3u));
+                }
+                Tf32Pair first, second;
+                first.split(make_float2(xa.x, xa.y), make_float2(xb.x, xb.y));
+                second.split(make_float2(xa.z, xa.w), make_float2(xb.z, xb.w));
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t v = packs[j] ^ 0x80808080u;
+                    const uint32_t lo = __byte_perm(v, 0x64646464u, 0x4140);
+                    const uint32_t hi = __byte_perm(v, 0x64646464u, 0x4342);
+                    const uint32_t w0h = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&lo), h_off));
+                    const uint32_t w1h = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&hi), h_off));
+                    first.accumulate(dot[j], corr[j], expand_int_pair(w0h));
+                    second.accumulate(dot[j], corr[j], expand_int_pair(w1h));
+                }
+            } else {
+                uint2 a_f, b_f;
+                if (vec_k && kc + 4u <= k_end) {
+                    const uint32_t k4_off = kc >> 2u;
+                    const uint32_t k4_stride = p.K >> 2u;
+                    a_f = (m_a < p.M) ? reinterpret_cast<const uint2*>(x)[size_t(m_a) * size_t(k4_stride) + k4_off] : uint2{};
+                    b_f = (m_b < p.M) ? reinterpret_cast<const uint2*>(x)[size_t(m_b) * size_t(k4_stride) + k4_off] : uint2{};
+                } else if constexpr (DT == 1) {
+                    a_f.x = half_bits(__floats2half2_rn(load_x_scalar(m_a, kc + 0u), load_x_scalar(m_a, kc + 1u)));
+                    a_f.y = half_bits(__floats2half2_rn(load_x_scalar(m_a, kc + 2u), load_x_scalar(m_a, kc + 3u)));
+                    b_f.x = half_bits(__floats2half2_rn(load_x_scalar(m_b, kc + 0u), load_x_scalar(m_b, kc + 1u)));
+                    b_f.y = half_bits(__floats2half2_rn(load_x_scalar(m_b, kc + 2u), load_x_scalar(m_b, kc + 3u)));
+                } else {
+                    a_f.x = uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 0u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 1u))) << 16);
+                    a_f.y = uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 2u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_a, kc + 3u))) << 16);
+                    b_f.x = uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 0u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 1u))) << 16);
+                    b_f.y = uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 2u))) | (uint32_t(f32_to_bf16_d(load_x_scalar(m_b, kc + 3u))) << 16);
+                }
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t v = packs[j] ^ 0x80808080u;
+                    const uint32_t lo = __byte_perm(v, 0x64646464u, 0x4140);
+                    const uint32_t hi = __byte_perm(v, 0x64646464u, 0x4342);
+                    uint2 w_f;
+                    w_f.x = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&lo), h_off));
+                    w_f.y = half_bits(__hsub2(*reinterpret_cast<const __half2*>(&hi), h_off));
+                    if constexpr (DT == 2) w_f = make_uint2(int_pair_bf16(w_f.x), int_pair_bf16(w_f.y));
+                    mma_16x8x16<DT == 2>(dot[j], a_f, b_f, w_f);
+                }
+            }
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float sc = kiri::trellis::load_scale(
+                scales, int(p.s_dt), p.has_scale_row ? scale_row : nullptr,
+                int(p.sr_dt), int(source[j]), int(g), int(p.n_groups)
+            ) * kiri::trellis::kIh4Scale;
+            const float s0 = __shfl_sync(0xffffffff, sc, col * 8u);
+            const float s1 = __shfl_sync(0xffffffff, sc, col * 8u + 4u);
+            result[j].x = fmaf(dot[j].x + corr[j].x, s0, result[j].x);
+            result[j].y = fmaf(dot[j].y + corr[j].y, s1, result[j].y);
+            result[j].z = fmaf(dot[j].z + corr[j].z, s0, result[j].z);
+            result[j].w = fmaf(dot[j].w + corr[j].w, s1, result[j].w);
+        }
+    }
+
+    // Single CTA-wide split-K reduction across the 4 warps.
+    __shared__ float4 partial[3][2][32];
+    if (warp != 0u) {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) partial[warp - 1u][j][lane] = result[j];
+    }
+    __syncthreads();
+    if (warp != 0u) return;
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        #pragma unroll
+        for (int w = 0; w < 3; ++w) {
+            result[j].x += partial[w][j][lane].x;
+            result[j].y += partial[w][j][lane].y;
+            result[j].z += partial[w][j][lane].z;
+            result[j].w += partial[w][j][lane].w;
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const uint32_t c0 = n0 + uint32_t(j * 8) + col * 2u;
+        const uint32_t c1 = c0 + 1u;
+        const float vals[4] = {result[j].x, result[j].y, result[j].z, result[j].w};
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint32_t gm = (e < 2) ? m_a : m_b;
+            const uint32_t gn = (e & 1) ? c1 : c0;
+            if (gm < p.M && gn < p.N) {
+                const size_t oidx = size_t(gm) * size_t(p.N) + gn;
+                float v = vals[e] + (p.has_bias ? trellis_cuda_load_f32(bias, gn, p.b_dt) : 0.f);
+                if (p.fused_act != 0u) v = apply_act_d(v, p.fused_act);
+                if (p.fused_res) v += p.res_alpha * trellis_cuda_load_f32(res, oidx, p.res_dt);
+                trellis_cuda_store_f32(out, oidx, p.out_dt, v);
+            }
+        }
+    }
+#endif
+}
+
 inline uint32_t pow2_shift(uint32_t g) noexcept {
     if (g < 8u || (g & (g - 1u)) != 0u) return 0u;
     uint32_t s = 0u;
@@ -2539,10 +2756,25 @@ private:
                 uint8_t* y = d_ptr(sess, op.out_tensor_idx);
                 uint8_t* res = op.fused_residual ? d_ptr(sess, op.in_tensor_idx[1]) : d_dummy_;
                 const uint32_t sub_per_tile = (p.tile_n + 63u) / 64u;
+                const bool use_mma = (p.M >= 16u) && (p.codebook_mode == 1u) &&
+                                     ((p.tile_n & 15u) == 0u) && ((p.group_size & 15u) == 0u) && (p.group_size >= 16u) &&
+                                     ((p.x_dt == 0u && tf32_) || (p.x_dt == 1u && mma_) || (p.x_dt == 2u && tf32_));
                 if (p.M <= 4u) {
                     kiri_cuda_trellis_gemv_kpar<<<dim3(n_tiles * sub_per_tile, p.M), dim3(32, 16), 0, stream_>>>(
                         x, b.w[0], b.w[1], b.w_scale_row, b.w[7], nullptr, y, res, p
                     );
+                } else if (use_mma) {
+                    dim3 grid((p.N + 15u) / 16u, (p.M + 15u) / 16u, 1u);
+                    if (p.x_dt == 1u) {
+                        kiri_cuda_trellis_gemm_mma<1><<<grid, 128, 0, stream_>>>(
+                            x, b.w[0], b.w[1], b.w_scale_row, b.w[7], y, res, p);
+                    } else if (p.x_dt == 2u) {
+                        kiri_cuda_trellis_gemm_mma<2><<<grid, 128, 0, stream_>>>(
+                            x, b.w[0], b.w[1], b.w_scale_row, b.w[7], y, res, p);
+                    } else {
+                        kiri_cuda_trellis_gemm_mma<0><<<grid, 128, 0, stream_>>>(
+                            x, b.w[0], b.w[1], b.w_scale_row, b.w[7], y, res, p);
+                    }
                 } else {
                     kiri_cuda_trellis_gemm_kpar<<<dim3(n_tiles * sub_per_tile, (p.M + 7u) / 8u), dim3(32, 4), 0, stream_>>>(
                         x, b.w[0], b.w[1], b.w_scale_row, b.w[7], nullptr, y, res, p
