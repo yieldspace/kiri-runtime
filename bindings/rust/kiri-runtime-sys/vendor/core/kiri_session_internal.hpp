@@ -16,6 +16,8 @@
 
 #if defined(_WIN32)
 #include <malloc.h>
+#elif defined(__linux__) && !defined(__wasm__)
+#include <sys/mman.h>
 #endif
 
 namespace kiri {
@@ -59,6 +61,41 @@ inline void free_aligned64(void* ptr) {
 #else
     std::free(ptr);
 #endif
+}
+
+// Allocate large (>= 2 MiB) zero-initialized buffers with THP hint on Linux.
+// Sets mapped_bytes_out > 0 when backed by mmap (must be freed with free_large_aligned).
+inline void* alloc_large_aligned(size_t bytes, size_t& mapped_bytes_out) {
+    mapped_bytes_out = 0;
+#if defined(__linux__) && !defined(__wasm__)
+    constexpr size_t kHugePage = 2u << 20;
+    if (bytes >= kHugePage && bytes <= max_buffer_bytes() - kHugePage) {
+        const size_t sz = align_up(bytes, kHugePage);
+        void* ptr = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (ptr != MAP_FAILED) {
+#ifdef MADV_HUGEPAGE
+            (void)::madvise(ptr, sz, MADV_HUGEPAGE);
+#endif
+            mapped_bytes_out = sz;
+            return ptr;
+        }
+    }
+#endif
+    return alloc_aligned64(bytes);
+}
+
+inline void free_large_aligned(void* ptr, size_t mapped_bytes) {
+    if (!ptr) return;
+#if defined(__linux__) && !defined(__wasm__)
+    if (mapped_bytes > 0) {
+        ::munmap(ptr, mapped_bytes);
+        return;
+    }
+#else
+    (void)mapped_bytes;
+#endif
+    free_aligned64(ptr);
 }
 
 enum class ActKind : uint8_t { None = 0, Silu = 1, Gelu = 2, GeluTanh = 3, Relu = 4 };
@@ -255,6 +292,7 @@ struct KvCacheSlot {
     kiri::Str name;
     uint8_t* data = nullptr;
     size_t capacity_bytes = 0;
+    size_t mmap_bytes = 0;
     KiriDType dtype = KIRI_DTYPE_F32;
     int axis = 2;
     int64_t max_len = 0;
@@ -279,25 +317,26 @@ struct KvCacheSlot {
 
     KvCacheSlot() = default;
     ~KvCacheSlot() {
-        if (!owned_by_backend) free_aligned64(data);
+        if (!owned_by_backend) free_large_aligned(data, mmap_bytes);
     }
     KvCacheSlot(const KvCacheSlot&) = delete;
     KvCacheSlot& operator=(const KvCacheSlot&) = delete;
     KvCacheSlot(KvCacheSlot&& o) noexcept
         : name(kiri::move_val(o.name)), data(o.data), capacity_bytes(o.capacity_bytes),
+          mmap_bytes(o.mmap_bytes),
           dtype(o.dtype), axis(o.axis), max_len(o.max_len), cur_len(o.cur_len),
           ring(o.ring), owned_by_backend(o.owned_by_backend), layout(o.layout) {
-        o.data = nullptr; o.capacity_bytes = 0; o.cur_len = 0; o.owned_by_backend = false;
+        o.data = nullptr; o.capacity_bytes = 0; o.mmap_bytes = 0; o.cur_len = 0; o.owned_by_backend = false;
     }
     KvCacheSlot& operator=(KvCacheSlot&& o) noexcept {
         if (this != &o) {
-            if (!owned_by_backend) free_aligned64(data);
+            if (!owned_by_backend) free_large_aligned(data, mmap_bytes);
             name = kiri::move_val(o.name);
-            data = o.data; capacity_bytes = o.capacity_bytes;
+            data = o.data; capacity_bytes = o.capacity_bytes; mmap_bytes = o.mmap_bytes;
             dtype = o.dtype; axis = o.axis;
             max_len = o.max_len; cur_len = o.cur_len; ring = o.ring;
             owned_by_backend = o.owned_by_backend; layout = o.layout;
-            o.data = nullptr; o.capacity_bytes = 0; o.cur_len = 0; o.owned_by_backend = false;
+            o.data = nullptr; o.capacity_bytes = 0; o.mmap_bytes = 0; o.cur_len = 0; o.owned_by_backend = false;
         }
         return *this;
     }
@@ -461,6 +500,42 @@ struct CompiledOp {
 
     // LICM slot index (-1 if none)
     int licm_idx = -1;
+    // Algebraic conv acceleration handles (-1 if none)
+    int spectral_idx = -1;
+    int winograd_ct_idx = -1;
+};
+
+struct SpectralConv1dWeight {
+    int groups = 0;
+    int ci_g = 0;
+    int co_g = 0;
+    float* w_re = nullptr;  // [groups, 17, co_g, ci_g], pre-scaled by 1/16
+    float* w_im = nullptr;  // [groups, 15, co_g, ci_g], pre-scaled by 1/16 (bins 1..15)
+};
+
+struct WinogradCt1dWeight {
+    int groups = 0;
+    int ci_g = 0;
+    int co_g = 0;
+    int stride = 0;
+    float* u = nullptr;     // [groups, 4, co_g * stride, ci_g]
+};
+
+struct TemporalChunkPlan {
+    size_t start_op = 0;
+    size_t end_op = 0;      // inclusive
+    size_t in_tensor_idx = 0;
+    size_t out_tensor_idx = 0;
+    int halo_l = 0;
+    int halo_r = 0;
+    int chunk_L = 0;
+    int max_W = 0;
+    int B = 0;
+    int C_in = 0;
+    int C_out = 0;
+    uint8_t* in_buf = nullptr;
+    uint8_t* out_buf = nullptr;
+    kiri::Vec<size_t> internal_tensors;
 };
 
 struct FusionStats {
@@ -496,6 +571,7 @@ struct KiriSession {
 
     uint8_t* arena = nullptr;
     size_t   arena_bytes = 0;
+    size_t   arena_mmap_bytes = 0;
 
     float*   scratch = nullptr;
     size_t   scratch_bytes = 0;
@@ -513,6 +589,10 @@ struct KiriSession {
     kiri::Vec<kiri::LicmSlot>   licm_slots;
     kiri::Vec<kiri::RopeTable>  rope_tables;
     kiri::Vec<kiri::FftPlan>    fft_plans;
+    kiri::Vec<kiri::SpectralConv1dWeight> spectral_conv_weights;
+    kiri::Vec<kiri::WinogradCt1dWeight>   winograd_ct_weights;
+    kiri::Vec<kiri::TemporalChunkPlan>    temporal_chunks;
+    kiri::Vec<int> op_to_chunk_plan;
     kiri::Vec<kiri::KvCacheSlot> kv_cache_slots;
     kiri::Vec<int> kv_by_tensor;
 
@@ -542,7 +622,18 @@ struct KiriSession {
         delete backend;
         backend = nullptr;
         if (!arena_owned_by_backend) {
-            kiri::free_aligned64(arena);
+            kiri::free_large_aligned(arena, arena_mmap_bytes);
+        }
+        for (auto& sw : spectral_conv_weights) {
+            kiri::free_aligned64(sw.w_re);
+            kiri::free_aligned64(sw.w_im);
+        }
+        for (auto& ww : winograd_ct_weights) {
+            kiri::free_aligned64(ww.u);
+        }
+        for (auto& tc : temporal_chunks) {
+            kiri::free_aligned64(tc.in_buf);
+            kiri::free_aligned64(tc.out_buf);
         }
         kiri::free_aligned64(scratch);
         kiri_cpu::free_scratch(kernel_scratch);

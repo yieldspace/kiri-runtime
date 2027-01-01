@@ -3,6 +3,7 @@
  */
 
 #include "kiri_runtime.h"
+#include "kiri_common.hpp"
 #include "kiri_graph_ir.hpp"
 #include "kiri_safetensors.hpp"
 
@@ -2775,6 +2776,342 @@ static void test_cuda_gpu_backend_parity() {
     std::printf("  PASS Test L!\n");
 }
 
+static void test_cpu_algebraic_conv_snake_chunk_and_sme() {
+    std::printf("[Test M] CPU spectral Conv1d(K=7), Winograd F(3,2) ConvTranspose1d, SIMD Snake1d, temporal chunking & ARM SME...\n");
+    const uint32_t feats = kiri_cpu_features();
+    std::printf("  CPU features mask = 0x%x (SME=%d DOTPROD=%d NEON=%d)\n",
+                feats,
+                (feats & KIRI_CPU_ARM_SME) ? 1 : 0,
+                (feats & KIRI_CPU_ARM_DOTPROD) ? 1 : 0,
+                (feats & KIRI_CPU_NEON) ? 1 : 0);
+
+    // M.1: SIMD Snake1d including |x| > 4096 fallback values
+    {
+        const int64_t n = 1029;
+        std::vector<float> x(static_cast<size_t>(n)), y(static_cast<size_t>(n)), ref(static_cast<size_t>(n));
+        const float alpha = 1.7f;
+        const float inv_alpha = 1.0f / (alpha + 1e-9f);
+        for (int64_t i = 0; i < n; ++i) {
+            float v = (static_cast<float>((i * 73) % 1000) - 500.0f) * 0.02f;
+            if (i == 17) v = 6000.5f;
+            if (i == 18) v = -7500.25f;
+            if (i == 19) v = 0.0f;
+            x[static_cast<size_t>(i)] = v;
+            const float s = static_cast<float>(std::sin(static_cast<double>(alpha * v)));
+            ref[static_cast<size_t>(i)] = v + (s * s) * inv_alpha;
+        }
+        kiri_cpu::snake1d_f32(x.data(), y.data(), n, alpha, inv_alpha);
+        const float diff = max_abs_diff(y.data(), ref.data(), static_cast<size_t>(n));
+        std::printf("  [M.1] Snake1d max_abs_diff = %.3e\n", diff);
+        CHECK(diff < 1e-5f, "M.1 Snake1d SIMD mismatch");
+    }
+
+    // M.2: 32-pt Spectral Conv1d (K_w = 7, dil = 1, 3, 9, non-zero bias)
+    {
+        const int B = 1, Ci = 32, Co = 32, L = 512, Kw = 7;
+        std::vector<float> x(static_cast<size_t>(B * Ci * L));
+        std::vector<float> w(static_cast<size_t>(Co * Ci * Kw));
+        std::vector<float> bias(static_cast<size_t>(Co));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.5f;
+        for (size_t i = 0; i < w.size(); ++i) w[i] = std::cos(static_cast<float>(i) * 0.073f) * 0.1f;
+        for (size_t i = 0; i < bias.size(); ++i) bias[i] = (static_cast<float>(i) - 16.0f) * 0.02f;
+
+        const int dils[3] = {1, 3, 9};
+        for (int di = 0; di < 3; ++di) {
+            const int dil = dils[di];
+            const int pad = 3 * dil;
+            auto st = serialize_safetensors({
+                make_st_entry("w", "F32", {Co, Ci, Kw}, w),
+                make_st_entry("b", "F32", {Co}, bias),
+            });
+            std::ostringstream oss;
+            oss << R"({"format":"kiri_graph_ir","version":1,"name":"spec_k7","inputs":[0],"outputs":[1],"tensors":[)"
+                << R"({"id":0,"name":"x","dtype":"f32","shape":[1,)" << Ci << "," << L << "]},"
+                << R"({"id":1,"name":"y","dtype":"f32","shape":[1,)" << Co << "," << L << "]}],"
+                << R"("ops":[{"op":"conv1d","inputs":[0],"outputs":[1],"weights":{"weight":"w","bias":"b"},)"
+                << R"("attrs":{"stride":1,"padding":)" << pad << R"(,"dilation":)" << dil << R"(,"groups":1}}]})";
+            const std::string ir = oss.str();
+            KiriSessionOptions o_cpu{};
+            kiri_session_options_default(&o_cpu);
+            o_cpu.backend = KIRI_BACKEND_CPU;
+            KiriSession* s = v2_load_mem(reinterpret_cast<const uint8_t*>(ir.c_str()), ir.size(), st.data(), st.size(), 1, &o_cpu);
+            CHECK(s != nullptr, "M.2 spectral conv1d load failed");
+            int64_t sh[3] = {1, Ci, L};
+            CHECK(v2_set_f32(s, "x", x.data(), sh, 3) == KIRI_OK, "M.2 set x");
+            g_tracked_alloc_count = 0;
+            g_track_allocs = true;
+            int rc = kiri_session_run(s);
+            g_track_allocs = false;
+            CHECK(rc == KIRI_OK && v2_allocs_ok(s, g_tracked_alloc_count), "M.2 run failed or allocated");
+            const float* y = nullptr;
+            CHECK(v2_get_f32(s, "y", &y, nullptr, nullptr) == KIRI_OK, "M.2 get y");
+
+            std::vector<float> ref(static_cast<size_t>(Co * L));
+            for (int co = 0; co < Co; ++co) {
+                for (int lo = 0; lo < L; ++lo) {
+                    double acc = bias[static_cast<size_t>(co)];
+                    for (int ci = 0; ci < Ci; ++ci) {
+                        for (int kw = 0; kw < Kw; ++kw) {
+                            const int li = lo - pad + kw * dil;
+                            if (li >= 0 && li < L) {
+                                acc += static_cast<double>(x[static_cast<size_t>(ci * L + li)]) *
+                                       static_cast<double>(w[static_cast<size_t>((co * Ci + ci) * Kw + kw)]);
+                            }
+                        }
+                    }
+                    ref[static_cast<size_t>(co * L + lo)] = static_cast<float>(acc);
+                }
+            }
+            const float diff = max_abs_diff(y, ref.data(), ref.size());
+            std::printf("  [M.2] Spectral Conv1d(K=7, dil=%d) max_abs_diff = %.3e\n", dil, diff);
+            CHECK(diff < 1e-4f, "M.2 spectral conv1d mismatch");
+            kiri_session_free(s);
+        }
+    }
+
+    // M.3: Winograd F(3,2) ConvTranspose1d (K=2s) + polyphase BLAS ConvTranspose1d (K=3, s=2)
+    {
+        struct Case { int Ci, Co, L_in, K, stride, pad, out_pad; const char* label; };
+        const Case cases[3] = {
+            {16, 16, 40,  4, 2, 1, 0, "Winograd s=2"},
+            {16, 16, 20, 16, 8, 4, 0, "Winograd s=8"},
+            {16, 16, 31,  3, 2, 1, 1, "Polyphase K=3 s=2"},
+        };
+        for (int ci_case = 0; ci_case < 3; ++ci_case) {
+            const Case& c = cases[ci_case];
+            const int L_out = (c.L_in - 1) * c.stride - 2 * c.pad + c.K + c.out_pad;
+            std::vector<float> x(static_cast<size_t>(c.Ci * c.L_in));
+            std::vector<float> w(static_cast<size_t>(c.Ci * c.Co * c.K));
+            std::vector<float> bias(static_cast<size_t>(c.Co));
+            for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.11f) * 0.4f;
+            for (size_t i = 0; i < w.size(); ++i) w[i] = std::cos(static_cast<float>(i) * 0.19f) * 0.15f;
+            for (size_t i = 0; i < bias.size(); ++i) bias[i] = (static_cast<float>(i) - 8.0f) * 0.03f;
+
+            auto st = serialize_safetensors({
+                make_st_entry("w", "F32", {c.Ci, c.Co, c.K}, w),
+                make_st_entry("b", "F32", {c.Co}, bias),
+            });
+            std::ostringstream oss;
+            oss << R"({"format":"kiri_graph_ir","version":1,"name":"ct_test","inputs":[0],"outputs":[1],"tensors":[)"
+                << R"({"id":0,"name":"x","dtype":"f32","shape":[1,)" << c.Ci << "," << c.L_in << "]},"
+                << R"({"id":1,"name":"y","dtype":"f32","shape":[1,)" << c.Co << "," << L_out << "]}],"
+                << R"("ops":[{"op":"conv_transpose1d","inputs":[0],"outputs":[1],"weights":{"weight":"w","bias":"b"},)"
+                << R"("attrs":{"stride":)" << c.stride << R"(,"padding":)" << c.pad
+                << R"(,"output_padding":)" << c.out_pad << R"(,"groups":1}}]})";
+            const std::string ir = oss.str();
+            KiriSessionOptions o_cpu{};
+            kiri_session_options_default(&o_cpu);
+            o_cpu.backend = KIRI_BACKEND_CPU;
+            KiriSession* s = v2_load_mem(reinterpret_cast<const uint8_t*>(ir.c_str()), ir.size(), st.data(), st.size(), 1, &o_cpu);
+            CHECK(s != nullptr, "M.3 conv_transpose1d load failed");
+            int64_t sh[3] = {1, c.Ci, c.L_in};
+            CHECK(v2_set_f32(s, "x", x.data(), sh, 3) == KIRI_OK, "M.3 set x");
+            g_tracked_alloc_count = 0;
+            g_track_allocs = true;
+            int rc = kiri_session_run(s);
+            g_track_allocs = false;
+            CHECK(rc == KIRI_OK && v2_allocs_ok(s, g_tracked_alloc_count), "M.3 run failed or allocated");
+            const float* y = nullptr;
+            CHECK(v2_get_f32(s, "y", &y, nullptr, nullptr) == KIRI_OK, "M.3 get y");
+
+            std::vector<float> ref(static_cast<size_t>(c.Co * L_out), 0.0f);
+            for (int co = 0; co < c.Co; ++co) {
+                for (int lo = 0; lo < L_out; ++lo) ref[static_cast<size_t>(co * L_out + lo)] = bias[static_cast<size_t>(co)];
+                for (int ci = 0; ci < c.Ci; ++ci) {
+                    for (int li = 0; li < c.L_in; ++li) {
+                        const float xv = x[static_cast<size_t>(ci * c.L_in + li)];
+                        for (int kw = 0; kw < c.K; ++kw) {
+                            const int lo = li * c.stride - c.pad + kw;
+                            if (lo >= 0 && lo < L_out) {
+                                ref[static_cast<size_t>(co * L_out + lo)] +=
+                                    xv * w[static_cast<size_t>((ci * c.Co + co) * c.K + kw)];
+                            }
+                        }
+                    }
+                }
+            }
+            const float diff = max_abs_diff(y, ref.data(), ref.size());
+            std::printf("  [M.3] ConvTranspose1d (%s) max_abs_diff = %.3e\n", c.label, diff);
+            CHECK(diff < 1e-4f, "M.3 conv_transpose1d mismatch");
+            kiri_session_free(s);
+        }
+    }
+
+    // M.4: Temporal Chunked Execution + Arena Shrinkage (> 2 MiB per tensor)
+    {
+        const int C = 64, L = 16384;
+        std::vector<float> a1(static_cast<size_t>(C), 1.3f);
+        std::vector<float> a2(static_cast<size_t>(C), 0.9f);
+        std::vector<float> a3(static_cast<size_t>(C), 1.5f);
+        std::vector<float> w7(static_cast<size_t>(C * C * 7));
+        std::vector<float> w1(static_cast<size_t>(C * C));
+        std::vector<float> b(static_cast<size_t>(C), 0.01f);
+        for (size_t i = 0; i < w7.size(); ++i) w7[i] = std::sin(static_cast<float>(i) * 0.031f) * 0.04f;
+        for (size_t i = 0; i < w1.size(); ++i) w1[i] = std::cos(static_cast<float>(i) * 0.047f) * 0.05f;
+        auto st = serialize_safetensors({
+            make_st_entry("a1", "F32", {C}, a1),
+            make_st_entry("a2", "F32", {C}, a2),
+            make_st_entry("a3", "F32", {C}, a3),
+            make_st_entry("w7a", "F32", {C, C, 7}, w7),
+            make_st_entry("w1a", "F32", {C, C, 1}, w1),
+            make_st_entry("w7b", "F32", {C, C, 7}, w7),
+            make_st_entry("b", "F32", {C}, b),
+        });
+        std::ostringstream oss;
+        oss << R"({"format":"kiri_graph_ir","version":1,"name":"temporal_chunk","inputs":[0],"outputs":[8],"tensors":[)"
+            << R"({"id":0,"name":"x","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":1,"name":"t1","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":2,"name":"t2","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":3,"name":"t3","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":4,"name":"t4","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":5,"name":"t5","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":6,"name":"t6","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":7,"name":"t7","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
+            << R"({"id":8,"name":"y","dtype":"f32","shape":[1,)" << C << "," << L << "]}],"
+            << R"("ops":[)"
+            << R"({"op":"snake1d","inputs":[0],"outputs":[1],"weights":{"alpha":"a1"}},)"
+            << R"({"op":"conv1d","inputs":[1],"outputs":[2],"weights":{"weight":"w7a","bias":"b"},"attrs":{"stride":1,"padding":3,"dilation":1,"groups":1}},)"
+            << R"({"op":"snake1d","inputs":[2],"outputs":[3],"weights":{"alpha":"a2"}},)"
+            << R"({"op":"conv1d","inputs":[3],"outputs":[4],"weights":{"weight":"w1a","bias":"b"},"attrs":{"stride":1,"padding":0,"dilation":1,"groups":1}},)"
+            << R"({"op":"add","inputs":[0,4],"outputs":[5],"weights":{}},)"
+            << R"({"op":"snake1d","inputs":[5],"outputs":[6],"weights":{"alpha":"a3"}},)"
+            << R"({"op":"conv1d","inputs":[6],"outputs":[7],"weights":{"weight":"w7b","bias":"b"},"attrs":{"stride":1,"padding":9,"dilation":3,"groups":1}},)"
+            << R"({"op":"tanh","inputs":[7],"outputs":[8],"weights":{}}]})";
+        const std::string ir = oss.str();
+
+        KiriSessionOptions o_off{}, o_on{};
+        kiri_session_options_default(&o_off); o_off.backend = KIRI_BACKEND_CPU; o_off.enable_fusion = 0;
+        kiri_session_options_default(&o_on);  o_on.backend = KIRI_BACKEND_CPU;  o_on.enable_fusion = 1;
+        KiriSession* s_off = v2_load_mem(reinterpret_cast<const uint8_t*>(ir.c_str()), ir.size(), st.data(), st.size(), 1, &o_off);
+        KiriSession* s_on  = v2_load_mem(reinterpret_cast<const uint8_t*>(ir.c_str()), ir.size(), st.data(), st.size(), 1, &o_on);
+        CHECK(s_off != nullptr && s_on != nullptr, "M.4 load failed");
+
+        KiriSessionStats st_off{}, st_on{};
+        CHECK(kiri_session_stats(s_off, &st_off) == KIRI_OK && kiri_session_stats(s_on, &st_on) == KIRI_OK, "M.4 stats");
+        std::printf("  [M.4] Arena bytes: unchunked=%.2f MB -> chunked=%.2f MB\n",
+                    st_off.arena_bytes / 1e6, st_on.arena_bytes / 1e6);
+        CHECK(st_on.arena_bytes < st_off.arena_bytes, "M.4 expected smaller arena with temporal chunking");
+
+        std::vector<float> x(static_cast<size_t>(C * L));
+        for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(static_cast<float>(i) * 0.007f) * 0.8f;
+        int64_t sh[3] = {1, C, L};
+        CHECK(v2_set_f32(s_off, "x", x.data(), sh, 3) == KIRI_OK && v2_set_f32(s_on, "x", x.data(), sh, 3) == KIRI_OK, "M.4 set x");
+        CHECK(kiri_session_run(s_off) == KIRI_OK, "M.4 run off");
+        g_tracked_alloc_count = 0;
+        g_track_allocs = true;
+        int rc = kiri_session_run(s_on);
+        g_track_allocs = false;
+        CHECK(rc == KIRI_OK && v2_allocs_ok(s_on, g_tracked_alloc_count), "M.4 run on failed or allocated");
+
+        const float *y0 = nullptr, *y1 = nullptr;
+        CHECK(v2_get_f32(s_off, "y", &y0, nullptr, nullptr) == KIRI_OK &&
+              v2_get_f32(s_on, "y", &y1, nullptr, nullptr) == KIRI_OK, "M.4 get y");
+        const float diff = max_abs_diff(y0, y1, static_cast<size_t>(C * L));
+        std::printf("  [M.4] Temporal chunk vs unchunked max_abs_diff = %.3e\n", diff);
+        if (diff >= 1e-4f) {
+            float m0 = 0.0f, m1 = 0.0f, md = 0.0f;
+            int mc = 0, ml = 0;
+            for (int c = 0; c < C; ++c) {
+                for (int l = 0; l < L; ++l) {
+                    const size_t idx = static_cast<size_t>(c * L + l);
+                    m0 = std::max(m0, std::fabs(y0[idx]));
+                    m1 = std::max(m1, std::fabs(y1[idx]));
+                    const float d = std::fabs(y0[idx] - y1[idx]);
+                    if (d > md) { md = d; mc = c; ml = l; }
+                }
+            }
+            std::printf("    max|off|=%.6f max|on|=%.6f worst@(c=%d,l=%d): off=%.6f on=%.6f\n",
+                        m0, m1, mc, ml, y0[mc * L + ml], y1[mc * L + ml]);
+            int shown = 0;
+            for (int c = 0; c < C && shown < 4; ++c) {
+                for (int l = 0; l < L && shown < 4; ++l) {
+                    const size_t idx = static_cast<size_t>(c * L + l);
+                    if (std::fabs(y0[idx] - y1[idx]) >= 1e-4f) {
+                        std::printf("    mismatch c=%d l=%d: off=%.6f on=%.6f\n", c, l, y0[idx], y1[idx]);
+                        ++shown;
+                    }
+                }
+            }
+        }
+        CHECK(diff < 1e-4f, "M.4 temporal chunking mismatch");
+        kiri_session_free(s_off);
+        kiri_session_free(s_on);
+    }
+
+    // M.5: ARM64 SME try_matmul_f32 (non-multiple-of-16 dims, trans_b false/true, alpha/beta, F32/F16/BF16)
+    if (feats & KIRI_CPU_ARM_SME) {
+        const int M = 37, N = 53, K = 71;
+        std::vector<float> A(static_cast<size_t>(M * K));
+        std::vector<float> B_nn(static_cast<size_t>(K * N));
+        std::vector<float> B_nt(static_cast<size_t>(N * K));
+        std::vector<float> C0(static_cast<size_t>(M * N));
+        for (size_t i = 0; i < A.size(); ++i) A[i] = std::sin(static_cast<float>(i) * 0.09f);
+        for (size_t i = 0; i < B_nn.size(); ++i) B_nn[i] = std::cos(static_cast<float>(i) * 0.07f);
+        for (size_t i = 0; i < B_nt.size(); ++i) B_nt[i] = std::sin(static_cast<float>(i) * 0.05f);
+        for (size_t i = 0; i < C0.size(); ++i) C0[i] = std::cos(static_cast<float>(i) * 0.03f) * 0.25f;
+
+        const float alpha = 1.3f, beta = -0.7f;
+        for (int tb = 0; tb < 2; ++tb) {
+            const bool trans_b = (tb != 0);
+            const float* B = trans_b ? B_nt.data() : B_nn.data();
+            const int ldb = trans_b ? K : N;
+            std::vector<float> C_sme = C0;
+            std::vector<float> C_ref = C0;
+            bool ok = kiri_cpu::try_matmul_f32(trans_b, M, N, K, A.data(), K, B, ldb, KIRI_DT_F32,
+                                               C_sme.data(), N, alpha, beta);
+            if (ok) {
+                for (int m = 0; m < M; ++m) {
+                    for (int n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) {
+                            const float bv = trans_b ? B[static_cast<size_t>(n * K + k)] : B[static_cast<size_t>(k * N + n)];
+                            acc += static_cast<double>(A[static_cast<size_t>(m * K + k)]) * static_cast<double>(bv);
+                        }
+                        C_ref[static_cast<size_t>(m * N + n)] =
+                            static_cast<float>(alpha * acc + beta * static_cast<double>(C0[static_cast<size_t>(m * N + n)]));
+                    }
+                }
+                const float diff = max_abs_diff(C_sme.data(), C_ref.data(), C_ref.size());
+                std::printf("  [M.5] SME F32 trans_b=%d max_abs_diff = %.3e\n", tb, diff);
+                CHECK(diff < 1e-4f, "M.5 SME F32 mismatch");
+            } else {
+                std::printf("  [M.5] SME F32 trans_b=%d deferred to CBLAS (expected on Accelerate/OpenBLAS)\n", tb);
+            }
+
+            // BF16 weights check
+            std::vector<uint16_t> B_bf16(static_cast<size_t>(trans_b ? N * K : K * N));
+            std::vector<float> B_bf16_f(B_bf16.size());
+            for (size_t i = 0; i < B_bf16.size(); ++i) {
+                uint32_t u = 0;
+                std::memcpy(&u, &B[i], 4);
+                B_bf16[i] = static_cast<uint16_t>(u >> 16);
+                uint32_t u2 = static_cast<uint32_t>(B_bf16[i]) << 16;
+                std::memcpy(&B_bf16_f[i], &u2, 4);
+            }
+            C_sme = C0;
+            ok = kiri_cpu::try_matmul_f32(trans_b, M, N, K, A.data(), K, B_bf16.data(), ldb, KIRI_DT_BF16,
+                                          C_sme.data(), N, alpha, beta);
+            CHECK(ok, "M.5 SME BF16 returned false");
+            for (int m = 0; m < M; ++m) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < K; ++k) {
+                        const float bv = trans_b ? B_bf16_f[static_cast<size_t>(n * K + k)] : B_bf16_f[static_cast<size_t>(k * N + n)];
+                        acc += static_cast<double>(A[static_cast<size_t>(m * K + k)]) * static_cast<double>(bv);
+                    }
+                    C_ref[static_cast<size_t>(m * N + n)] =
+                        static_cast<float>(alpha * acc + beta * static_cast<double>(C0[static_cast<size_t>(m * N + n)]));
+                }
+            }
+            const float diff_bf = max_abs_diff(C_sme.data(), C_ref.data(), C_ref.size());
+            std::printf("  [M.5] SME BF16 trans_b=%d max_abs_diff = %.3e\n", tb, diff_bf);
+            CHECK(diff_bf < 1e-4f, "M.5 SME BF16 mismatch");
+        }
+    }
+
+    std::printf("  PASS Test M!\n");
+}
+
 int main() {
     test_direct_c_abi_kernels();
     test_safetensors_loader();
@@ -2787,6 +3124,7 @@ int main() {
     test_v2_hal_fusion_blas3_and_generate();
     test_metal_gpu_backend_parity();
     test_cuda_gpu_backend_parity();
+    test_cpu_algebraic_conv_snake_chunk_and_sme();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

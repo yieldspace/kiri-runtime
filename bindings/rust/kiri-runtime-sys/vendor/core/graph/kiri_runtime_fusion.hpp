@@ -89,11 +89,19 @@ inline size_t uf_find(Vec<size_t>& parent, size_t x) noexcept {
     return r;
 }
 
+struct PinnedRange {
+    size_t tid = 0;
+    int64_t birth = -1;
+    int64_t death = 0;
+};
+
 template <typename SessionT>
 inline bool replan_arena_for_compiled_ops(
     SessionT& sess,
     Vec<size_t>& alias_parent,
-    Str& err
+    Str& err,
+    const Vec<PinnedRange>* extra_pinned = nullptr,
+    const Vec<size_t>* size_override = nullptr
 ) {
     GraphIR& g = sess.graph;
     const size_t nt = g.tensors.size();
@@ -159,6 +167,21 @@ inline bool replan_arena_for_compiled_ops(
         }
     }
 
+    // Extra tensors pinned across multi-chunk execution intervals so chunks never clobber inputs/outputs.
+    if (extra_pinned) {
+        for (const auto& pr : *extra_pinned) {
+            if (pr.tid < nt) {
+                const size_t r = uf_find(alias_parent, pr.tid);
+                if (pr.birth < birth[r]) birth[r] = pr.birth;
+                if (pr.death > death[r]) death[r] = pr.death;
+            }
+        }
+    }
+
+    auto eff_bytes = [&](size_t t) -> size_t {
+        return (size_override && t < size_override->size()) ? (*size_override)[t] : g.tensors[t].bytes;
+    };
+
     // Collect only live canonical roots
     Vec<size_t> order;
     order.reserve(nt);
@@ -169,7 +192,7 @@ inline bool replan_arena_for_compiled_ops(
             g.tensors[r].arena_offset = 0;
             continue;
         }
-        if (align_up(g.tensors[r].bytes) == 0) {
+        if (align_up(eff_bytes(r)) == 0) {
             g.tensors[r].arena_offset = 0;
             continue;
         }
@@ -177,8 +200,8 @@ inline bool replan_arena_for_compiled_ops(
     }
 
     sort_range(order.begin(), order.end(), [&](size_t a, size_t b) {
-        size_t sa = align_up(g.tensors[a].bytes);
-        size_t sb = align_up(g.tensors[b].bytes);
+        size_t sa = align_up(eff_bytes(a));
+        size_t sb = align_up(eff_bytes(b));
         if (sa != sb) return sa > sb;
         if (birth[a] != birth[b]) return birth[a] < birth[b];
         return g.tensors[a].id < g.tensors[b].id;
@@ -192,7 +215,7 @@ inline bool replan_arena_for_compiled_ops(
     Set<int64_t> unique_offsets;
 
     for (size_t idx : order) {
-        const size_t sz = align_up(g.tensors[idx].bytes);
+        const size_t sz = align_up(eff_bytes(idx));
         const int64_t b_i = birth[idx];
         const int64_t d_i = death[idx];
 
@@ -200,7 +223,7 @@ inline bool replan_arena_for_compiled_ops(
         placed.overlaps(b_i, d_i + 1, [&](size_t i) {
             const auto& t = g.tensors[i];
             const size_t start = static_cast<size_t>(t.arena_offset);
-            conflicts.emplace_back(start, start + align_up(t.bytes));
+            conflicts.emplace_back(start, start + align_up(eff_bytes(i)));
             return false;
         });
         sort_range(conflicts.begin(), conflicts.end());

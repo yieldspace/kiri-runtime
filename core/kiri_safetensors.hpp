@@ -112,6 +112,11 @@ public:
             err = Str("mmap failed on '") + path + "': " + std::strerror(errno);
             return false;
         }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (fsize >= (2u << 20)) {
+            (void)::madvise(mapped, fsize, MADV_HUGEPAGE);
+        }
+#endif
         mmap_ptr_ = mapped;
         mmap_size_ = fsize;
         base_ptr_ = static_cast<const uint8_t*>(mapped);

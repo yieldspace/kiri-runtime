@@ -1451,16 +1451,535 @@ inline int padded_index(int idx, int length, PadMode mode) {
 
 #if KIRI_EXEC_CBLAS
 // Share each input window across output channels. Bound the im2col panel to
-// 64 KiB and keep the full reduction in one GEMM, even for long sequences.
+// 512 KiB and keep the full reduction in one GEMM, even for long sequences.
 int conv1d_panel_width(const CompiledOp& op) {
     if (op.K_w <= 1 || op.C_out / op.groups < 8 || op.L_out < 4 ||
         op.pad_mode != PadMode::Zero || op.in_dtypes[0] != KIRI_DTYPE_F32 ||
         op.out_dtype != KIRI_DTYPE_F32 || op.w0->dtype != KIRI_DTYPE_F32 ||
         (op.w1 && op.w1->dtype != KIRI_DTYPE_F32)) return 0;
-    constexpr int capacity = 64 * 1024 / sizeof(float);
+    constexpr int capacity = 512 * 1024 / sizeof(float);
     const int64_t depth = int64_t(op.C_in / op.groups) * op.K_w;
     if (depth < 16 || depth > capacity / 4) return 0;
     return min_val(op.L_out, capacity / int(depth));
+}
+
+// ---------------------------------------------------------------------------
+// 32-point Real DFT Overlap-Save Spectral Conv1d (K_w == 7, stride == 1)
+// Reduces MACs by ~2.9x vs direct conv (26 outputs per 32-pt transform).
+// ---------------------------------------------------------------------------
+static inline void fft16_inplace(float re[16], float im[16], bool inverse) {
+    // Bit-reversal for N = 16
+    static constexpr int kSwaps[6][2] = {{1,8},{2,4},{3,12},{5,10},{7,14},{11,13}};
+    for (int p = 0; p < 6; ++p) {
+        const int a = kSwaps[p][0], b = kSwaps[p][1];
+        float t = re[a]; re[a] = re[b]; re[b] = t;
+        t = im[a]; im[a] = im[b]; im[b] = t;
+    }
+    // Stage 1: len = 2 (twiddle = 1)
+    for (int i = 0; i < 16; i += 2) {
+        const float ur = re[i], ui = im[i], vr = re[i + 1], vi = im[i + 1];
+        re[i] = ur + vr; im[i] = ui + vi;
+        re[i + 1] = ur - vr; im[i + 1] = ui - vi;
+    }
+    const float sgn = inverse ? 1.0f : -1.0f;
+    // Stage 2: len = 4 (twiddle j=0: (1,0), j=1: (0,sgn))
+    for (int i = 0; i < 16; i += 4) {
+        float ur = re[i], ui = im[i], vr = re[i + 2], vi = im[i + 2];
+        re[i] = ur + vr; im[i] = ui + vi;
+        re[i + 2] = ur - vr; im[i + 2] = ui - vi;
+        ur = re[i + 1]; ui = im[i + 1];
+        const float xr = re[i + 3], xi = im[i + 3];
+        vr = -sgn * xi; vi = sgn * xr;
+        re[i + 1] = ur + vr; im[i + 1] = ui + vi;
+        re[i + 3] = ur - vr; im[i + 3] = ui - vi;
+    }
+    // Stage 3: len = 8
+    static constexpr float c8[4] = {1.0f, 0.7071067811865476f, 0.0f, -0.7071067811865476f};
+    static constexpr float s8[4] = {0.0f, 0.7071067811865476f, 1.0f,  0.7071067811865476f};
+    for (int i = 0; i < 16; i += 8) {
+        for (int j = 0; j < 4; ++j) {
+            const float wr = c8[j], wi = sgn * s8[j];
+            const float xr = re[i + j + 4], xi = im[i + j + 4];
+            const float vr = xr * wr - xi * wi, vi = xr * wi + xi * wr;
+            const float ur = re[i + j], ui = im[i + j];
+            re[i + j] = ur + vr; im[i + j] = ui + vi;
+            re[i + j + 4] = ur - vr; im[i + j + 4] = ui - vi;
+        }
+    }
+    // Stage 4: len = 16
+    static constexpr float c16[8] = {
+        1.0f, 0.9238795325112867f, 0.7071067811865476f, 0.3826834323650898f,
+        0.0f, -0.3826834323650898f, -0.7071067811865476f, -0.9238795325112867f
+    };
+    static constexpr float s16[8] = {
+        0.0f, 0.3826834323650898f, 0.7071067811865476f, 0.9238795325112867f,
+        1.0f, 0.9238795325112867f, 0.7071067811865476f, 0.3826834323650898f
+    };
+    for (int j = 0; j < 8; ++j) {
+        const float wr = c16[j], wi = sgn * s16[j];
+        const float xr = re[j + 8], xi = im[j + 8];
+        const float vr = xr * wr - xi * wi, vi = xr * wi + xi * wr;
+        const float ur = re[j], ui = im[j];
+        re[j] = ur + vr; im[j] = ui + vi;
+        re[j + 8] = ur - vr; im[j + 8] = ui - vi;
+    }
+}
+
+// cos/sin(2 * pi * k / 32) for k = 1..15
+static constexpr float kRfft32Cos[15] = {
+    0.9807852804032304f,  0.9238795325112867f,  0.8314696123025452f,  0.7071067811865476f,
+    0.5555702330196023f,  0.3826834323650898f,  0.19509032201612833f, 0.0f,
+   -0.19509032201612833f,-0.3826834323650898f, -0.5555702330196023f, -0.7071067811865476f,
+   -0.8314696123025452f, -0.9238795325112867f, -0.9807852804032304f
+};
+static constexpr float kRfft32Sin[15] = {
+    0.19509032201612825f, 0.3826834323650898f,  0.5555702330196022f,  0.7071067811865476f,
+    0.8314696123025452f,  0.9238795325112867f,  0.9807852804032304f,  1.0f,
+    0.9807852804032304f,  0.9238795325112867f,  0.8314696123025452f,  0.7071067811865476f,
+    0.5555702330196022f,  0.3826834323650898f,  0.19509032201612825f
+};
+
+static inline void rfft32_forward(const float x[32], float re[17], float im[15]) {
+    float zr[16], zi[16];
+    for (int k = 0; k < 16; ++k) {
+        zr[k] = x[2 * k];
+        zi[k] = x[2 * k + 1];
+    }
+    fft16_inplace(zr, zi, false);
+    re[0] = zr[0] + zi[0];
+    re[16] = zr[0] - zi[0];
+    for (int k = 1; k < 16; ++k) {
+        const int m = 16 - k;
+        const float er = 0.5f * (zr[k] + zr[m]);
+        const float ei = 0.5f * (zi[k] - zi[m]);
+        const float or_ = 0.5f * (zi[k] + zi[m]);
+        const float oi = 0.5f * (zr[m] - zr[k]);
+        const float c = kRfft32Cos[k - 1], s = kRfft32Sin[k - 1];
+        re[k] = er + (c * or_ + s * oi);
+        im[k - 1] = ei + (c * oi - s * or_);
+    }
+}
+
+static inline void irfft32_unscaled(const float re[17], const float im[15], float y[32]) {
+    float zr[16], zi[16];
+    zr[0] = 0.5f * (re[0] + re[16]);
+    zi[0] = 0.5f * (re[0] - re[16]);
+    for (int k = 1; k < 16; ++k) {
+        const int m = 16 - k;
+        const float er = 0.5f * (re[k] + re[m]);
+        const float ei = 0.5f * (im[k - 1] - im[m - 1]);
+        const float dr = 0.5f * (re[k] - re[m]);
+        const float di = 0.5f * (im[k - 1] + im[m - 1]);
+        const float c = kRfft32Cos[k - 1], s = kRfft32Sin[k - 1];
+        const float or_ = c * dr - s * di;
+        const float oi = c * di + s * dr;
+        zr[k] = er - oi;
+        zi[k] = ei + or_;
+    }
+    fft16_inplace(zr, zi, true);
+    for (int k = 0; k < 16; ++k) {
+        y[2 * k] = zr[k];
+        y[2 * k + 1] = zi[k];
+    }
+}
+
+static constexpr int kSpecK7OutBlock = 26;
+static constexpr int kSpecK7MaxBatch = 128;
+
+static bool build_spectral_conv1d_k7(const CompiledOp& op, SpectralConv1dWeight& out, Str& err) {
+    const int groups = op.groups;
+    const int ci_g = op.C_in / groups;
+    const int co_g = op.C_out / groups;
+    const size_t mat = static_cast<size_t>(co_g) * static_cast<size_t>(ci_g);
+    if (mat > max_buffer_bytes() / (17u * static_cast<size_t>(groups) * sizeof(float))) {
+        err = "Spectral conv1d weight buffer overflow";
+        return false;
+    }
+    const size_t n_re = static_cast<size_t>(groups) * 17u * mat;
+    const size_t n_im = static_cast<size_t>(groups) * 15u * mat;
+    out.groups = groups;
+    out.ci_g = ci_g;
+    out.co_g = co_g;
+    out.w_re = static_cast<float*>(alloc_aligned64(n_re * sizeof(float)));
+    out.w_im = static_cast<float*>(alloc_aligned64(n_im * sizeof(float)));
+    if (!out.w_re || !out.w_im) {
+        free_aligned64(out.w_re); out.w_re = nullptr;
+        free_aligned64(out.w_im); out.w_im = nullptr;
+        err = "Out of memory allocating spectral conv1d weights";
+        return false;
+    }
+
+    const float* w = reinterpret_cast<const float*>(op.w0->ptr);
+    // Exact double-precision DFT of time-reversed tap kernel h[(-kw) mod 32] = w[kw], scaled by 1/16.
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kInv16 = 1.0 / 16.0;
+    double cos_tab[17][7], sin_tab[17][7];
+    for (int f = 0; f <= 16; ++f) {
+        for (int kw = 0; kw < 7; ++kw) {
+            const int idx = (kw == 0) ? 0 : (32 - kw);
+            const double ang = -2.0 * kPi * f * idx / 32.0;
+            cos_tab[f][kw] = math::cos(ang) * kInv16;
+            sin_tab[f][kw] = math::sin(ang) * kInv16;
+        }
+    }
+    for (int g = 0; g < groups; ++g) {
+        float* gr = out.w_re + static_cast<size_t>(g) * 17u * mat;
+        float* gi = out.w_im + static_cast<size_t>(g) * 15u * mat;
+        for (int co = 0; co < co_g; ++co) {
+            const int co_abs = g * co_g + co;
+            for (int ci = 0; ci < ci_g; ++ci) {
+                const float* wk = w + (static_cast<size_t>(co_abs) * ci_g + ci) * 7u;
+                const size_t pos = static_cast<size_t>(co) * ci_g + ci;
+                for (int f = 0; f <= 16; ++f) {
+                    double sr = 0.0, si = 0.0;
+                    for (int kw = 0; kw < 7; ++kw) {
+                        sr += static_cast<double>(wk[kw]) * cos_tab[f][kw];
+                        si += static_cast<double>(wk[kw]) * sin_tab[f][kw];
+                    }
+                    gr[static_cast<size_t>(f) * mat + pos] = static_cast<float>(sr);
+                    if (f >= 1 && f <= 15) {
+                        gi[static_cast<size_t>(f - 1) * mat + pos] = static_cast<float>(si);
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void conv1d_spectral_k7(const CompiledOp& op, const SpectralConv1dWeight& sw, float* scratch) {
+    const int ci_g = sw.ci_g;
+    const int co_g = sw.co_g;
+    const int groups = sw.groups;
+    const int dil = op.dil_w;
+    const int pad = op.pad_w;
+    const int L_in = op.L_in;
+    const int L_out = op.L_out;
+    const float* x = reinterpret_cast<const float*>(op.in_ptrs[0]);
+    const float* bias = op.w1 ? reinterpret_cast<const float*>(op.w1->ptr) : nullptr;
+    float* y = reinterpret_cast<float*>(op.out_ptr);
+    const size_t mat = static_cast<size_t>(co_g) * static_cast<size_t>(ci_g);
+
+    for (int b = 0; b < op.B; ++b) {
+        for (int g = 0; g < groups; ++g) {
+            const float* xg = x + (static_cast<size_t>(b) * op.C_in + g * ci_g) * L_in;
+            float* yg = y + (static_cast<size_t>(b) * op.C_out + g * co_g) * L_out;
+            const float* w_re_g = sw.w_re + static_cast<size_t>(g) * 17u * mat;
+            const float* w_im_g = sw.w_im + static_cast<size_t>(g) * 15u * mat;
+
+            for (int r = 0; r < dil; ++r) {
+                const int p_in = r - pad;
+                const int rem = ((p_in % dil) + dil) % dil;
+                const int pad_eff = -(p_in - rem) / dil;
+                const int L_in_lane = (L_in > rem) ? (L_in - rem + dil - 1) / dil : 0;
+                const int L_out_lane = (L_out > r) ? (L_out - r + dil - 1) / dil : 0;
+                const int n_blocks = (L_out_lane + kSpecK7OutBlock - 1) / kSpecK7OutBlock;
+
+                for (int b0 = 0; b0 < n_blocks; b0 += kSpecK7MaxBatch) {
+                    const int cur_nb = min_val(kSpecK7MaxBatch, n_blocks - b0);
+                    float* X_re = scratch;
+                    float* X_im = X_re + static_cast<size_t>(17) * ci_g * cur_nb;
+                    float* Y_re = X_im + static_cast<size_t>(15) * ci_g * cur_nb;
+                    float* Y_im = Y_re + static_cast<size_t>(17) * co_g * cur_nb;
+
+                    // 1. Forward 32-pt real DFT of input windows
+                    auto fwd = [&](int c0, int c1) {
+                        float win[32], fre[17], fim[15];
+                        for (int ci = c0; ci < c1; ++ci) {
+                            const float* xrow = xg + static_cast<size_t>(ci) * L_in + rem;
+                            for (int bi = 0; bi < cur_nb; ++bi) {
+                                const int start = (b0 + bi) * kSpecK7OutBlock - pad_eff;
+                                if (start >= 0 && start + 32 <= L_in_lane) {
+                                    if (dil == 1) {
+                                        mem_copy(win, xrow + start, 32 * sizeof(float));
+                                    } else {
+                                        for (int u = 0; u < 32; ++u) win[u] = xrow[(start + u) * dil];
+                                    }
+                                } else {
+                                    for (int u = 0; u < 32; ++u) {
+                                        const int idx = start + u;
+                                        win[u] = (idx >= 0 && idx < L_in_lane) ? xrow[idx * dil] : 0.0f;
+                                    }
+                                }
+                                rfft32_forward(win, fre, fim);
+                                const size_t col = static_cast<size_t>(ci) * cur_nb + bi;
+                                for (int f = 0; f <= 16; ++f) {
+                                    X_re[static_cast<size_t>(f) * ci_g * cur_nb + col] = fre[f];
+                                }
+                                for (int f = 0; f < 15; ++f) {
+                                    X_im[static_cast<size_t>(f) * ci_g * cur_nb + col] = fim[f];
+                                }
+                            }
+                        }
+                    };
+                    if (static_cast<size_t>(ci_g) * cur_nb >= 128 && ci_g >= 4) {
+                        kiri_parallel_for(ci_g, 1, fwd);
+                    } else {
+                        fwd(0, ci_g);
+                    }
+
+                    // 2. Frequency-domain batched BLAS-3 GEMM
+                    const size_t x_plane = static_cast<size_t>(ci_g) * cur_nb;
+                    const size_t y_plane = static_cast<size_t>(co_g) * cur_nb;
+                    sgemm_rowmajor(false, false, co_g, cur_nb, ci_g, 1.0f,
+                                   w_re_g, ci_g, X_re, cur_nb, 0.0f, Y_re, cur_nb);
+                    sgemm_rowmajor(false, false, co_g, cur_nb, ci_g, 1.0f,
+                                   w_re_g + 16u * mat, ci_g, X_re + 16u * x_plane, cur_nb,
+                                   0.0f, Y_re + 16u * y_plane, cur_nb);
+                    for (int f = 1; f <= 15; ++f) {
+                        const float* Wr = w_re_g + static_cast<size_t>(f) * mat;
+                        const float* Wi = w_im_g + static_cast<size_t>(f - 1) * mat;
+                        const float* Xr = X_re + static_cast<size_t>(f) * x_plane;
+                        const float* Xi = X_im + static_cast<size_t>(f - 1) * x_plane;
+                        float* Yr = Y_re + static_cast<size_t>(f) * y_plane;
+                        float* Yi = Y_im + static_cast<size_t>(f - 1) * y_plane;
+                        sgemm_rowmajor(false, false, co_g, cur_nb, ci_g,  1.0f, Wr, ci_g, Xr, cur_nb, 0.0f, Yr, cur_nb);
+                        sgemm_rowmajor(false, false, co_g, cur_nb, ci_g, -1.0f, Wi, ci_g, Xi, cur_nb, 1.0f, Yr, cur_nb);
+                        sgemm_rowmajor(false, false, co_g, cur_nb, ci_g,  1.0f, Wr, ci_g, Xi, cur_nb, 0.0f, Yi, cur_nb);
+                        sgemm_rowmajor(false, false, co_g, cur_nb, ci_g,  1.0f, Wi, ci_g, Xr, cur_nb, 1.0f, Yi, cur_nb);
+                    }
+
+                    // 3. Inverse 32-pt real DFT + bias + scatter valid 26 outputs
+                    auto inv = [&](int c0, int c1) {
+                        float fre[17], fim[15], ywin[32];
+                        for (int co = c0; co < c1; ++co) {
+                            const float bv = bias ? bias[g * co_g + co] : 0.0f;
+                            float* yrow = yg + static_cast<size_t>(co) * L_out + r;
+                            for (int bi = 0; bi < cur_nb; ++bi) {
+                                const size_t col = static_cast<size_t>(co) * cur_nb + bi;
+                                for (int f = 0; f <= 16; ++f) {
+                                    fre[f] = Y_re[static_cast<size_t>(f) * co_g * cur_nb + col];
+                                }
+                                for (int f = 0; f < 15; ++f) {
+                                    fim[f] = Y_im[static_cast<size_t>(f) * co_g * cur_nb + col];
+                                }
+                                irfft32_unscaled(fre, fim, ywin);
+                                const int m_out = (b0 + bi) * kSpecK7OutBlock;
+                                const int valid = min_val(kSpecK7OutBlock, L_out_lane - m_out);
+                                if (dil == 1) {
+                                    float* dst = yrow + m_out;
+                                    for (int j = 0; j < valid; ++j) dst[j] = ywin[j] + bv;
+                                } else {
+                                    for (int j = 0; j < valid; ++j) yrow[(m_out + j) * dil] = ywin[j] + bv;
+                                }
+                            }
+                        }
+                    };
+                    if (static_cast<size_t>(co_g) * cur_nb >= 128 && co_g >= 4) {
+                        kiri_parallel_for(co_g, 1, inv);
+                    } else {
+                        inv(0, co_g);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Winograd / Toom-Cook F(3, 2) ConvTranspose1d (K_w = 2*stride, dil = 1)
+// Reduces 3 output frames from 6 GEMMs to 4 GEMMs (2/3 FLOPs).
+// ---------------------------------------------------------------------------
+static constexpr int kWinogradCtBatch = 64;
+
+static bool build_winograd_ct1d(const CompiledOp& op, WinogradCt1dWeight& out, Str& err) {
+    const int groups = op.groups;
+    const int ci_g = op.C_in / groups;
+    const int co_g = op.C_out / groups;
+    const int s = op.stride_w;
+    const int m_rows = co_g * s;
+    const size_t mat = static_cast<size_t>(m_rows) * static_cast<size_t>(ci_g);
+    if (mat > max_buffer_bytes() / (4u * static_cast<size_t>(groups) * sizeof(float))) {
+        err = "Winograd conv_transpose1d weight buffer overflow";
+        return false;
+    }
+    out.groups = groups;
+    out.ci_g = ci_g;
+    out.co_g = co_g;
+    out.stride = s;
+    out.u = static_cast<float*>(alloc_aligned64(static_cast<size_t>(groups) * 4u * mat * sizeof(float)));
+    if (!out.u) {
+        err = "Out of memory allocating Winograd conv_transpose1d weights";
+        return false;
+    }
+    const float* w = reinterpret_cast<const float*>(op.w0->ptr);
+    for (int g = 0; g < groups; ++g) {
+        float* u0 = out.u + static_cast<size_t>(g) * 4u * mat;
+        float* u1 = u0 + mat;
+        float* u2 = u1 + mat;
+        float* u3 = u2 + mat;
+        for (int ci = 0; ci < ci_g; ++ci) {
+            const int ci_abs = g * ci_g + ci;
+            for (int co = 0; co < co_g; ++co) {
+                const float* wk = w + (static_cast<size_t>(ci_abs) * co_g + co) * static_cast<size_t>(2 * s);
+                for (int r = 0; r < s; ++r) {
+                    const float g0 = wk[r + s];
+                    const float g1 = wk[r];
+                    const size_t idx = static_cast<size_t>(co * s + r) * ci_g + ci;
+                    u0[idx] = g0;
+                    u1[idx] = 0.5f * (g0 + g1);
+                    u2[idx] = 0.5f * (g0 - g1);
+                    u3[idx] = g1;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void conv_transpose1d_winograd(const CompiledOp& op, const WinogradCt1dWeight& ww, float* scratch) {
+    const int groups = ww.groups;
+    const int ci_g = ww.ci_g;
+    const int co_g = ww.co_g;
+    const int s = ww.stride;
+    const int m_rows = co_g * s;
+    const int L_in = op.L_in;
+    const int L_out = op.L_out;
+    const int pad = op.pad_w;
+    const size_t mat = static_cast<size_t>(m_rows) * static_cast<size_t>(ci_g);
+
+    const float* x = reinterpret_cast<const float*>(op.in_ptrs[0]);
+    const float* bias = op.w1 ? reinterpret_cast<const float*>(op.w1->ptr) : nullptr;
+    float* y = reinterpret_cast<float*>(op.out_ptr);
+
+    const int t_min = (pad >= s - 1) ? ((pad - (s - 1)) / s) : 0;
+    const int t_max = min_val(L_in, (L_out - 1 + pad >= 0) ? ((L_out - 1 + pad) / s) : -1);
+    if (t_min > t_max) {
+        if (!bias) {
+            mem_set(y, 0, static_cast<size_t>(op.B) * op.C_out * L_out * sizeof(float));
+        } else {
+            for (int b = 0; b < op.B; ++b) {
+                for (int co = 0; co < op.C_out; ++co) {
+                    float* dst = y + (static_cast<size_t>(b) * op.C_out + co) * L_out;
+                    const float bv = bias[co];
+                    for (int lo = 0; lo < L_out; ++lo) dst[lo] = bv;
+                }
+            }
+        }
+        return;
+    }
+
+    const int t_frames = t_max - t_min + 1;
+    const int n_trip = (t_frames + 2) / 3;
+
+    for (int b = 0; b < op.B; ++b) {
+        for (int g = 0; g < groups; ++g) {
+            const float* xg = x + (static_cast<size_t>(b) * op.C_in + g * ci_g) * L_in;
+            float* yg = y + (static_cast<size_t>(b) * op.C_out + g * co_g) * L_out;
+            const float* u0 = ww.u + static_cast<size_t>(g) * 4u * mat;
+
+            for (int j0 = 0; j0 < n_trip; j0 += kWinogradCtBatch) {
+                const int cur_bg = min_val(kWinogradCtBatch, n_trip - j0);
+                float* V = scratch;
+                float* M = V + static_cast<size_t>(4) * ci_g * cur_bg;
+                const size_t v_plane = static_cast<size_t>(ci_g) * cur_bg;
+                const size_t m_plane = static_cast<size_t>(m_rows) * cur_bg;
+
+                for (int ci = 0; ci < ci_g; ++ci) {
+                    const float* xrow = xg + static_cast<size_t>(ci) * L_in;
+                    float* v0 = V + static_cast<size_t>(ci) * cur_bg;
+                    float* v1 = v0 + v_plane;
+                    float* v2 = v1 + v_plane;
+                    float* v3 = v2 + v_plane;
+                    for (int bi = 0; bi < cur_bg; ++bi) {
+                        const int t = t_min + (j0 + bi) * 3;
+                        const float d0 = (t - 1 >= 0 && t - 1 < L_in) ? xrow[t - 1] : 0.0f;
+                        const float d1 = (t >= 0 && t < L_in) ? xrow[t] : 0.0f;
+                        const float d2 = (t + 1 >= 0 && t + 1 < L_in) ? xrow[t + 1] : 0.0f;
+                        const float d3 = (t + 2 >= 0 && t + 2 < L_in) ? xrow[t + 2] : 0.0f;
+                        v0[bi] = d0 - d2;
+                        v1[bi] = d1 + d2;
+                        v2[bi] = d2 - d1;
+                        v3[bi] = d3 - d1;
+                    }
+                }
+
+                for (int m = 0; m < 4; ++m) {
+                    sgemm_rowmajor(false, false, m_rows, cur_bg, ci_g, 1.0f,
+                                   u0 + static_cast<size_t>(m) * mat, ci_g,
+                                   V + static_cast<size_t>(m) * v_plane, cur_bg,
+                                   0.0f, M + static_cast<size_t>(m) * m_plane, cur_bg);
+                }
+
+                auto scatter = [&](int c0, int c1) {
+                    for (int co = c0; co < c1; ++co) {
+                        const float bv = bias ? bias[g * co_g + co] : 0.0f;
+                        float* yrow = yg + static_cast<size_t>(co) * L_out;
+                        for (int r = 0; r < s; ++r) {
+                            const int row = co * s + r;
+                            const float* m0 = M + static_cast<size_t>(row) * cur_bg;
+                            const float* m1 = m0 + m_plane;
+                            const float* m2 = m1 + m_plane;
+                            const float* m3 = m2 + m_plane;
+                            for (int bi = 0; bi < cur_bg; ++bi) {
+                                const int t = t_min + (j0 + bi) * 3;
+                                const float p0 = m0[bi], p1 = m1[bi], p2 = m2[bi], p3 = m3[bi];
+                                const float sum = p1 + p2;
+                                const int lo0 = t * s + r - pad;
+                                const int lo1 = lo0 + s;
+                                const int lo2 = lo1 + s;
+                                if (lo0 >= 0 && lo0 < L_out) yrow[lo0] = sum + p0 + bv;
+                                if (t + 1 <= t_max && lo1 >= 0 && lo1 < L_out) yrow[lo1] = p1 - p2 + bv;
+                                if (t + 2 <= t_max && lo2 >= 0 && lo2 < L_out) yrow[lo2] = sum + p3 + bv;
+                            }
+                        }
+                    }
+                };
+                if (co_g >= 8 && static_cast<size_t>(co_g) * s * cur_bg >= 16384) {
+                    kiri_parallel_for(co_g, 1, scatter);
+                } else {
+                    scatter(0, co_g);
+                }
+            }
+        }
+    }
+}
+
+static void conv_transpose1d_blas(const CompiledOp& op, int ci_g, int co_g, float* col_buf, int tile_l) {
+    const float* x = reinterpret_cast<const float*>(op.in_ptrs[0]);
+    const float* w = reinterpret_cast<const float*>(op.w0->ptr);
+    const float* bias = op.w1 ? reinterpret_cast<const float*>(op.w1->ptr) : nullptr;
+    float* y = reinterpret_cast<float*>(op.out_ptr);
+    const int L_in = op.L_in;
+    const int L_out = op.L_out;
+    const int kw_n = op.K_w;
+    const int rows = co_g * kw_n;
+
+    if (!bias) {
+        mem_set(y, 0, static_cast<size_t>(op.B) * op.C_out * L_out * sizeof(float));
+    } else {
+        for (int b = 0; b < op.B; ++b) {
+            for (int co = 0; co < op.C_out; ++co) {
+                float* dst = y + (static_cast<size_t>(b) * op.C_out + co) * L_out;
+                const float bv = bias[co];
+                for (int lo = 0; lo < L_out; ++lo) dst[lo] = bv;
+            }
+        }
+    }
+
+    for (int b = 0; b < op.B; ++b) {
+        for (int g = 0; g < op.groups; ++g) {
+            const float* xg = x + (static_cast<size_t>(b) * op.C_in + g * ci_g) * L_in;
+            const float* wg = w + static_cast<size_t>(g * ci_g) * rows;
+            float* yg = y + (static_cast<size_t>(b) * op.C_out + g * co_g) * L_out;
+            for (int li0 = 0; li0 < L_in; li0 += tile_l) {
+                const int cur_l = min_val(tile_l, L_in - li0);
+                sgemm_rowmajor(true, false, rows, cur_l, ci_g, 1.0f,
+                               wg, rows, xg + li0, L_in, 0.0f, col_buf, cur_l);
+                for (int co = 0; co < co_g; ++co) {
+                    float* yrow = yg + static_cast<size_t>(co) * L_out;
+                    for (int kw = 0; kw < kw_n; ++kw) {
+                        const float* src = col_buf + static_cast<size_t>(co * kw_n + kw) * cur_l;
+                        const int base = li0 * op.stride_w - op.pad_w + kw * op.dil_w;
+                        for (int j = 0; j < cur_l; ++j) {
+                            const int lo = base + j * op.stride_w;
+                            if (lo >= 0 && lo < L_out) yrow[lo] += src[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 void conv1d_blas(const CompiledOp& op, int ci, int co, int width, float* panel) {
@@ -1694,6 +2213,47 @@ void conv_pointwise_f32(const CompiledOp& op, int ci, int co, size_t plane) {
     const float* w = reinterpret_cast<const float*>(op.w0->ptr);
     const float* b = op.w1 ? reinterpret_cast<const float*>(op.w1->ptr) : nullptr;
     float* y = reinterpret_cast<float*>(op.out_ptr);
+#if KIRI_EXEC_CBLAS
+    if (static_cast<size_t>(ci) * static_cast<size_t>(co) * plane >= 16384 &&
+        plane <= static_cast<size_t>(max_index)) {
+        constexpr size_t kChunk = 65536;
+        for (int batch = 0; batch < op.B; ++batch) {
+            for (int g = 0; g < op.groups; ++g) {
+                const float* wg = w + static_cast<size_t>(g * co) * ci;
+                const float* xg = x + (static_cast<size_t>(batch) * op.C_in + g * ci) * plane;
+                float* yg = y + (static_cast<size_t>(batch) * op.C_out + g * co) * plane;
+                for (size_t j0 = 0; j0 < plane; j0 += kChunk) {
+                    const int cur = static_cast<int>(min_val<size_t>(kChunk, plane - j0));
+                    sgemm_rowmajor(false, false, co, cur, ci, 1.0f,
+                                   wg, ci, xg + j0, static_cast<int>(plane),
+                                   0.0f, yg + j0, static_cast<int>(plane));
+                    if (b) {
+                        auto add_b = [&](int r0, int r1) {
+                            for (int r = r0; r < r1; ++r) {
+                                const float bv = b[g * co + r];
+                                float* dst = yg + static_cast<size_t>(r) * plane + j0;
+                                int j = 0;
+#if KIRI_EXEC_NEON
+                                const float32x4_t vb = vdupq_n_f32(bv);
+                                for (; j + 4 <= cur; j += 4) {
+                                    vst1q_f32(dst + j, vaddq_f32(vld1q_f32(dst + j), vb));
+                                }
+#endif
+                                for (; j < cur; ++j) dst[j] += bv;
+                            }
+                        };
+                        if (co >= 8 && static_cast<size_t>(co) * cur >= 16384) {
+                            kiri_parallel_for(co, 1, add_b);
+                        } else {
+                            add_b(0, co);
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
     constexpr int rows = 4;
     const int blocks = 1 + (co - 1) / rows;
     const int tasks = op.B * op.groups * blocks;
@@ -3341,6 +3901,321 @@ static bool can_batch_prompt(const KiriSession& sess, size_t token) {
 
 #endif
 
+static bool is_temporal_chunk_op(const CompiledOp& op, int& halo_l, int& halo_r) {
+    halo_l = 0;
+    halo_r = 0;
+    if (op.kind == OpKind::Nop) return true;
+    if (op.licm_idx >= 0 || op.horiz_count != 0 || op.fused_residual) return false;
+    if (op.out_dtype != KIRI_DTYPE_F32) return false;
+    for (int k = 0; k < op.num_inputs; ++k) {
+        if (op.in_dtypes[k] != KIRI_DTYPE_F32) return false;
+    }
+    switch (op.kind) {
+        case OpKind::Conv1d:
+            if (op.stride_w != 1 || op.pad_mode != PadMode::Zero || op.L_out != op.L_in) return false;
+            if (!op.w0 || op.w0->dtype != KIRI_DTYPE_F32) return false;
+            if (op.w1 && op.w1->dtype != KIRI_DTYPE_F32) return false;
+            halo_l = max_val(0, op.pad_w);
+            halo_r = max_val(0, (op.K_w - 1) * op.dil_w - op.pad_w);
+            return true;
+        case OpKind::Snake1d:
+            return op.num_inputs == 1;
+        case OpKind::Tanh:
+        case OpKind::Silu:
+        case OpKind::Gelu:
+        case OpKind::Relu:
+        case OpKind::Sigmoid:
+        case OpKind::Neg:
+        case OpKind::Scale:
+            return op.num_inputs == 1;
+        case OpKind::Add:
+        case OpKind::Sub:
+        case OpKind::Mul:
+            return op.num_inputs == 2;
+        default:
+            return false;
+    }
+}
+
+static bool plan_cpu_temporal_chunks(KiriSession& sess, Str& err) {
+    GraphIR& g = sess.graph;
+    const size_t n_ops = sess.ops.size();
+    const size_t nt = g.tensors.size();
+    if (n_ops < 3 || nt == 0) return true;
+
+    // Mark tensors participating in zero-copy reshape aliasing so we never shrink them.
+    Vec<uint8_t> is_aliased(nt, 0);
+    Vec<uint32_t> write_count(nt, 0);
+    Vec<uint32_t> read_count(nt, 0);
+    for (size_t i = 0; i < n_ops; ++i) {
+        const CompiledOp& op = sess.ops[i];
+        if (op.kind == OpKind::Reshape && op.is_zero_copy_reshape) {
+            if (op.num_inputs >= 1) is_aliased[op.in_tensor_idx[0]] = 1;
+            is_aliased[op.out_tensor_idx] = 1;
+            continue;
+        }
+        if (op.kind == OpKind::Nop) continue;
+        if (op.horiz_count > 0) {
+            for (int k = 0; k < op.horiz_count; ++k) write_count[op.horiz_out_tidx[k]]++;
+        } else {
+            write_count[op.out_tensor_idx]++;
+        }
+        if (op.kind == OpKind::FusedResidualRmsNorm) write_count[op.aux_out_tensor_idx]++;
+        for (int k = 0; k < op.num_inputs; ++k) read_count[op.in_tensor_idx[k]]++;
+    }
+
+    auto tensor_is_chunkable = [&](size_t t, int64_t& B_out, int64_t& C_out, int64_t& L_out, int& sym_L) -> bool {
+        if (t >= nt) return false;
+        if (is_aliased[t] || sess.kv_by_tensor[t] >= 0) return false;
+        const auto& td = g.tensors[t];
+        if (td.dtype != KIRI_DTYPE_F32 || td.max_shape.size() != 3) return false;
+        if (td.max_shape[0] <= 0 || td.max_shape[1] <= 0 || td.max_shape[2] <= 0) return false;
+        B_out = td.max_shape[0];
+        C_out = td.max_shape[1];
+        L_out = td.max_shape[2];
+        sym_L = sess.tensor_sym_maps[t].sym_idx[2];
+        return true;
+    };
+
+    bool any_plan = false;
+    Vec<size_t> size_override;
+    Vec<uint32_t> local_reads(nt, 0);
+    Vec<uint32_t> local_writes(nt, 0);
+    Vec<size_t> touched;
+
+    size_t s = 0;
+    while (s < n_ops) {
+        int hl0 = 0, hr0 = 0;
+        if (sess.ops[s].kind == OpKind::Nop || !is_temporal_chunk_op(sess.ops[s], hl0, hr0)) {
+            ++s;
+            continue;
+        }
+        int64_t chain_B = 0, chain_L = 0, c_dummy = 0;
+        int chain_sym_L = -1;
+        if (!tensor_is_chunkable(sess.ops[s].in_tensor_idx[0], chain_B, c_dummy, chain_L, chain_sym_L)) {
+            ++s;
+            continue;
+        }
+
+        // Grow maximal contiguous range [s, max_e] of compatible 3D [B, *, L] ops.
+        size_t max_e = s;
+        for (size_t e = s; e < n_ops; ++e) {
+            int hl = 0, hr = 0;
+            const CompiledOp& op = sess.ops[e];
+            if (op.kind == OpKind::Nop) { max_e = e; continue; }
+            if (!is_temporal_chunk_op(op, hl, hr)) break;
+            bool ok = true;
+            for (int k = 0; k < op.num_inputs; ++k) {
+                int64_t bi = 0, ci = 0, li = 0;
+                int si = -1;
+                if (!tensor_is_chunkable(op.in_tensor_idx[k], bi, ci, li, si) ||
+                    bi != chain_B || li != chain_L || si != chain_sym_L) {
+                    ok = false; break;
+                }
+            }
+            if (ok) {
+                int64_t bo = 0, co = 0, lo = 0;
+                int so = -1;
+                if (!tensor_is_chunkable(op.out_tensor_idx, bo, co, lo, so) ||
+                    bo != chain_B || lo != chain_L || so != chain_sym_L) {
+                    ok = false;
+                } else if (op.kind == OpKind::Add || op.kind == OpKind::Sub || op.kind == OpKind::Mul) {
+                    const auto& ms0 = g.tensors[op.in_tensor_idx[0]].max_shape;
+                    const auto& ms1 = g.tensors[op.in_tensor_idx[1]].max_shape;
+                    const auto& mso = g.tensors[op.out_tensor_idx].max_shape;
+                    const auto& sm0 = sess.tensor_sym_maps[op.in_tensor_idx[0]];
+                    const auto& sm1 = sess.tensor_sym_maps[op.in_tensor_idx[1]];
+                    const auto& smo = sess.tensor_sym_maps[op.out_tensor_idx];
+                    if (ms0[1] != mso[1] || ms1[1] != mso[1] ||
+                        sm0.sym_idx[0] != smo.sym_idx[0] || sm1.sym_idx[0] != smo.sym_idx[0] ||
+                        sm0.sym_idx[1] != smo.sym_idx[1] || sm1.sym_idx[1] != smo.sym_idx[1]) {
+                        ok = false;
+                    }
+                }
+            }
+            if (!ok) break;
+            max_e = e;
+        }
+
+        // Pick the longest sub-prefix [s, best_e] inside [s, max_e] with exactly 1 ext_in and 1 ext_out.
+        touched.clear();
+        int total_hl = 0, total_hr = 0;
+        int best_hl = 0, best_hr = 0;
+        int active_ops = 0;
+        int conv_kgt1 = 0;
+        int64_t max_C = 0, best_max_C = 0;
+        bool has_best = false;
+        size_t best_e = s, best_in = 0, best_out = 0;
+
+        for (size_t e = s; e <= max_e; ++e) {
+            const CompiledOp& op = sess.ops[e];
+            if (op.kind == OpKind::Nop) continue;
+            int hl = 0, hr = 0;
+            is_temporal_chunk_op(op, hl, hr);
+            total_hl += hl;
+            total_hr += hr;
+            ++active_ops;
+            if (op.kind == OpKind::Conv1d && op.K_w > 1) ++conv_kgt1;
+
+            for (int k = 0; k < op.num_inputs; ++k) {
+                const size_t t = op.in_tensor_idx[k];
+                if (local_reads[t] == 0 && local_writes[t] == 0) touched.push_back(t);
+                local_reads[t]++;
+                max_C = max_val(max_C, g.tensors[t].max_shape[1]);
+            }
+            const size_t to = op.out_tensor_idx;
+            if (local_reads[to] == 0 && local_writes[to] == 0) touched.push_back(to);
+            local_writes[to]++;
+            max_C = max_val(max_C, g.tensors[to].max_shape[1]);
+
+            if (active_ops >= 3 && conv_kgt1 >= 1) {
+                size_t ext_in_cnt = 0, ext_out_cnt = 0;
+                size_t cand_in = 0, cand_out = 0;
+                bool clean = true;
+                for (size_t t : touched) {
+                    if (local_writes[t] == 0) {
+                        cand_in = t;
+                        ++ext_in_cnt;
+                    } else {
+                        if (write_count[t] != local_writes[t]) { clean = false; break; }
+                        const bool read_outside = (read_count[t] > local_reads[t]);
+                        const bool is_out = detail::is_graph_output(g, t);
+                        if (read_outside || is_out) {
+                            cand_out = t;
+                            ++ext_out_cnt;
+                        }
+                    }
+                }
+                if (clean && ext_in_cnt == 1 && ext_out_cnt == 1) {
+                    has_best = true;
+                    best_e = e;
+                    best_in = cand_in;
+                    best_out = cand_out;
+                    best_hl = total_hl;
+                    best_hr = total_hr;
+                    best_max_C = max_C;
+                }
+            }
+        }
+
+        const bool large_enough =
+            has_best &&
+            (static_cast<uint64_t>(chain_B) * static_cast<uint64_t>(best_max_C) *
+             static_cast<uint64_t>(chain_L) * sizeof(float) >= 2ull * 1024ull * 1024ull) &&
+            (best_hl + best_hr > 0) &&
+            (best_hl + best_hr < chain_L / 4);
+
+        // Clear scratch counters
+        for (size_t t : touched) {
+            local_reads[t] = 0;
+            local_writes[t] = 0;
+        }
+
+        if (!large_enough) {
+            ++s;
+            continue;
+        }
+
+        // Recompute exact internal tensor list for [s, best_e]
+        TemporalChunkPlan plan{};
+        plan.start_op = s;
+        plan.end_op = best_e;
+        plan.in_tensor_idx = best_in;
+        plan.out_tensor_idx = best_out;
+        plan.halo_l = best_hl;
+        plan.halo_r = best_hr;
+        plan.B = static_cast<int>(chain_B);
+        plan.C_in = static_cast<int>(g.tensors[best_in].max_shape[1]);
+        plan.C_out = static_cast<int>(g.tensors[best_out].max_shape[1]);
+
+        const int halo_sum = best_hl + best_hr;
+        // Aim for ~768 KiB per intermediate tensor inside L2 cache.
+        const int64_t target_elems = (768ll * 1024ll) / 4ll;
+        int64_t target_w = max_val<int64_t>(256, target_elems / max_val<int64_t>(1, chain_B * best_max_C));
+        int64_t chunk_l = max_val<int64_t>(256, min_val<int64_t>(2048, target_w - halo_sum));
+        chunk_l = (chunk_l / 64) * 64;
+        if (chunk_l < 256) chunk_l = 256;
+        if (chunk_l + halo_sum >= chain_L) {
+            s = best_e + 1;
+            continue;
+        }
+        plan.chunk_L = static_cast<int>(chunk_l);
+        plan.max_W = static_cast<int>(min_val<int64_t>(chain_L, chunk_l + halo_sum));
+
+        // Collect strictly internal tensors and shrink their arena footprint.
+        Vec<uint8_t> seen(nt, 0);
+        for (size_t e = s; e <= best_e; ++e) {
+            const CompiledOp& op = sess.ops[e];
+            if (op.kind == OpKind::Nop) continue;
+            const size_t t = op.out_tensor_idx;
+            if (t != best_in && t != best_out && !seen[t]) {
+                seen[t] = 1;
+                plan.internal_tensors.push_back(t);
+            }
+        }
+        if (plan.internal_tensors.empty()) {
+            s = best_e + 1;
+            continue;
+        }
+
+        const size_t in_bytes = static_cast<size_t>(plan.B) * plan.C_in * plan.max_W * sizeof(float);
+        const size_t out_bytes = static_cast<size_t>(plan.B) * plan.C_out * plan.max_W * sizeof(float);
+        plan.in_buf = static_cast<uint8_t*>(alloc_aligned64(in_bytes));
+        plan.out_buf = static_cast<uint8_t*>(alloc_aligned64(out_bytes));
+        if (!plan.in_buf || !plan.out_buf) {
+            free_aligned64(plan.in_buf); plan.in_buf = nullptr;
+            free_aligned64(plan.out_buf); plan.out_buf = nullptr;
+            err = "Out of memory allocating temporal chunk buffers";
+            return false;
+        }
+
+        if (size_override.empty()) {
+            size_override.resize(nt);
+            for (size_t t = 0; t < nt; ++t) size_override[t] = g.tensors[t].bytes;
+        }
+        for (size_t t : plan.internal_tensors) {
+            const int64_t c = g.tensors[t].max_shape[1];
+            size_override[t] = static_cast<size_t>(plan.B) * static_cast<size_t>(c) *
+                               static_cast<size_t>(plan.max_W) * sizeof(float);
+        }
+
+        if (sess.op_to_chunk_plan.empty()) {
+            sess.op_to_chunk_plan.resize(n_ops);
+            for (size_t k = 0; k < n_ops; ++k) sess.op_to_chunk_plan[k] = -1;
+        }
+        const int pid = static_cast<int>(sess.temporal_chunks.size());
+        sess.op_to_chunk_plan[s] = pid;
+        sess.temporal_chunks.push_back(kiri::move_val(plan));
+        any_plan = true;
+
+        s = best_e + 1;
+    }
+
+    if (any_plan) {
+        Vec<size_t> alias_parent(nt);
+        for (size_t t = 0; t < nt; ++t) alias_parent[t] = t;
+        for (const auto& op : sess.ops) {
+            if (op.kind == OpKind::Reshape && op.is_zero_copy_reshape && op.num_inputs >= 1) {
+                const size_t r_in = detail::uf_find(alias_parent, op.in_tensor_idx[0]);
+                const size_t r_out = detail::uf_find(alias_parent, op.out_tensor_idx);
+                if (r_in != r_out) alias_parent[r_out] = r_in;
+            }
+        }
+        Vec<detail::PinnedRange> pinned;
+        pinned.reserve(sess.temporal_chunks.size() * 2);
+        for (const auto& tc : sess.temporal_chunks) {
+            const int64_t b = static_cast<int64_t>(tc.start_op);
+            const int64_t d = static_cast<int64_t>(tc.end_op);
+            pinned.push_back({tc.in_tensor_idx, b, d});
+            pinned.push_back({tc.out_tensor_idx, b, d});
+        }
+        if (!detail::replan_arena_for_compiled_ops(sess, alias_parent, err, &pinned, &size_override)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool compile_session(KiriSession& sess, kiri::Str& err) {
 #if defined(KIRI_WITH_CUDA_EXECUTOR) || defined(KIRI_WITH_METAL_EXECUTOR)
     // An imported arena may have only scalar alignment. GPU vector loads
@@ -3958,6 +4833,22 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             const uint64_t width = conv1d_panel_width(cop);
             const uint64_t need = width * (cop.C_in / cop.groups) * cop.K_w * sizeof(float);
             max_scratch_bytes = max_val(max_scratch_bytes, need);
+            const int spec_ci = cop.C_in / cop.groups;
+            const int spec_co = cop.C_out / cop.groups;
+            if (cop.K_w == 7 && cop.stride_w == 1 && cop.pad_mode == PadMode::Zero &&
+                cop.in_dtypes[0] == KIRI_DTYPE_F32 && cop.out_dtype == KIRI_DTYPE_F32 &&
+                cop.w0->dtype == KIRI_DTYPE_F32 && (!cop.w1 || cop.w1->dtype == KIRI_DTYPE_F32) &&
+                spec_ci >= 16 && spec_co >= 16) {
+                SpectralConv1dWeight sw{};
+                if (!build_spectral_conv1d_k7(cop, sw, err)) return false;
+                cop.spectral_idx = static_cast<int>(sess.spectral_conv_weights.size());
+                sess.spectral_conv_weights.push_back(sw);
+                const int lane_out = (cop.L_out + cop.dil_w - 1) / cop.dil_w;
+                const int max_nb = max_val(1, min_val(kSpecK7MaxBatch, (lane_out + kSpecK7OutBlock - 1) / kSpecK7OutBlock));
+                const uint64_t spec_need = 32ull * static_cast<uint64_t>(spec_ci + spec_co) *
+                                           static_cast<uint64_t>(max_nb) * sizeof(float);
+                max_scratch_bytes = max_val(max_scratch_bytes, spec_need);
+            }
 #endif
         }
         else if (name == "conv2d") {
@@ -4475,6 +5366,27 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (cop.L_out <= 0) {
                 err = "conv_transpose1d produced non-positive L_out"; return false;
             }
+#if KIRI_EXEC_CBLAS
+            const int ct_ci = cop.C_in / cop.groups;
+            const int ct_co = cop.C_out / cop.groups;
+            if (cop.in_dtypes[0] == KIRI_DTYPE_F32 && cop.out_dtype == KIRI_DTYPE_F32 &&
+                cop.w0->dtype == KIRI_DTYPE_F32 && (!cop.w1 || cop.w1->dtype == KIRI_DTYPE_F32)) {
+                if (cop.K_w == 2 * cop.stride_w && cop.stride_w >= 2 && cop.dil_w == 1) {
+                    WinogradCt1dWeight ww{};
+                    if (!build_winograd_ct1d(cop, ww, err)) return false;
+                    cop.winograd_ct_idx = static_cast<int>(sess.winograd_ct_weights.size());
+                    sess.winograd_ct_weights.push_back(ww);
+                    const uint64_t wino_need = 4ull * static_cast<uint64_t>(ct_ci + ct_co * cop.stride_w) *
+                                               static_cast<uint64_t>(kWinogradCtBatch) * sizeof(float);
+                    max_scratch_bytes = max_val(max_scratch_bytes, wino_need);
+                } else if (static_cast<uint64_t>(ct_ci) * ct_co * cop.K_w >= 64) {
+                    const uint64_t rows = static_cast<uint64_t>(ct_co) * cop.K_w;
+                    constexpr uint64_t kCapFloats = 512u * 1024u / sizeof(float);
+                    const uint64_t tile_l = max_val<uint64_t>(1, min_val<uint64_t>(cop.L_in, kCapFloats / max_val<uint64_t>(1, rows)));
+                    max_scratch_bytes = max_val(max_scratch_bytes, rows * tile_l * sizeof(float));
+                }
+            }
+#endif
         }
         else if (name == "sub" || name == "div") {
             cop.kind = (name == "sub") ? OpKind::Sub : OpKind::Div;
@@ -5030,14 +5942,18 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
     }
 #endif
 
+    if (!sess.backend && sess.options.enable_fusion != 0 && !sess.has_runtime_shape_ops) {
+        if (!plan_cpu_temporal_chunks(sess, err)) return false;
+    }
+
     if (!sess.arena) {
-        sess.arena = static_cast<uint8_t*>(alloc_aligned64(sess.arena_bytes));
+        sess.arena = static_cast<uint8_t*>(alloc_large_aligned(sess.arena_bytes, sess.arena_mmap_bytes));
         if (!sess.arena) { err = "Failed to allocate static arena"; return false; }
     }
     const bool device_only = sess.backend && !sess.backend->needs_cpu_workspace();
     for (auto& slot : sess.kv_cache_slots) {
         if (!device_only && !slot.data) {
-            slot.data = static_cast<uint8_t*>(alloc_aligned64(slot.capacity_bytes));
+            slot.data = static_cast<uint8_t*>(alloc_large_aligned(slot.capacity_bytes, slot.mmap_bytes));
             if (!slot.data) { err = "Failed to allocate KV cache"; return false; }
         }
     }
@@ -5982,6 +6898,10 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 return KIRI_OK;
             }
 #if KIRI_EXEC_CBLAS
+            if (op.spectral_idx >= 0 && op.L_out >= 52 * op.dil_w) {
+                conv1d_spectral_k7(op, sess.spectral_conv_weights[static_cast<size_t>(op.spectral_idx)], sess.scratch);
+                return KIRI_OK;
+            }
             if (const int width = conv1d_panel_width(op)) {
                 conv1d_blas(op, c_in_g, c_out_g, width, sess.scratch);
                 return KIRI_OK;
@@ -6008,6 +6928,87 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
 
                     if (fast_f32) {
                         float* y_row = yf + y_base;
+#if !KIRI_EXEC_WASM_SIMD128
+                        if (op.stride_w == 1 && op.pad_mode == PadMode::Zero && op.L_out >= 16) {
+                            const int span = (op.K_w - 1) * op.dil_w;
+                            const int lo_begin = min_val(op.L_out, max_val(0, op.pad_w));
+                            const int lo_end = max_val(lo_begin, min_val(op.L_out, op.L_in + op.pad_w - span));
+                            const float* x_batch = xf + (static_cast<size_t>(b) * op.C_in + ci_base) * op.L_in;
+                            const float* w_co = wf + w_co_base;
+                            // Left boundary
+                            for (int lo = 0; lo < lo_begin; ++lo) {
+                                const int li_origin = lo - op.pad_w;
+                                float acc = bv;
+                                for (int ci = 0; ci < c_in_g; ++ci) {
+                                    const float* x_row = x_batch + static_cast<size_t>(ci) * op.L_in;
+                                    const float* w_row = w_co + static_cast<size_t>(ci) * op.K_w;
+                                    for (int kw = 0; kw < op.K_w; ++kw) {
+                                        const int li = li_origin + kw * op.dil_w;
+                                        if (li >= 0 && li < op.L_in) acc += x_row[li] * w_row[kw];
+                                    }
+                                }
+                                y_row[lo] = acc;
+                            }
+                            // Interior: zero bounds checks, vectorized 4-wide
+                            int lo = lo_begin;
+#if KIRI_EXEC_NEON
+                            const float32x4_t vbv = vdupq_n_f32(bv);
+                            for (; lo + 4 <= lo_end; lo += 4) {
+                                float32x4_t acc = vbv;
+                                const int base_off = lo - op.pad_w;
+                                for (int ci = 0; ci < c_in_g; ++ci) {
+                                    const float* x_row = x_batch + static_cast<size_t>(ci) * op.L_in + base_off;
+                                    const float* w_row = w_co + static_cast<size_t>(ci) * op.K_w;
+                                    for (int kw = 0; kw < op.K_w; ++kw) {
+                                        acc = vfmaq_n_f32(acc, vld1q_f32(x_row + kw * op.dil_w), w_row[kw]);
+                                    }
+                                }
+                                vst1q_f32(y_row + lo, acc);
+                            }
+#endif
+                            for (; lo + 4 <= lo_end; lo += 4) {
+                                float a0 = bv, a1 = bv, a2 = bv, a3 = bv;
+                                const int base_off = lo - op.pad_w;
+                                for (int ci = 0; ci < c_in_g; ++ci) {
+                                    const float* x_row = x_batch + static_cast<size_t>(ci) * op.L_in + base_off;
+                                    const float* w_row = w_co + static_cast<size_t>(ci) * op.K_w;
+                                    for (int kw = 0; kw < op.K_w; ++kw) {
+                                        const float wv = w_row[kw];
+                                        const float* xp = x_row + kw * op.dil_w;
+                                        a0 += xp[0] * wv; a1 += xp[1] * wv;
+                                        a2 += xp[2] * wv; a3 += xp[3] * wv;
+                                    }
+                                }
+                                y_row[lo] = a0; y_row[lo + 1] = a1;
+                                y_row[lo + 2] = a2; y_row[lo + 3] = a3;
+                            }
+                            for (; lo < lo_end; ++lo) {
+                                float acc = bv;
+                                const int base_off = lo - op.pad_w;
+                                for (int ci = 0; ci < c_in_g; ++ci) {
+                                    const float* x_row = x_batch + static_cast<size_t>(ci) * op.L_in + base_off;
+                                    const float* w_row = w_co + static_cast<size_t>(ci) * op.K_w;
+                                    for (int kw = 0; kw < op.K_w; ++kw) acc += x_row[kw * op.dil_w] * w_row[kw];
+                                }
+                                y_row[lo] = acc;
+                            }
+                            // Right boundary
+                            for (int lo = lo_end; lo < op.L_out; ++lo) {
+                                const int li_origin = lo - op.pad_w;
+                                float acc = bv;
+                                for (int ci = 0; ci < c_in_g; ++ci) {
+                                    const float* x_row = x_batch + static_cast<size_t>(ci) * op.L_in;
+                                    const float* w_row = w_co + static_cast<size_t>(ci) * op.K_w;
+                                    for (int kw = 0; kw < op.K_w; ++kw) {
+                                        const int li = li_origin + kw * op.dil_w;
+                                        if (li >= 0 && li < op.L_in) acc += x_row[li] * w_row[kw];
+                                    }
+                                }
+                                y_row[lo] = acc;
+                            }
+                            continue;
+                        }
+#endif
                         for (int lo = 0; lo < op.L_out; ++lo) {
                             const int li_origin = lo * op.stride_w - op.pad_w;
 #if KIRI_EXEC_WASM_SIMD128
@@ -7154,6 +8155,20 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
             const KiriDType ydt = op.out_dtype;
             const int total_ch = op.B * op.C_out;
 
+#if KIRI_EXEC_CBLAS
+            if (op.winograd_ct_idx >= 0 && op.L_in >= 6) {
+                conv_transpose1d_winograd(op, sess.winograd_ct_weights[static_cast<size_t>(op.winograd_ct_idx)], sess.scratch);
+                return KIRI_OK;
+            }
+            if (xdt == KIRI_DTYPE_F32 && ydt == KIRI_DTYPE_F32 && wdt == KIRI_DTYPE_F32 &&
+                bdt == KIRI_DTYPE_F32 && static_cast<uint64_t>(c_in_g) * c_out_g * op.K_w >= 64) {
+                const uint64_t rows = static_cast<uint64_t>(c_out_g) * op.K_w;
+                constexpr uint64_t kCapFloats = 512u * 1024u / sizeof(float);
+                const int tile_l = static_cast<int>(max_val<uint64_t>(1, min_val<uint64_t>(op.L_in, kCapFloats / max_val<uint64_t>(1, rows))));
+                conv_transpose1d_blas(op, c_in_g, c_out_g, sess.scratch, tile_l);
+                return KIRI_OK;
+            }
+#endif
 #if KIRI_EXEC_WASM_SIMD128
             if (conv_rows_wasm(op, c_in_g, c_out_g)) return KIRI_OK;
 #endif
@@ -7370,11 +8385,15 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                     if (xdt == KIRI_DTYPE_F32 && ydt == KIRI_DTYPE_F32) {
                         const float* xf = reinterpret_cast<const float*>(xptr) + base;
                         float* yf = reinterpret_cast<float*>(yptr) + base;
+#if !defined(__wasm__)
+                        kiri_cpu::snake1d_f32(xf, yf, L, a, inv_a);
+#else
                         for (int64_t l = 0; l < L; ++l) {
                             const float v = xf[l];
                             const float s = static_cast<float>(kiri::math::sin(static_cast<double>(a * v)));
                             yf[l] = v + (s * s) * inv_a;
                         }
+#endif
                     } else {
                         for (int64_t l = 0; l < L; ++l) {
                             const float v = read_act_f32(xptr, xdt, base + static_cast<size_t>(l));
@@ -8355,6 +9374,111 @@ struct SessionGuard {
 };
 } // namespace
 
+int execute_temporal_chunk_plan(KiriSession& sess, const TemporalChunkPlan& plan, bool prompt) {
+    const GraphIR& g = sess.graph;
+    const auto& in_shape = sess.runtime_shapes[plan.in_tensor_idx];
+    const int B = static_cast<int>(in_shape.dims[0]);
+    const int L = static_cast<int>(in_shape.dims[2]);
+    if (L <= 0 || B <= 0) return KIRI_OK;
+
+    const float* full_in = reinterpret_cast<const float*>(
+        sess.arena + static_cast<size_t>(g.tensors[plan.in_tensor_idx].arena_offset));
+    float* full_out = reinterpret_cast<float*>(
+        sess.arena + static_cast<size_t>(g.tensors[plan.out_tensor_idx].arena_offset));
+    float* in_buf = reinterpret_cast<float*>(plan.in_buf);
+    float* out_buf = reinterpret_cast<float*>(plan.out_buf);
+
+    int rc = KIRI_OK;
+    for (int out_s = 0; out_s < L; out_s += plan.chunk_L) {
+        const int out_e = min_val(L, out_s + plan.chunk_L);
+        const int win_s = max_val(0, out_s - plan.halo_l);
+        const int win_e = min_val(L, out_e + plan.halo_r);
+        const int W = win_e - win_s;
+        if (W <= 0 || W > plan.max_W) { rc = KIRI_ERR_SHAPE; break; }
+
+        // Gather input chunk [B, C_in, W]
+        const int total_in = B * plan.C_in;
+        for (int bc = 0; bc < total_in; ++bc) {
+            mem_copy(in_buf + static_cast<size_t>(bc) * W,
+                     full_in + static_cast<size_t>(bc) * L + win_s,
+                     static_cast<size_t>(W) * sizeof(float));
+        }
+
+        // Temporarily shrink runtime shape L -> W
+        sess.runtime_shapes[plan.in_tensor_idx].dims[2] = W;
+        sess.runtime_shapes[plan.out_tensor_idx].dims[2] = W;
+        for (size_t t : plan.internal_tensors) {
+            sess.runtime_shapes[t].dims[2] = W;
+        }
+
+        for (size_t oi = plan.start_op; oi <= plan.end_op; ++oi) {
+            CompiledOp& op = sess.ops[oi];
+            if (op.kind == OpKind::Nop) continue;
+            for (int k = 0; k < op.num_inputs; ++k) {
+                const size_t tid = op.in_tensor_idx[k];
+                op.in_ptrs[k] = (tid == plan.in_tensor_idx)
+                    ? plan.in_buf
+                    : (sess.arena + static_cast<size_t>(g.tensors[tid].arena_offset));
+                op.in_numels[k] = static_cast<size_t>(B) *
+                                  static_cast<size_t>(sess.runtime_shapes[tid].dims[1]) *
+                                  static_cast<size_t>(W);
+            }
+            const size_t otid = op.out_tensor_idx;
+            op.out_ptr = (otid == plan.out_tensor_idx)
+                ? plan.out_buf
+                : (sess.arena + static_cast<size_t>(g.tensors[otid].arena_offset));
+            op.out_numel = static_cast<size_t>(B) *
+                           static_cast<size_t>(sess.runtime_shapes[otid].dims[1]) *
+                           static_cast<size_t>(W);
+            if (op.kind == OpKind::Conv1d) {
+                op.L_in = W;
+                op.L_out = W;
+            }
+            rc = execute_op(sess, op, prompt);
+            if (rc != KIRI_OK) break;
+        }
+        if (rc != KIRI_OK) break;
+
+        // Scatter valid center slice [out_s - win_s, out_e - win_s) to output tensor
+        const int off = out_s - win_s;
+        const int valid = out_e - out_s;
+        const int total_out = B * plan.C_out;
+        for (int bc = 0; bc < total_out; ++bc) {
+            mem_copy(full_out + static_cast<size_t>(bc) * L + out_s,
+                     out_buf + static_cast<size_t>(bc) * W + off,
+                     static_cast<size_t>(valid) * sizeof(float));
+        }
+    }
+
+    // Always restore original arena pointers, lengths, and runtime shapes.
+    sess.runtime_shapes[plan.in_tensor_idx].dims[2] = L;
+    sess.runtime_shapes[plan.out_tensor_idx].dims[2] = L;
+    for (size_t t : plan.internal_tensors) {
+        sess.runtime_shapes[t].dims[2] = L;
+    }
+    for (size_t oi = plan.start_op; oi <= plan.end_op; ++oi) {
+        CompiledOp& op = sess.ops[oi];
+        if (op.kind == OpKind::Nop) continue;
+        for (int k = 0; k < op.num_inputs; ++k) {
+            const size_t tid = op.in_tensor_idx[k];
+            op.in_ptrs[k] = sess.arena + static_cast<size_t>(g.tensors[tid].arena_offset);
+            op.in_numels[k] = static_cast<size_t>(B) *
+                              static_cast<size_t>(sess.runtime_shapes[tid].dims[1]) *
+                              static_cast<size_t>(L);
+        }
+        const size_t otid = op.out_tensor_idx;
+        op.out_ptr = sess.arena + static_cast<size_t>(g.tensors[otid].arena_offset);
+        op.out_numel = static_cast<size_t>(B) *
+                       static_cast<size_t>(sess.runtime_shapes[otid].dims[1]) *
+                       static_cast<size_t>(L);
+        if (op.kind == OpKind::Conv1d) {
+            op.L_in = L;
+            op.L_out = L;
+        }
+    }
+    return rc;
+}
+
 int execute_op_cpu(KiriSession& sess, CompiledOp& op) {
     return execute_op(sess, op);
 }
@@ -8656,6 +9780,19 @@ static int run_session_impl(KiriSession* sess, bool omit_last_projection, bool p
         }
 
         for (size_t i = 0; i < execute_count; ++i) {
+            if (i < sess->op_to_chunk_plan.size() && sess->op_to_chunk_plan[i] >= 0) {
+                const auto& plan = sess->temporal_chunks[static_cast<size_t>(sess->op_to_chunk_plan[i])];
+                if (plan.end_op < execute_count) {
+                    int rc = kiri::execute_temporal_chunk_plan(*sess, plan, prompt);
+                    if (rc != KIRI_OK) {
+                        sess->last_error = "Temporal chunk plan starting at op #" + kiri::to_str(i) +
+                                           " failed with status " + kiri::to_str(rc);
+                        return rc;
+                    }
+                    i = plan.end_op;
+                    continue;
+                }
+            }
             int rc = kiri::execute_op(*sess, sess->ops[i], prompt);
             if (rc != KIRI_OK) {
                 sess->last_error = "Op #" + kiri::to_str(i) + " failed with status " + kiri::to_str(rc);

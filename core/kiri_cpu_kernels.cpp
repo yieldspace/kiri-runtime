@@ -83,6 +83,16 @@
 #include <sys/sysctl.h>
 #elif defined(__linux__) && !defined(__wasm__)
 #include <sched.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#endif
+#endif
+
+#if defined(__aarch64__) && !defined(__wasm__) && defined(__clang__) && __clang_major__ >= 19 && __has_include(<arm_sme.h>)
+#define KIRI_HAVE_ARM_SME 1
+#include <arm_sme.h>
+#else
+#define KIRI_HAVE_ARM_SME 0
 #endif
 
 #if !defined(__wasm__)
@@ -796,9 +806,20 @@ static int detect_default_threads() {
     return std::min<int>(static_cast<int>(hw), 16);
 }
 
+static int detect_spin_budget_us() {
+    if (const char* env = std::getenv("KIRI_CPU_SPIN_US")) {
+        char* end = nullptr;
+        const long v = std::strtol(env, &end, 10);
+        if (end && !*end && v >= 0 && v <= 10000) return static_cast<int>(v);
+    }
+    return 200;
+}
+
 class ThreadPool {
 public:
-    ThreadPool() : num_threads_(detect_default_threads()) {
+    ThreadPool()
+        : num_threads_(detect_default_threads()),
+          spin_budget_us_(detect_spin_budget_us()) {
         spawn_workers(num_threads_ - 1);
     }
 
@@ -954,15 +975,30 @@ private:
         // once per batch of pauses. This keeps workers awake across short,
         // serial operations between two dependent parallel projections.
         using Clock = std::chrono::steady_clock;
-        constexpr auto spin_budget = std::chrono::microseconds(200);
+        const auto spin_budget = std::chrono::microseconds(spin_budget_us_);
         while (true) {
-            const auto deadline = Clock::now() + spin_budget;
-            unsigned spin = 0;
-            while (gen_.load(std::memory_order_acquire) == seen_gen) {
-                if (stop_.load(std::memory_order_acquire)) return;
-                if ((++spin & 255u) || Clock::now() < deadline) {
-                    cpu_relax();
-                } else {
+            if (spin_budget_us_ > 0) {
+                const auto deadline = Clock::now() + spin_budget;
+                unsigned spin = 0;
+                while (gen_.load(std::memory_order_acquire) == seen_gen) {
+                    if (stop_.load(std::memory_order_acquire)) return;
+                    if ((++spin & 255u) || Clock::now() < deadline) {
+                        cpu_relax();
+                    } else {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                        cv_.wait(lk, [&]() {
+                            return gen_.load(std::memory_order_seq_cst) != seen_gen ||
+                                   stop_.load(std::memory_order_acquire);
+                        });
+                        sleeping_.fetch_sub(1, std::memory_order_release);
+                        if (stop_.load(std::memory_order_acquire)) return;
+                        break;
+                    }
+                }
+            } else {
+                while (gen_.load(std::memory_order_acquire) == seen_gen) {
+                    if (stop_.load(std::memory_order_acquire)) return;
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1, std::memory_order_seq_cst);
                     cv_.wait(lk, [&]() {
@@ -982,6 +1018,7 @@ private:
     }
 
     std::atomic<int> num_threads_;
+    int spin_budget_us_ = 200;
     std::atomic<bool> stop_{false};
     std::atomic<bool> in_parallel_{false};
     // Polling for the next job must not invalidate the completion counter.
@@ -2090,10 +2127,403 @@ bool try_rms_f32(const float* a, const float* b, float* sum_out, float* out, int
 #endif
 }
 
+// ---------------------------------------------------------------------------
+// Vectorized Snake1d (x + sin^2(alpha * x) / (alpha + 1e-9))
+// ---------------------------------------------------------------------------
+#if !defined(__wasm__)
+static constexpr float kSnakeInvHalfPi = 0.63661977236758134308f; // 2 / pi
+static constexpr float kSnakeHalfPi1   = 1.5707962512969970703125f;
+static constexpr float kSnakeHalfPi2   = 7.54978941586159635335e-8f;
+static constexpr float kSnakeHalfPi3   = 5.39030252995776476554e-15f;
+static constexpr float kSnakeRangeMax  = 4096.0f;
+
+static inline float snake_scalar_exact(float v, float alpha, float inv_alpha) {
+    const float s = static_cast<float>(std::sin(static_cast<double>(alpha * v)));
+    return v + (s * s) * inv_alpha;
+}
+
+#if KIRI_NEON
+static inline float32x4_t snake_sin2_neon(float32x4_t t) {
+    const float32x4_t qf = vrndnq_f32(vmulq_n_f32(t, kSnakeInvHalfPi));
+    const int32x4_t q = vcvtq_s32_f32(qf);
+    float32x4_t r = vfmaq_n_f32(t, qf, -kSnakeHalfPi1);
+    r = vfmaq_n_f32(r, qf, -kSnakeHalfPi2);
+    r = vfmaq_n_f32(r, qf, -kSnakeHalfPi3);
+    const float32x4_t r2 = vmulq_f32(r, r);
+
+    // sin(r) / r polynomial (degree 7 total)
+    float32x4_t sp = vdupq_n_f32(-1.98412698e-4f);
+    sp = vfmaq_f32(vdupq_n_f32(8.33333333e-3f), sp, r2);
+    sp = vfmaq_f32(vdupq_n_f32(-1.66666667e-1f), sp, r2);
+    const float32x4_t sr = vfmaq_f32(r, r, vmulq_f32(r2, sp));
+
+    // cos(r) polynomial (degree 8 total)
+    float32x4_t cp = vdupq_n_f32(2.48015873e-5f);
+    cp = vfmaq_f32(vdupq_n_f32(-1.38888889e-3f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(4.16666667e-2f), cp, r2);
+    cp = vfmaq_f32(vdupq_n_f32(-5.0e-1f), cp, r2);
+    const float32x4_t cr = vfmaq_f32(vdupq_n_f32(1.0f), r2, cp);
+
+    const uint32x4_t odd = vtstq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(1u));
+    const float32x4_t s = vbslq_f32(odd, cr, sr);
+    return vmulq_f32(s, s);
+}
+
+static void snake1d_f32_neon(const float* x, float* y, int64_t n, float alpha, float inv_alpha) {
+    const float32x4_t va = vdupq_n_f32(alpha);
+    const float32x4_t vi = vdupq_n_f32(inv_alpha);
+    const float32x4_t vmax = vdupq_n_f32(kSnakeRangeMax);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t v1 = vld1q_f32(x + i + 4);
+        const float32x4_t t0 = vmulq_f32(v0, va);
+        const float32x4_t t1 = vmulq_f32(v1, va);
+        const uint32x4_t ok0 = vcltq_f32(vabsq_f32(t0), vmax);
+        const uint32x4_t ok1 = vcltq_f32(vabsq_f32(t1), vmax);
+        const float32x4_t o0 = vfmaq_f32(v0, snake_sin2_neon(t0), vi);
+        const float32x4_t o1 = vfmaq_f32(v1, snake_sin2_neon(t1), vi);
+        vst1q_f32(y + i, o0);
+        vst1q_f32(y + i + 4, o1);
+        if (vminvq_u32(ok0) == 0u) {
+            for (int k = 0; k < 4; ++k) {
+                const float tk = x[i + k] * alpha;
+                if (!(std::fabs(tk) < kSnakeRangeMax)) y[i + k] = snake_scalar_exact(x[i + k], alpha, inv_alpha);
+            }
+        }
+        if (vminvq_u32(ok1) == 0u) {
+            for (int k = 4; k < 8; ++k) {
+                const float tk = x[i + k] * alpha;
+                if (!(std::fabs(tk) < kSnakeRangeMax)) y[i + k] = snake_scalar_exact(x[i + k], alpha, inv_alpha);
+            }
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t v0 = vld1q_f32(x + i);
+        const float32x4_t t0 = vmulq_f32(v0, va);
+        const uint32x4_t ok0 = vcltq_f32(vabsq_f32(t0), vmax);
+        vst1q_f32(y + i, vfmaq_f32(v0, snake_sin2_neon(t0), vi));
+        if (vminvq_u32(ok0) == 0u) {
+            for (int k = 0; k < 4; ++k) {
+                const float tk = x[i + k] * alpha;
+                if (!(std::fabs(tk) < kSnakeRangeMax)) y[i + k] = snake_scalar_exact(x[i + k], alpha, inv_alpha);
+            }
+        }
+    }
+    for (; i < n; ++i) y[i] = snake_scalar_exact(x[i], alpha, inv_alpha);
+}
+#endif
+
+#if KIRI_AVX2 || KIRI_AUTO_AVX2
+static KIRI_AVX_TARGET void snake1d_f32_avx2(const float* x, float* y, int64_t n, float alpha, float inv_alpha) {
+    const __m256 va = _mm256_set1_ps(alpha);
+    const __m256 vi = _mm256_set1_ps(inv_alpha);
+    const __m256 vinv = _mm256_set1_ps(kSnakeInvHalfPi);
+    const __m256 vp1 = _mm256_set1_ps(-kSnakeHalfPi1);
+    const __m256 vp2 = _mm256_set1_ps(-kSnakeHalfPi2);
+    const __m256 vp3 = _mm256_set1_ps(-kSnakeHalfPi3);
+    const __m256 vmax = _mm256_set1_ps(kSnakeRangeMax);
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256i one = _mm256_set1_epi32(1);
+    int64_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 t = _mm256_mul_ps(v, va);
+        const __m256 ok = _mm256_cmp_ps(_mm256_and_ps(t, absmask), vmax, _CMP_LT_OQ);
+        const __m256 qf = _mm256_round_ps(_mm256_mul_ps(t, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m256i q = _mm256_cvtps_epi32(qf);
+        __m256 r = _mm256_fmadd_ps(qf, vp1, t);
+        r = _mm256_fmadd_ps(qf, vp2, r);
+        r = _mm256_fmadd_ps(qf, vp3, r);
+        const __m256 r2 = _mm256_mul_ps(r, r);
+
+        __m256 sp = _mm256_set1_ps(-1.98412698e-4f);
+        sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(8.33333333e-3f));
+        sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-1.66666667e-1f));
+        const __m256 sr = _mm256_fmadd_ps(r, _mm256_mul_ps(r2, sp), r);
+
+        __m256 cp = _mm256_set1_ps(2.48015873e-5f);
+        cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-1.38888889e-3f));
+        cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(4.16666667e-2f));
+        cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-5.0e-1f));
+        const __m256 cr = _mm256_fmadd_ps(r2, cp, _mm256_set1_ps(1.0f));
+
+        const __m256 odd = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(q, one), one));
+        const __m256 s = _mm256_blendv_ps(sr, cr, odd);
+        _mm256_storeu_ps(y + i, _mm256_fmadd_ps(_mm256_mul_ps(s, s), vi, v));
+        if (_mm256_movemask_ps(ok) != 0xFF) {
+            for (int k = 0; k < 8; ++k) {
+                const float tk = x[i + k] * alpha;
+                if (!(std::fabs(tk) < kSnakeRangeMax)) y[i + k] = snake_scalar_exact(x[i + k], alpha, inv_alpha);
+            }
+        }
+    }
+    for (; i < n; ++i) y[i] = snake_scalar_exact(x[i], alpha, inv_alpha);
+}
+#endif
+
+void snake1d_f32(const float* x, float* y, int64_t n, float alpha, float inv_alpha) {
+    if (n <= 0) return;
+#if KIRI_NEON
+    snake1d_f32_neon(x, y, n, alpha, inv_alpha);
+#elif KIRI_AVX2 || KIRI_AUTO_AVX2
+    if (use_avx2) {
+        snake1d_f32_avx2(x, y, n, alpha, inv_alpha);
+        return;
+    }
+    for (int64_t i = 0; i < n; ++i) y[i] = snake_scalar_exact(x[i], alpha, inv_alpha);
+#else
+    for (int64_t i = 0; i < n; ++i) y[i] = snake_scalar_exact(x[i], alpha, inv_alpha);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// ARMv9 / Apple M4 SME Outer-Product Tile GEMM (runtime-dispatched)
+// ---------------------------------------------------------------------------
+static bool detect_arm_sme() {
+#if KIRI_HAVE_ARM_SME
+#if defined(__APPLE__)
+    int val = 0;
+    size_t len = sizeof(val);
+    return sysctlbyname("hw.optional.arm.FEAT_SME", &val, &len, nullptr, 0) == 0 && val != 0;
+#elif defined(__linux__)
+    return (getauxval(AT_HWCAP2) & (1UL << 23)) != 0;
+#else
+    return false;
+#endif
+#else
+    return false;
+#endif
+}
+
+static const bool use_arm_sme = detect_arm_sme();
+
+#if KIRI_HAVE_ARM_SME
+static constexpr int kSmeMaxSvl = 32;
+static constexpr int kSmeKBlk = 64;
+
+__arm_locally_streaming __attribute__((target("sme")))
+static int sme_svl_f32() {
+    return static_cast<int>(svcntw());
+}
+
+__attribute__((target("sme")))
+static inline float sme_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t e = 127 - 15 + 1;
+            uint32_t m = mant;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+__attribute__((target("sme")))
+static inline float sme_bf16_to_f32(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float out = 0.0f;
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+// Compute rows [m_begin, m_end) of C = alpha * op(A) * op(B) + beta * C using 2x2 ZA tiles.
+// Never calls non-streaming library routines inside streaming mode.
+__arm_locally_streaming __arm_new("za") __attribute__((target("sme")))
+static void gemm_sme_slice_f32(
+    bool trans_b, int m_begin, int m_end, int n, int k,
+    const float* a, int lda, const void* b, int ldb, int b_dtype,
+    float* c, int ldc, float alpha, float beta
+) {
+    const int svl = static_cast<int>(svcntw());
+    if (svl <= 0 || svl > kSmeMaxSvl) return;
+    const int tm = svl * 2;
+    const int tn = svl * 2;
+
+    alignas(64) float a_panel[kSmeKBlk * (kSmeMaxSvl * 2)];
+    alignas(64) float b_panel[kSmeKBlk * (kSmeMaxSvl * 2)];
+    alignas(64) float row_buf[kSmeMaxSvl];
+
+    const auto* bf32 = static_cast<const float*>(b);
+    const auto* bu16 = static_cast<const uint16_t*>(b);
+
+    for (int mi = m_begin; mi < m_end; mi += tm) {
+        const int cur_m = (m_end - mi < tm) ? (m_end - mi) : tm;
+        const int m0 = (cur_m < svl) ? cur_m : svl;
+        const int m1 = (cur_m > svl) ? (cur_m - svl) : 0;
+        const svbool_t pm0 = svwhilelt_b32(0, m0);
+        const svbool_t pm1 = svwhilelt_b32(0, m1);
+
+        for (int nj = 0; nj < n; nj += tn) {
+            const int cur_n = (n - nj < tn) ? (n - nj) : tn;
+            const int n0 = (cur_n < svl) ? cur_n : svl;
+            const int n1 = (cur_n > svl) ? (cur_n - svl) : 0;
+            const svbool_t pn0 = svwhilelt_b32(0, n0);
+            const svbool_t pn1 = svwhilelt_b32(0, n1);
+
+            svzero_za();
+
+            for (int kb = 0; kb < k; kb += kSmeKBlk) {
+                const int kl = (k - kb < kSmeKBlk) ? (k - kb) : kSmeKBlk;
+
+                // Pack A panel: [kl, tm]
+                for (int kk = 0; kk < kl; ++kk) {
+                    float* dst = a_panel + kk * tm;
+                    for (int i = 0; i < cur_m; ++i) {
+                        dst[i] = a[static_cast<size_t>(mi + i) * lda + (kb + kk)];
+                    }
+                    for (int i = cur_m; i < tm; ++i) dst[i] = 0.0f;
+                }
+
+                // Pack B panel: [kl, tn]
+                if (!trans_b) {
+                    if (b_dtype == DT_F32) {
+                        for (int kk = 0; kk < kl; ++kk) {
+                            const float* src = bf32 + static_cast<size_t>(kb + kk) * ldb + nj;
+                            float* dst = b_panel + kk * tn;
+                            for (int j = 0; j < cur_n; ++j) dst[j] = src[j];
+                            for (int j = cur_n; j < tn; ++j) dst[j] = 0.0f;
+                        }
+                    } else if (b_dtype == DT_F16) {
+                        for (int kk = 0; kk < kl; ++kk) {
+                            const uint16_t* src = bu16 + static_cast<size_t>(kb + kk) * ldb + nj;
+                            float* dst = b_panel + kk * tn;
+                            for (int j = 0; j < cur_n; ++j) dst[j] = sme_f16_to_f32(src[j]);
+                            for (int j = cur_n; j < tn; ++j) dst[j] = 0.0f;
+                        }
+                    } else {
+                        for (int kk = 0; kk < kl; ++kk) {
+                            const uint16_t* src = bu16 + static_cast<size_t>(kb + kk) * ldb + nj;
+                            float* dst = b_panel + kk * tn;
+                            for (int j = 0; j < cur_n; ++j) dst[j] = sme_bf16_to_f32(src[j]);
+                            for (int j = cur_n; j < tn; ++j) dst[j] = 0.0f;
+                        }
+                    }
+                } else {
+                    if (b_dtype == DT_F32) {
+                        for (int kk = 0; kk < kl; ++kk) {
+                            float* dst = b_panel + kk * tn;
+                            for (int j = 0; j < cur_n; ++j) {
+                                dst[j] = bf32[static_cast<size_t>(nj + j) * ldb + (kb + kk)];
+                            }
+                            for (int j = cur_n; j < tn; ++j) dst[j] = 0.0f;
+                        }
+                    } else if (b_dtype == DT_F16) {
+                        for (int kk = 0; kk < kl; ++kk) {
+                            float* dst = b_panel + kk * tn;
+                            for (int j = 0; j < cur_n; ++j) {
+                                dst[j] = sme_f16_to_f32(bu16[static_cast<size_t>(nj + j) * ldb + (kb + kk)]);
+                            }
+                            for (int j = cur_n; j < tn; ++j) dst[j] = 0.0f;
+                        }
+                    } else {
+                        for (int kk = 0; kk < kl; ++kk) {
+                            float* dst = b_panel + kk * tn;
+                            for (int j = 0; j < cur_n; ++j) {
+                                dst[j] = sme_bf16_to_f32(bu16[static_cast<size_t>(nj + j) * ldb + (kb + kk)]);
+                            }
+                            for (int j = cur_n; j < tn; ++j) dst[j] = 0.0f;
+                        }
+                    }
+                }
+
+                for (int kk = 0; kk < kl; ++kk) {
+                    const svfloat32_t a0 = svld1_f32(pm0, a_panel + kk * tm);
+                    const svfloat32_t b0 = svld1_f32(pn0, b_panel + kk * tn);
+                    svmopa_za32_f32_m(0, pm0, pn0, a0, b0);
+                    if (n1 > 0) {
+                        const svfloat32_t b1 = svld1_f32(pn1, b_panel + kk * tn + svl);
+                        svmopa_za32_f32_m(1, pm0, pn1, a0, b1);
+                        if (m1 > 0) {
+                            const svfloat32_t a1 = svld1_f32(pm1, a_panel + kk * tm + svl);
+                            svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
+                            svmopa_za32_f32_m(3, pm1, pn1, a1, b1);
+                        }
+                    } else if (m1 > 0) {
+                        const svfloat32_t a1 = svld1_f32(pm1, a_panel + kk * tm + svl);
+                        svmopa_za32_f32_m(2, pm1, pn0, a1, b0);
+                    }
+                }
+            }
+
+            // Store horizontal slices from ZA0..ZA3 (avoid non-streaming lambda).
+            #define KIRI_SME_STORE_QUAD(TILE, ROW_OFF, ROWS, COL_OFF, COLS, PG) do { \
+                for (int r = 0; r < (ROWS); ++r) { \
+                    float* dst = c + static_cast<size_t>(mi + (ROW_OFF) + r) * ldc + (nj + (COL_OFF)); \
+                    if (alpha == 1.0f && beta == 0.0f) { \
+                        svst1_hor_za32((TILE), static_cast<uint32_t>(r), (PG), dst); \
+                    } else { \
+                        svst1_hor_za32((TILE), static_cast<uint32_t>(r), (PG), row_buf); \
+                        if (beta == 0.0f) { \
+                            for (int j = 0; j < (COLS); ++j) dst[j] = alpha * row_buf[j]; \
+                        } else { \
+                            for (int j = 0; j < (COLS); ++j) dst[j] = alpha * row_buf[j] + beta * dst[j]; \
+                        } \
+                    } \
+                } \
+            } while (0)
+            KIRI_SME_STORE_QUAD(0, 0, m0, 0, n0, pn0);
+            if (n1 > 0) KIRI_SME_STORE_QUAD(1, 0, m0, svl, n1, pn1);
+            if (m1 > 0) KIRI_SME_STORE_QUAD(2, svl, m1, 0, n0, pn0);
+            if (m1 > 0 && n1 > 0) KIRI_SME_STORE_QUAD(3, svl, m1, svl, n1, pn1);
+            #undef KIRI_SME_STORE_QUAD
+        }
+    }
+}
+
+static bool try_gemm_sme_f32(
+    bool trans_b, int m, int n, int k, const float* a, int lda,
+    const void* b, int ldb, int b_dtype, float* c, int ldc, float alpha, float beta
+) {
+    if (!use_arm_sme || m < 8 || n < 8 || k < 8) return false;
+#if KIRI_HAS_CBLAS
+    // Prefer tuned BLAS-3 (e.g. Apple Accelerate SME/AMX) for FP32 matrices.
+    // Keep our streaming SME kernel for F16/BF16 weights and BLAS-free builds.
+    if (b_dtype == DT_F32) return false;
+#endif
+    if (b_dtype != DT_F32 && b_dtype != DT_F16 && b_dtype != DT_BF16) return false;
+    static const int svl = sme_svl_f32();
+    if (svl <= 0 || svl > kSmeMaxSvl) return false;
+    const int tm = svl * 2;
+    const int tiles_m = (m + tm - 1) / tm;
+    auto run = [&](int t0, int t1) {
+        const int mb = t0 * tm;
+        const int me = (t1 * tm < m) ? (t1 * tm) : m;
+        gemm_sme_slice_f32(trans_b, mb, me, n, k, a, lda, b, ldb, b_dtype, c, ldc, alpha, beta);
+    };
+    if (tiles_m >= 2 && static_cast<size_t>(m) * n * k >= 131072) {
+        get_pool().parallel_for(tiles_m, 1, run);
+    } else {
+        run(0, tiles_m);
+    }
+    return true;
+}
+#endif
+#endif
+
 bool try_matmul_f32(
     bool trans_b, int m, int n, int k, const float* a, int lda,
     const void* b, int ldb, int b_dtype, float* c, int ldc, float alpha, float beta
 ) {
+#if KIRI_HAVE_ARM_SME
+    if (try_gemm_sme_f32(trans_b, m, n, k, a, lda, b, ldb, b_dtype, c, ldc, alpha, beta)) {
+        return true;
+    }
+#endif
 #if KIRI_AVX2 || KIRI_AUTO_AVX2
     if (!use_avx2 || m < 1 || n < 1 || k < 1) return false;
     if (!trans_b) {
@@ -2176,6 +2606,12 @@ static KIRI_AVX_TARGET inline void quant_gemv_rows4_avx2(
         const int end = p + kiri_min(group_bytes, row_bytes - p);
         __m256 v[4] = {};
         for (; p < end; p += 8) {
+            if ((p & 63) == 0) {
+                KIRI_PREFETCH(q + static_cast<size_t>(0) * row_bytes + p + 192);
+                KIRI_PREFETCH(q + static_cast<size_t>(1) * row_bytes + p + 192);
+                KIRI_PREFETCH(q + static_cast<size_t>(2) * row_bytes + p + 192);
+                KIRI_PREFETCH(q + static_cast<size_t>(3) * row_bytes + p + 192);
+            }
             __m256 xe = _mm256_loadu_ps(x + p);
             for (int r = 0; r < 4; ++r) {
                 const uint8_t* src = q + static_cast<size_t>(r) * row_bytes + p;
@@ -5241,6 +5677,12 @@ KIRI_EXPORT uint32_t kiri_cpu_features(void) {
     if (KIRI_NEON) features |= KIRI_CPU_NEON;
     if (KIRI_WASM_SIMD128) features |= KIRI_CPU_WASM_SIMD128;
     if (KIRI_AUTO_AVX2) features |= KIRI_CPU_RUNTIME_AVX2;
+#if !defined(__wasm__)
+    if (kiri_cpu::use_arm_sme) features |= KIRI_CPU_ARM_SME;
+#endif
+#if defined(__ARM_FEATURE_DOTPROD)
+    features |= KIRI_CPU_ARM_DOTPROD;
+#endif
     return features;
 }
 

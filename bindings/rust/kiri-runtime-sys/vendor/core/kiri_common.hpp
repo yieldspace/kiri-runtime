@@ -128,6 +128,7 @@ bool try_transpose_f32(const float* src, float* dst, size_t batches, size_t rows
 int sigmoid_gate_f32(const float* a, const float* gate, const float* up, float* out, int n);
 bool try_rms_f32(const float* a, const float* b, float* sum_out, float* out, int n,
                  float eps, const uint8_t* gamma, int dtype);
+void snake1d_f32(const float* x, float* y, int64_t n, float alpha, float inv_alpha);
 // Internal CPU fast path. Returns false without writing C when unsupported.
 bool try_matmul_f32(
     bool trans_b, int m, int n, int k, const float* a, int lda,

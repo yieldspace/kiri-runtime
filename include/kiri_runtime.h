@@ -75,7 +75,9 @@ typedef enum KiriCpuFeature {
     KIRI_CPU_AVX2_FMA     = 1 << 2,
     KIRI_CPU_NEON         = 1 << 3,
     KIRI_CPU_WASM_SIMD128 = 1 << 4,
-    KIRI_CPU_RUNTIME_AVX2 = 1 << 5
+    KIRI_CPU_RUNTIME_AVX2 = 1 << 5,
+    KIRI_CPU_ARM_SME      = 1 << 6,
+    KIRI_CPU_ARM_DOTPROD  = 1 << 7
 } KiriCpuFeature;
 
 /* =========================================================================
