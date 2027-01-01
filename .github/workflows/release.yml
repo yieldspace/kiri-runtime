@@ -36,7 +36,7 @@ jobs:
         env:
           # Native library uses ctypes C ABI -> single py3-none-<platform> wheel covers Python 3.10+
           CIBW_BUILD: "cp312-*"
-          CIBW_SKIP: "*-musllinux_* *-win32"
+          CIBW_SKIP: "*-musllinux_* *-manylinux_i686 *-win32"
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
           CIBW_BEFORE_ALL_LINUX: "if command -v dnf >/dev/null 2>&1; then dnf install -y cmake; elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y cmake; else yum install -y cmake; fi"
           CIBW_ENVIRONMENT: "KIRI_ENABLE_AVX2=OFF"
