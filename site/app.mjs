@@ -69,7 +69,7 @@ const btnSelfTest = $("btn-selftest");
 const selfTestLog = $("selftest-log");
 
 // Demo Switcher & Laya DOM References
-const demoTabs = document.querySelectorAll(".demo-tab");
+const demoTabs = document.querySelectorAll(".seg-btn");
 const demoQwenPanel = $("demo-qwen");
 const demoLayaPanel = $("demo-laya");
 
@@ -182,11 +182,11 @@ function hideProgress() {
 function setOfflineBadgeFor(el, cached) {
   if (!el) return;
   if (cached) {
-    el.className = "pill ok";
-    el.innerHTML = `<span class="dot"></span>Model Cached`;
+    el.className = "t-value ok";
+    el.textContent = "Cached";
   } else {
-    el.className = "pill";
-    el.textContent = "Not Cached";
+    el.className = "t-value muted";
+    el.textContent = "Not cached";
   }
 }
 
@@ -231,8 +231,8 @@ async function detectEnvironment() {
       const adapter = await navigator.gpu.requestAdapter();
       if (adapter) {
         hasWebGpuAdapter = true;
-        badgeGpu.className = "pill ok";
-        badgeGpu.innerHTML = `<span class="dot"></span>WebGPU Ready`;
+        badgeGpu.className = "status-pill ok";
+        badgeGpu.innerHTML = `<span class="status-dot"></span>WebGPU Ready`;
         return;
       }
     } catch (_) {
@@ -240,8 +240,8 @@ async function detectEnvironment() {
     }
   }
   hasWebGpuAdapter = false;
-  badgeGpu.className = "pill warn";
-  badgeGpu.innerHTML = `<span class="dot"></span>WASM SIMD128 Mode`;
+  badgeGpu.className = "status-pill warn";
+  badgeGpu.innerHTML = `<span class="status-dot"></span>WASM SIMD128`;
 }
 
 async function readModel(source) {
@@ -556,7 +556,7 @@ async function sendMessage(promptText) {
     }
   } catch (err) {
     console.error(err);
-    answerBody.innerHTML = `<span style="color: var(--rose)">Error: ${escapeHtml(err?.message || err)}</span>`;
+    answerBody.innerHTML = `<span style="color: var(--danger)">Error: ${escapeHtml(err?.message || err)}</span>`;
   } finally {
     state.abortController = null;
     setBusy(null);
@@ -1078,7 +1078,7 @@ async function executeLayaDecision() {
   } catch (err) {
     console.error(err);
     layaRunStatus.textContent = `Error: ${err?.message || err}`;
-    layaOutput.innerHTML = `<div class="empty-state"><h3 style="color: var(--rose)">Execution Error</h3><p>${escapeHtml(err?.message || err)}</p></div>`;
+    layaOutput.innerHTML = `<div class="empty-state"><h3 style="color: var(--danger)">Execution Error</h3><p>${escapeHtml(err?.message || err)}</p></div>`;
   } finally {
     setLayaBusy(null);
   }
@@ -1086,6 +1086,14 @@ async function executeLayaDecision() {
 
 demoTabs.forEach((tab) => {
   tab.addEventListener("click", () => switchDemo(tab.dataset.demo));
+});
+
+document.querySelectorAll("[data-jump-demo]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switchDemo(btn.dataset.jumpDemo);
+    const demoEl = $("demo");
+    if (demoEl) demoEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
 });
 
 layaQtype.addEventListener("change", updateLayaCriteriaHint);

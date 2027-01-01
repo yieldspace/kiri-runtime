@@ -3,790 +3,467 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KIRI Runtime — Dedicated Inference Runtime for KIRI-Optimized Models</title>
+    <title>KIRI Runtime — Execute KIRI-Optimized Models Anywhere</title>
     <meta
       name="description"
-      content="Run models exported by KIRI Optimizer with preallocated activation memory in C/C++20, Rust, NumPy-only Python, and browsers using Core WebGPU or 611 KiB zero-import WASM."
+      content="Standalone inference runtime for KIRI-optimized models with a static activation arena across C/C++20, Rust, NumPy-only Python, Core WebGPU, and ~802 KiB zero-import WASM."
     />
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <header class="site-nav">
-      <div class="nav-inner">
+    <header class="topbar">
+      <div class="topbar-inner">
         <a class="brand" href="#top">
           <span class="brand-mark">K</span>
-          <span class="brand-name">KIRI Runtime</span>
+          <span>KIRI Runtime</span>
         </a>
-        <nav class="nav-links" aria-label="Primary Navigation">
-          <a href="#workflow">How It Works</a>
-          <a href="#features">Runtime Design</a>
-          <a href="#benchmarks">Optimized Models</a>
-          <a href="#demo">Live Demo</a>
+        <nav class="nav" aria-label="Primary">
+          <a href="#demo">Demo</a>
+          <a href="#architecture">Architecture</a>
           <a href="#quickstart">Quick Start</a>
         </nav>
-        <div class="nav-actions">
-          <span id="badge-gpu" class="pill"><span class="dot"></span>Detecting GPU…</span>
-          <a
-            class="btn nav-gh"
-            href="https://github.com/yieldspace/kiri-runtime"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            GitHub ↗
-          </a>
+        <div class="topbar-right">
+          <span id="badge-gpu" class="status-pill"><span class="status-dot"></span>Checking GPU</span>
+          <a class="nav-ext" href="https://github.com/yieldspace/kiri" target="_blank" rel="noopener noreferrer">kiri-opt</a>
+          <a class="btn sm" href="https://github.com/yieldspace/kiri-runtime" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
         </div>
       </div>
     </header>
 
-    <div id="top" class="page-wrap">
-      <!-- HERO SECTION -->
-      <section class="hero-section">
-        <div class="hero-eyebrow">
-          <span class="pill accent">Built for KIRI Optimizer</span>
-          <span class="pill ok"><span class="dot"></span>Static Activation Arena</span>
-          <span class="pill violet">611 KiB · 0-Import WASM</span>
-          <span class="pill">Apache-2.0 Open Source</span>
-        </div>
-
-        <h1 class="hero-title">
-          The inference runtime for<br />
-          <span>KIRI-optimized models.</span>
-        </h1>
-
+    <main id="top" class="container">
+      <!-- HERO -->
+      <section class="hero">
+        <h1>Run KIRI-optimized models anywhere.</h1>
         <p class="hero-lead">
-          <strong>KIRI Runtime</strong> is a standalone inference engine built specifically
-          to run models compressed and optimized by <strong>KIRI Optimizer</strong>
-          (<em>Keep Invariant Rotated Intervention</em>). Take any optimized
-          <code>kiri_graph.json</code> + <code>model.safetensors</code> bundle and execute its fused
-          quantized &amp; structural kernels natively across <strong>C/C++20, Rust, NumPy-only Python, and
-          Web browsers</strong>. The engine preallocates activation memory and runs independently of the optimizer.
+          A dedicated inference runtime for bundles compiled by
+          <a href="https://github.com/yieldspace/kiri" target="_blank" rel="noopener noreferrer"><strong>kiri-opt</strong></a>.
+          Preallocated static activation arena with zero runtime allocations across C/C++20, Rust,
+          NumPy-only Python, Core WebGPU, and ~802 KiB zero-import WASM.
         </p>
-
-        <div class="hero-cta">
-          <a href="#demo" class="btn primary lg">Run an Optimized Model Live ↓</a>
-          <a href="#workflow" class="btn lg">Optimizer → Runtime Flow</a>
-          <a href="#quickstart" class="btn lg">Quick Start</a>
-          <a
-            href="https://github.com/yieldspace/kiri-runtime"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="btn lg"
-          >
-            Source &amp; Docs ↗
-          </a>
-        </div>
-
-        <div class="stat-strip" aria-label="Runtime Highlights">
-          <div class="stat-item">
-            <div class="stat-num accent">Native KIRI Ops</div>
-            <div class="stat-label">Fused E8 lattice, W4/W8, FWHT, LRQ &amp; compiled graph kernels for KIRI-optimized weights</div>
-          </div>
-          <div class="stat-item">
-            <div class="stat-num emerald">0</div>
-            <div class="stat-label">Arena resizes within the configured shape limits</div>
-          </div>
-          <div class="stat-item">
-            <div class="stat-num violet">611 KiB</div>
-            <div class="stat-label">Freestanding WASM32+SIMD128 binary (0 imports) + Core WGSL WebGPU</div>
-          </div>
-          <div class="stat-item">
-            <div class="stat-num">4 Targets</div>
-            <div class="stat-label">Deploy one optimized bundle to C/C++20 · Rust · NumPy-only Python · Browser</div>
-          </div>
-        </div>
       </section>
 
-      <!-- SECTION 1: OPTIMIZER -> RUNTIME WORKFLOW -->
-      <section id="workflow" class="section">
-        <div class="section-head">
-          <span class="section-kicker">Two-Stage Architecture</span>
-          <h2>Optimize offline with KIRI Optimizer. Run anywhere with KIRI Runtime.</h2>
-          <p>
-            KIRI cleanly separates <strong>offline model optimization</strong> from
-            <strong>production inference</strong>. KIRI Optimizer does the heavy lifting once;
-            KIRI Runtime ships only the ultra-compact engine required to execute the optimized output at full speed.
-          </p>
-        </div>
-
-        <div class="pipeline-grid" aria-label="KIRI Optimizer to KIRI Runtime Pipeline">
-          <article class="pipeline-card">
-            <div class="pipeline-head">
-              <span class="pipeline-step">Stage 01 · Offline</span>
-              <span class="pill violet">Optimization</span>
-            </div>
-            <h3>KIRI Optimizer</h3>
-            <p>
-              Compresses and transforms standard models offline — applying structural optimization,
-              quantization (E8 lattice, W4/W8, FWHT, LRQ), and static graph lowering — without
-              touching production dependencies.
-            </p>
-            <ul class="pipeline-list">
-              <li>Compresses FP16 models (e.g. 1.2 GB → 309 MB)</li>
-              <li>Lowers graphs into Multi-Function Graph IR</li>
-              <li>Never needed at deployment or inference time</li>
-            </ul>
-          </article>
-
-          <div class="pipeline-connector" aria-hidden="true">→</div>
-
-          <article class="pipeline-card bundle">
-            <div class="pipeline-head">
-              <span class="pipeline-step">Portable Artifact</span>
-              <span class="pill">2 Files</span>
-            </div>
-            <h3>KIRI-Optimized Bundle</h3>
-            <p>
-              A self-contained, framework-independent pair of files that captures the optimized
-              weights, fused operator schedule, and pre-planned activation memory layout.
-            </p>
-            <ul class="pipeline-list">
-              <li><code>kiri_graph.json</code> — Multi-Function Graph IR</li>
-              <li><code>model.safetensors</code> — Zero-copy optimized weights</li>
-              <li>Bit-consistent across native &amp; browser targets</li>
-            </ul>
-          </article>
-
-          <div class="pipeline-connector" aria-hidden="true">→</div>
-
-          <article class="pipeline-card highlight">
-            <div class="pipeline-head">
-              <span class="pipeline-step">Stage 02 · Deployment</span>
-              <span class="pill accent">This Runtime</span>
-            </div>
-            <h3>KIRI Runtime</h3>
-            <p>
-              The dedicated inference engine that executes KIRI-optimized bundles directly on edge
-              CPUs, GPUs, and browsers — executing fused quantized kernels inside a static memory arena.
-            </p>
-            <ul class="pipeline-list">
-              <li>Direct execution of KIRI-optimized formats</li>
-              <li>Static arena with per-run allocation counters</li>
-              <li>WebGPU · 611 KiB WASM · C/C++20 · Rust · Python</li>
-            </ul>
-          </article>
-        </div>
-      </section>
-
-      <!-- SECTION 2: WHY KIRI RUNTIME -->
-      <section id="features" class="section">
-        <div class="section-head">
-          <span class="section-kicker">Purpose-Built Runtime</span>
-          <h2>Engineered specifically for KIRI-optimized representations</h2>
-          <p>
-            KIRI Runtime reads the optimized graph and its shared <code>.safetensors</code> weights
-            directly, so you can deploy the bundle independently of KIRI Optimizer.
-          </p>
-        </div>
-
-        <div class="feature-grid">
-          <article class="feature-card">
-            <div class="feature-icon accent">◈</div>
-            <h3>Fused KIRI-Optimized Kernels</h3>
-            <p>
-              Executes KIRI Optimizer's quantized and factorized operators directly — including E8
-              lattice, W4/W8, FWHT transforms, and low-rank residual (LRQ) paths — with
-              reusable working memory for decoding blocks of weights.
-            </p>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-icon emerald">◫</div>
-            <h3>Static Activation Arena</h3>
-            <p>
-              Tensor lifetimes in the exported Graph IR are planned once at load time into a single
-              aligned contiguous buffer (FP32 or FP16). Forward passes reuse that buffer as
-              sequence lengths change within the configured limits.
-            </p>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-icon violet">⚡</div>
-            <h3>Core WebGPU + 611 KiB WASM Fallback</h3>
-            <p>
-              Runs KIRI-optimized bundles directly on browser GPUs using standard Core WGSL
-              (<code>requiredFeatures: []</code>, 3D tiling for 150k+ vocab) and falls back
-              automatically to a freestanding 611 KiB WASM32+SIMD128 binary with 0 host imports.
-            </p>
-          </article>
-
-          <article class="feature-card">
-            <div class="feature-icon amber">⌘</div>
-            <h3>Zero Optimizer or Framework Lock-In</h3>
-            <p>
-              Ship zero training or optimizer packages to production. Load the same optimized bundle
-              from C/C++20 (stable C11 ABI), safe Rust crates, NumPy-only Python (no PyTorch
-              required), or zero-dependency browser ES modules.
-            </p>
-          </article>
-        </div>
-      </section>
-
-      <!-- SECTION 3: REAL-WORLD WORKLOADS & BENCHMARKS -->
-      <section id="benchmarks" class="section">
-        <div class="section-head">
-          <span class="section-kicker">Optimized Models in Action</span>
-          <h2>Real KIRI-optimized models running locally in the browser</h2>
-          <p>
-            Each model below was compressed and exported by <strong>KIRI Optimizer</strong>, then
-            executed directly by <strong>KIRI Runtime</strong> in Chrome (Apple Silicon M4, Core
-            WebGPU + 0-import WASM). The last-run counter tracks WASM allocator calls or WebGPU
-            buffer creation. It excludes JavaScript and driver memory.
-          </p>
-        </div>
-
-        <div class="bench-grid">
-          <article class="bench-card">
-            <div class="bench-top">
-              <span class="pill accent">KIRI-Optimized LLM</span>
-              <span class="bench-tag">1.2 GB FP16 → 309 MB (3.9× smaller)</span>
-            </div>
-            <h3>Qwen3-0.6B (151,936 Vocab · Thinking Mode)</h3>
-            <p>
-              Full 28-layer causal LLM optimized 3.9× by KIRI Optimizer from 1.2 GB FP16 into a
-              309 MB bundle, executed by KIRI Runtime with stateful KV-cache, dynamic RoPE offsets,
-              and live token streaming in the browser.
-            </p>
-            <dl class="bench-metrics">
-              <div><dt>Optimized Bundle</dt><dd class="emerald">309 MB</dd></div>
-              <div><dt>Static Arena</dt><dd>28.0 MB</dd></div>
-              <div><dt>Chrome WebGPU</dt><dd class="emerald">~100 tok/s</dd></div>
-              <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
-            </dl>
-          </article>
-
-          <article class="bench-card">
-            <div class="bench-top">
-              <span class="pill ok">KIRI-Optimized ASR</span>
-              <span class="bench-tag">2.78× faster than real-time</span>
-            </div>
-            <h3>Streaming Bilingual Speech Recognition</h3>
-            <p>
-              Multi-function KIRI-optimized speech bundle executed with per-function backend routing —
-              chunked audio encoding on Core WebGPU and low-latency token decoding on WASM SIMD128 in
-              the same browser tab.
-            </p>
-            <dl class="bench-metrics">
-              <div><dt>WebGPU RTF</dt><dd class="emerald">0.360×</dd></div>
-              <div><dt>Chunk Latency</dt><dd>415 ms avg</dd></div>
-              <div><dt>Static Arena</dt><dd>47.1 MB</dd></div>
-              <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
-            </dl>
-          </article>
-
-          <article class="bench-card">
-            <div class="bench-top">
-              <span class="pill violet">KIRI-Optimized Decision Model</span>
-              <span class="bench-tag">804 MB FP16 → 218 MB (3.7× smaller)</span>
-            </div>
-            <h3>Laya Typed-Decisions (ModernBERT-large · 421M)</h3>
-            <p>
-              Non-autoregressive calibrated decision model compressed 3.7× with W4 quantization and
-              sibling fusion, executing <code>decide</code> and <code>act_score</code> for typed
-              <code>choice</code>, <code>score</code>, and <code>noul</code> routing in one pass.
-            </p>
-            <dl class="bench-metrics">
-              <div><dt>Optimized Bundle</dt><dd class="emerald">218 MB</dd></div>
-              <div><dt>Static Arena</dt><dd>53.3 MB</dd></div>
-              <div><dt>Chrome WebGPU</dt><dd id="bench-laya-latency" class="emerald">106–161 ms</dd></div>
-              <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
-            </dl>
-          </article>
-        </div>
-      </section>
-
-      <!-- SECTION 4: EMBEDDED LIVE DEMO (QWEN3-0.6B & LAYA TYPED-DECISIONS) -->
-      <section id="demo" class="section demo-section">
-        <div class="section-head">
-          <span class="section-kicker">Interactive Demo</span>
-          <h2>Run a KIRI-optimized model — right inside this tab</h2>
-          <p>
-            Try <strong>Qwen3-0.6B</strong> (LLM chat, <strong>1.2 GB → 309 MB</strong>) or
-            <strong>Laya Typed-Decisions</strong> (calibrated <code>choice</code> / <code>score</code> /
-            <code>noul</code> decision engine, <strong>804 MB → 218 MB</strong>), executed 100%
-            locally by <strong>KIRI Runtime</strong> on WebGPU or WASM — or run an instant
-            zero-download self-test first.
-          </p>
-        </div>
-
-        <!-- Zero-Download Instant Browser Self-Test -->
-        <div class="selftest-banner">
-          <div class="selftest-copy">
-            <strong>Instant Runtime Self-Test (0 MB download)</strong>
-            <span>Execute an in-memory KIRI Graph IR on both WASM SIMD128 and WebGPU to verify this browser.</span>
+      <!-- INTERACTIVE PLAYGROUND -->
+      <section id="demo" class="playground">
+        <div class="playground-bar">
+          <div class="segmented" role="tablist" aria-label="Select demo model">
+            <button
+              id="demo-tab-qwen"
+              class="seg-btn active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="demo-qwen"
+              data-demo="qwen"
+            >
+              Qwen3-0.6B <span class="seg-meta">309 MB</span>
+            </button>
+            <button
+              id="demo-tab-laya"
+              class="seg-btn"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="demo-laya"
+              data-demo="laya"
+            >
+              Laya Typed-Decisions <span class="seg-meta">218 MB</span>
+            </button>
           </div>
-          <div class="selftest-actions">
-            <button id="btn-selftest" class="btn">Run Self-Test</button>
+
+          <div class="playground-actions">
+            <span class="privacy-note"><span class="status-dot ok"></span>Local only · 0 bytes sent</span>
+            <button id="btn-selftest" class="btn sm" type="button">Self-Test (0 MB)</button>
           </div>
-          <pre id="selftest-log" class="selftest-log" hidden></pre>
         </div>
 
-        <!-- Demo Model Switcher -->
-        <div class="demo-switcher" role="tablist" aria-label="Choose Interactive Demo Model">
-          <button
-            id="demo-tab-qwen"
-            class="demo-tab active"
-            type="button"
-            role="tab"
-            aria-selected="true"
-            aria-controls="demo-qwen"
-            data-demo="qwen"
-          >
-            <span class="demo-tab-title">Qwen3-0.6B Chat</span>
-            <span class="demo-tab-meta">LLM · 309 MB</span>
-          </button>
-          <button
-            id="demo-tab-laya"
-            class="demo-tab"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="demo-laya"
-            data-demo="laya"
-          >
-            <span class="demo-tab-title">Laya Typed-Decisions</span>
-            <span class="demo-tab-meta">Choice / Score / Noul · 218 MB</span>
-          </button>
-        </div>
+        <pre id="selftest-log" class="selftest-log" hidden></pre>
 
-        <!-- Embedded Qwen3-0.6B Playground -->
-        <div id="demo-qwen" class="demo-frame" role="tabpanel" aria-labelledby="demo-tab-qwen">
-          <div class="demo-frame-header">
-            <div class="demo-frame-title">
-              <span class="pill accent">KIRI-Optimized Bundle</span>
-              <strong>Qwen3-0.6B on KIRI Runtime</strong>
-              <span class="demo-frame-sub">Optimized 1.2 GB → 309 MB (3.9× smaller) · Thinking Mode (<code>/think</code> ↔ <code>/no_think</code>) · Local Model Cache</span>
+        <!-- QWEN3-0.6B PANEL -->
+        <div id="demo-qwen" class="surface" role="tabpanel" aria-labelledby="demo-tab-qwen">
+          <div class="telemetry-strip" aria-label="Qwen3 telemetry">
+            <div class="t-item">
+              <span class="t-label">Backend</span>
+              <span id="hud-backend" class="t-value">—</span>
+              <span id="hud-backend-sub" class="t-sub">WebGPU / WASM</span>
             </div>
-            <div class="demo-frame-badges">
-              <span id="badge-offline" class="pill">Not Cached</span>
-              <span class="pill ok"><span class="dot"></span>0 Bytes Sent</span>
+            <div class="t-item">
+              <span class="t-label">Speed</span>
+              <span id="hud-tps" class="t-value">0.0 tok/s</span>
+              <span id="hud-ttft" class="t-sub">TTFT —</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Arena</span>
+              <span id="hud-arena" class="t-value">—</span>
+              <span id="hud-ops" class="t-sub">0 ops</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Run Allocs</span>
+              <span id="hud-allocs" class="t-value ok">0</span>
+              <span class="t-sub">dynamic</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Weights</span>
+              <span id="hud-weights" class="t-value">—</span>
+              <span id="hud-vocab" class="t-sub">151,936 vocab</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Cache</span>
+              <span id="badge-offline" class="t-value muted">Not cached</span>
+              <span class="t-sub">browser storage</span>
             </div>
           </div>
 
-          <!-- Live Telemetry HUD -->
-          <div class="hud-grid" aria-label="Live Inference Telemetry">
-            <div class="hud-card">
-              <div class="hud-label">Active Backend</div>
-              <div id="hud-backend" class="hud-value accent">—</div>
-              <div id="hud-backend-sub" class="hud-sub">WebGPU / WASM</div>
+          <div class="loader-row">
+            <button id="btn-load-model" class="btn primary" type="button">Load Model</button>
+            <select id="backend-select" class="select" aria-label="Execution Backend">
+              <option value="auto" selected>Auto (WebGPU)</option>
+              <option value="webgpu">WebGPU only</option>
+              <option value="wasm">WASM SIMD128</option>
+            </select>
+            <span class="loader-note">1.2 GB FP16 → <strong>309 MB</strong> (3.9× smaller)</span>
+
+            <details class="advanced-menu">
+              <summary>Custom URL / Local Folder / Cache</summary>
+              <div class="advanced-body">
+                <input
+                  id="model-url-input"
+                  class="input mono"
+                  type="text"
+                  placeholder="Bundle base URL (kiri_graph.json, model.safetensors, tokenizer.json)"
+                  aria-label="Model Bundle Base URL"
+                />
+                <div class="advanced-actions">
+                  <label class="btn sm" for="local-folder-input">Local Folder…</label>
+                  <input id="local-folder-input" type="file" webkitdirectory multiple hidden />
+                  <button id="btn-clear-cache" class="btn sm" type="button">Clear Cache</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div id="progress-wrap" class="progress-wrap">
+            <div class="progress-meta">
+              <span id="progress-label">Ready</span>
+              <span id="progress-detail">0%</span>
             </div>
-            <div class="hud-card">
-              <div class="hud-label">Decode Speed</div>
-              <div id="hud-tps" class="hud-value">0.0 tok/s</div>
-              <div id="hud-ttft" class="hud-sub">TTFT: —</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Static Arena</div>
-              <div id="hud-arena" class="hud-value">—</div>
-              <div id="hud-ops" class="hud-sub">0 ops compiled</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Last Run Allocs</div>
-              <div id="hud-allocs" class="hud-value emerald">0</div>
-              <div id="hud-allocs-sub" class="hud-sub">WASM / GPU buffers</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Model Weights</div>
-              <div id="hud-weights" class="hud-value">—</div>
-              <div id="hud-vocab" class="hud-sub">151,936 vocab</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Privacy</div>
-              <div class="hud-value emerald">0 B sent</div>
-              <div class="hud-sub">100% on-device</div>
+            <div class="progress-track">
+              <div id="progress-fill" class="progress-fill"></div>
             </div>
           </div>
 
-          <div class="panel">
-            <div class="loader-bar">
-              <input
-                id="model-url-input"
-                class="url-input"
-                type="text"
-                placeholder="Bundle base URL (kiri_graph.json, model.safetensors, tokenizer.json)"
-                aria-label="Model Bundle Base URL"
-              />
-              <select id="backend-select" class="select-ctrl" aria-label="Execution Backend">
-                <option value="auto" selected>Backend: Auto (WebGPU)</option>
-                <option value="webgpu">Backend: WebGPU Only</option>
-                <option value="wasm">Backend: WASM SIMD128</option>
-              </select>
-              <button id="btn-load-model" class="btn primary">Load Model</button>
-              <label class="btn" for="local-folder-input" title="Load a local exported bundle folder from disk">
-                Local Folder…
+          <div class="controls-row">
+            <div class="controls-left">
+              <label class="check-label">
+                <input id="toggle-thinking" type="checkbox" checked />
+                <span>Thinking (<code>/think</code>)</span>
               </label>
-              <input
-                id="local-folder-input"
-                type="file"
-                webkitdirectory
-                multiple
-                style="display: none"
-              />
-              <button id="btn-clear-cache" class="btn" title="Clear cached model weights from browser storage">
-                Clear Cache
-              </button>
+              <label class="inline-ctrl">
+                <span>Temp</span>
+                <select id="temp-select" class="select sm" aria-label="Sampling Temperature">
+                  <option value="0" selected>0.0</option>
+                  <option value="0.6">0.6</option>
+                  <option value="0.8">0.8</option>
+                </select>
+              </label>
+              <label class="inline-ctrl">
+                <span>Max <strong id="max-tokens-val">160</strong> tok</span>
+                <input id="max-tokens-slider" type="range" min="32" max="384" step="32" value="160" />
+              </label>
             </div>
-
-            <div id="progress-wrap" class="progress-wrap">
-              <div class="progress-meta">
-                <span id="progress-label">Ready</span>
-                <span id="progress-detail">0%</span>
-              </div>
-              <div class="progress-track">
-                <div id="progress-fill" class="progress-fill"></div>
-              </div>
+            <div class="controls-right">
+              <button id="btn-reset-chat" class="btn sm" type="button">New Chat</button>
+              <button id="btn-stop-gen" class="btn sm danger" type="button" disabled>Stop</button>
             </div>
+          </div>
 
-            <div class="controls-strip">
-              <div class="control-group">
-                <label class="toggle-label" title="Toggle Qwen3 <think> reasoning trace">
-                  <input id="toggle-thinking" type="checkbox" checked />
-                  <span>Thinking Mode (<code>/think</code>)</span>
-                </label>
-                <label class="slider-label">
-                  <span>Temp:</span>
-                  <select id="temp-select" class="select-ctrl" aria-label="Sampling Temperature">
-                    <option value="0" selected>0.0 (Greedy)</option>
-                    <option value="0.6">0.6 (Balanced)</option>
-                    <option value="0.8">0.8 (Creative)</option>
+          <div class="chips-row" aria-label="Quick Prompts">
+            <button class="chip" type="button" data-prompt="Which is larger: 9.11 or 9.9? Explain concisely.">9.11 vs 9.9?</button>
+            <button class="chip" type="button" data-prompt="Write a concise, idiomatic Rust function that computes the dot product of two f32 slices.">Rust dot product</button>
+            <button class="chip" type="button" data-prompt="ブラウザ上でローカルAIを動かすメリットを3つ、簡潔に教えてください。">日本語で質問</button>
+            <button class="chip" type="button" data-prompt="If 5 machines take 5 minutes to make 5 widgets, how long would 100 machines take to make 100 widgets?">Logic puzzle</button>
+          </div>
+
+          <div id="chat-thread" class="chat-thread" aria-live="polite">
+            <div id="chat-empty" class="empty-state">
+              <p><strong>Qwen3-0.6B</strong> runs locally in your browser with KV-cache and thinking mode.</p>
+              <p class="muted">Click <strong>Load Model</strong> above, or pick a local exported folder under <em>Custom URL / Local Folder</em>.</p>
+            </div>
+          </div>
+
+          <form id="chat-form" class="composer">
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="Message Qwen3-0.6B… (Enter to send, Shift+Enter for newline)"
+            ></textarea>
+            <button id="btn-send" type="submit" class="btn primary" disabled>Send</button>
+          </form>
+        </div>
+
+        <!-- LAYA TYPED-DECISIONS PANEL -->
+        <div id="demo-laya" class="surface" role="tabpanel" aria-labelledby="demo-tab-laya" hidden>
+          <div class="telemetry-strip" aria-label="Laya telemetry">
+            <div class="t-item">
+              <span class="t-label">Backend</span>
+              <span id="laya-hud-backend" class="t-value">—</span>
+              <span id="laya-hud-backend-sub" class="t-sub">WebGPU / WASM</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Latency</span>
+              <span id="laya-hud-latency" class="t-value">—</span>
+              <span id="laya-hud-latency-sub" class="t-sub">decide / act</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Tokens</span>
+              <span id="laya-hud-seq" class="t-value">—</span>
+              <span id="laya-hud-seq-sub" class="t-sub">max 1024</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Arena</span>
+              <span id="laya-hud-arena" class="t-value">—</span>
+              <span id="laya-hud-ops" class="t-sub">0 ops</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Run Allocs</span>
+              <span id="laya-hud-allocs" class="t-value ok">0</span>
+              <span class="t-sub">dynamic</span>
+            </div>
+            <div class="t-item">
+              <span class="t-label">Cache</span>
+              <span id="laya-badge-offline" class="t-value muted">Not cached</span>
+              <span id="laya-hud-weights" class="t-sub">218.1 MB</span>
+            </div>
+          </div>
+
+          <div class="loader-row">
+            <button id="laya-btn-load" class="btn primary" type="button">Load Model</button>
+            <select id="laya-backend-select" class="select" aria-label="Laya Execution Backend">
+              <option value="auto" selected>Auto (WebGPU)</option>
+              <option value="webgpu">WebGPU only</option>
+              <option value="wasm">WASM SIMD128</option>
+            </select>
+            <span class="loader-note">804 MB FP16 → <strong>218 MB</strong> (3.7× smaller) · <span id="laya-hud-vocab">50,368 vocab</span></span>
+
+            <details class="advanced-menu">
+              <summary>Custom URL / Local Folder / Cache</summary>
+              <div class="advanced-body">
+                <input
+                  id="laya-url-input"
+                  class="input mono"
+                  type="text"
+                  placeholder="Bundle base URL (kiri_graph.json, model.safetensors, tokenizer.json)"
+                  aria-label="Laya Model Bundle Base URL"
+                />
+                <div class="advanced-actions">
+                  <label class="btn sm" for="laya-local-folder-input">Local Folder…</label>
+                  <input id="laya-local-folder-input" type="file" webkitdirectory multiple hidden />
+                  <button id="laya-btn-clear-cache" class="btn sm" type="button">Clear Cache</button>
+                </div>
+              </div>
+            </details>
+          </div>
+
+          <div id="laya-progress-wrap" class="progress-wrap">
+            <div class="progress-meta">
+              <span id="laya-progress-label">Ready</span>
+              <span id="laya-progress-detail">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="laya-progress-fill" class="progress-fill"></div>
+            </div>
+          </div>
+
+          <div id="laya-presets" class="chips-row" aria-label="Laya Preset Scenarios"></div>
+
+          <div class="laya-grid">
+            <form id="laya-form" class="laya-col">
+              <div class="field-row">
+                <div class="field">
+                  <label class="field-label" for="laya-qtype">Type</label>
+                  <select id="laya-qtype" class="select">
+                    <option value="choice" selected>choice</option>
+                    <option value="score">score</option>
+                    <option value="noul">noul</option>
                   </select>
+                </div>
+                <div class="field grow">
+                  <label class="field-label" for="laya-ins">Question / Instruction</label>
+                  <input id="laya-ins" class="input" type="text" placeholder="What decision should Laya make?" />
+                </div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="laya-criteria">
+                  <span>Options / Criteria</span>
+                  <span id="laya-criteria-hint" class="field-hint">One per line: <code>key: description</code></span>
                 </label>
-                <label class="slider-label">
-                  <span>Max tokens: <strong id="max-tokens-val">160</strong></span>
-                  <input id="max-tokens-slider" type="range" min="32" max="384" step="32" value="160" />
+                <textarea id="laya-criteria" class="textarea mono" rows="4"></textarea>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="laya-state">
+                  <span>State</span>
+                  <span class="field-hint">JSON or plain text</span>
                 </label>
+                <textarea id="laya-state" class="textarea mono" rows="5"></textarea>
               </div>
-              <div class="control-group">
-                <button id="btn-reset-chat" class="btn">New Chat</button>
-                <button id="btn-stop-gen" class="btn danger" disabled>Stop</button>
+
+              <div class="form-footer">
+                <button id="laya-btn-run" type="submit" class="btn primary" disabled>Run Decision</button>
+                <span id="laya-run-status" class="run-status">Load the model to run decisions.</span>
               </div>
-            </div>
-
-            <div class="chips-bar" aria-label="Quick Prompts">
-              <button
-                class="chip"
-                data-prompt="Which is larger: 9.11 or 9.9? Explain concisely."
-              >
-                🧠 9.11 vs 9.9?
-              </button>
-              <button
-                class="chip"
-                data-prompt="Write a concise, idiomatic Rust function that computes the dot product of two f32 slices."
-              >
-                🦀 Rust Dot Product
-              </button>
-              <button
-                class="chip"
-                data-prompt="ブラウザ上でローカルAIを動かすメリットを3つ、簡潔に教えてください。"
-              >
-                🇯🇵 日本語で質問
-              </button>
-              <button
-                class="chip"
-                data-prompt="If 5 machines take 5 minutes to make 5 widgets, how long would 100 machines take to make 100 widgets?"
-              >
-                ⚡ Logic Puzzle
-              </button>
-            </div>
-
-            <div id="chat-thread" class="chat-thread" aria-live="polite">
-              <div class="empty-state" id="chat-empty">
-                <h3>Execute a KIRI-Optimized Qwen3-0.6B Bundle</h3>
-                <p>
-                  Click <strong>Load Model</strong> above (or select any local folder exported by
-                  <strong>KIRI Optimizer</strong>) to load <code>kiri_graph.json</code>,
-                  <code>model.safetensors</code>, and <code>tokenizer.json</code> directly into
-                  KIRI Runtime's WebGPU or WASM engine. “Model Cached” means the browser saved all
-                  three files locally.
-                </p>
-              </div>
-            </div>
-
-            <form id="chat-form" class="composer">
-              <textarea
-                id="chat-input"
-                rows="1"
-                placeholder="Ask anything in English or Japanese… (Enter to send, Shift+Enter for newline)"
-              ></textarea>
-              <button id="btn-send" type="submit" class="btn primary" disabled>Send</button>
             </form>
-          </div>
-        </div>
 
-        <!-- Embedded Laya Typed-Decisions Playground -->
-        <div id="demo-laya" class="demo-frame" role="tabpanel" aria-labelledby="demo-tab-laya" hidden>
-          <div class="demo-frame-header">
-            <div class="demo-frame-title">
-              <span class="pill violet">KIRI-Optimized Bundle</span>
-              <strong>Laya Typed-Decisions on KIRI Runtime</strong>
-              <span class="demo-frame-sub">Optimized 804 MB → 218 MB (3.7× smaller) · <code>choice</code> / <code>score</code> / <code>noul</code> · Calibrated Probabilities + Act/Escalate</span>
-            </div>
-            <div class="demo-frame-badges">
-              <span id="laya-badge-offline" class="pill">Not Cached</span>
-              <span class="pill ok"><span class="dot"></span>0 Bytes Sent</span>
-            </div>
-          </div>
-
-          <!-- Live Telemetry HUD -->
-          <div class="hud-grid" aria-label="Laya Live Inference Telemetry">
-            <div class="hud-card">
-              <div class="hud-label">Active Backend</div>
-              <div id="laya-hud-backend" class="hud-value accent">—</div>
-              <div id="laya-hud-backend-sub" class="hud-sub">WebGPU / WASM</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Decision Latency</div>
-              <div id="laya-hud-latency" class="hud-value">—</div>
-              <div id="laya-hud-latency-sub" class="hud-sub">decide / act_score</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Input Tokens</div>
-              <div id="laya-hud-seq" class="hud-value">—</div>
-              <div id="laya-hud-seq-sub" class="hud-sub">max 1024 · 32 markers</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Static Arena</div>
-              <div id="laya-hud-arena" class="hud-value">—</div>
-              <div id="laya-hud-ops" class="hud-sub">0 ops compiled</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Last Run Allocs</div>
-              <div id="laya-hud-allocs" class="hud-value emerald">0</div>
-              <div class="hud-sub">WASM / GPU buffers</div>
-            </div>
-            <div class="hud-card">
-              <div class="hud-label">Model Weights</div>
-              <div id="laya-hud-weights" class="hud-value">—</div>
-              <div id="laya-hud-vocab" class="hud-sub">50,368 vocab</div>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="loader-bar">
-              <input
-                id="laya-url-input"
-                class="url-input"
-                type="text"
-                placeholder="Bundle base URL (kiri_graph.json, model.safetensors, tokenizer.json)"
-                aria-label="Laya Model Bundle Base URL"
-              />
-              <select id="laya-backend-select" class="select-ctrl" aria-label="Laya Execution Backend">
-                <option value="auto" selected>Backend: Auto (WebGPU)</option>
-                <option value="webgpu">Backend: WebGPU Only</option>
-                <option value="wasm">Backend: WASM SIMD128</option>
-              </select>
-              <button id="laya-btn-load" class="btn primary">Load Model</button>
-              <label class="btn" for="laya-local-folder-input" title="Load a local exported Laya bundle folder from disk">
-                Local Folder…
-              </label>
-              <input
-                id="laya-local-folder-input"
-                type="file"
-                webkitdirectory
-                multiple
-                style="display: none"
-              />
-              <button id="laya-btn-clear-cache" class="btn" title="Clear cached model weights from browser storage">
-                Clear Cache
-              </button>
-            </div>
-
-            <div id="laya-progress-wrap" class="progress-wrap">
-              <div class="progress-meta">
-                <span id="laya-progress-label">Ready</span>
-                <span id="laya-progress-detail">0%</span>
-              </div>
-              <div class="progress-track">
-                <div id="laya-progress-fill" class="progress-fill"></div>
-              </div>
-            </div>
-
-            <div id="laya-presets" class="chips-bar" aria-label="Laya Preset Scenarios"></div>
-
-            <div class="laya-workspace">
-              <form id="laya-form" class="laya-input-pane">
-                <div class="laya-field">
-                  <label class="laya-label" for="laya-qtype">Question Type</label>
-                  <select id="laya-qtype" class="select-ctrl">
-                    <option value="choice" selected>choice — Pick one option</option>
-                    <option value="score">score — Ordinal rating levels</option>
-                    <option value="noul">noul — Calibrated true / false</option>
-                  </select>
-                </div>
-
-                <div class="laya-field">
-                  <label class="laya-label" for="laya-ins">Question / Instruction</label>
-                  <input
-                    id="laya-ins"
-                    class="laya-input"
-                    type="text"
-                    placeholder="What decision should Laya make?"
-                  />
-                </div>
-
-                <div id="laya-criteria-wrap" class="laya-field">
-                  <label class="laya-label" for="laya-criteria">
-                    Options / Criteria
-                    <span id="laya-criteria-hint" class="laya-hint">One per line: <code>key: description</code></span>
-                  </label>
-                  <textarea
-                    id="laya-criteria"
-                    class="laya-textarea"
-                    rows="4"
-                    placeholder="billing: Payments, refunds, invoices&#10;technical: Bugs, outages, API issues"
-                  ></textarea>
-                </div>
-
-                <div class="laya-field">
-                  <label class="laya-label" for="laya-state">
-                    Context / State
-                    <span class="laya-hint">JSON object/array or plain text</span>
-                  </label>
-                  <textarea
-                    id="laya-state"
-                    class="laya-textarea"
-                    rows="6"
-                    placeholder='{"ticket": "I was charged twice for invoice #4821."}'
-                  ></textarea>
-                </div>
-
-                <div class="laya-actions">
-                  <button id="laya-btn-run" type="submit" class="btn primary" disabled>Run Decision</button>
-                  <span id="laya-run-status" class="laya-status">Load the model to run decisions locally.</span>
-                </div>
-              </form>
-
-              <div id="laya-output" class="laya-output-pane" aria-live="polite">
-                <div class="empty-state">
-                  <h3>Execute a KIRI-Optimized Laya Bundle</h3>
-                  <p>
-                    Click <strong>Load Model</strong> above (or select a local exported bundle folder),
-                    then pick a preset or edit the question and state to get calibrated probabilities and
-                    an <code>act_score</code> decision (act vs. escalate) in a single non-autoregressive pass.
-                  </p>
-                </div>
+            <div id="laya-output" class="laya-result" aria-live="polite">
+              <div class="empty-state">
+                <p><strong>Laya Typed-Decisions</strong> outputs calibrated probabilities and an <code>act_score</code> decision in one forward pass.</p>
+                <p class="muted">Click <strong>Load Model</strong> above, then select a preset or edit the prompt.</p>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- SECTION 5: CROSS-PLATFORM BACKENDS -->
+      <!-- ARCHITECTURE & BENCHMARKS -->
       <section id="architecture" class="section">
         <div class="section-head">
-          <span class="section-kicker">Cross-Platform Execution</span>
-          <h2>One KIRI-optimized bundle, every hardware target</h2>
-          <p>
-            Export once from <strong>KIRI Optimizer</strong> and run the exact same Graph IR +
-            <code>.safetensors</code> bundle across browser and native backends with bit-consistent outputs.
-          </p>
+          <h2>Architecture &amp; Benchmarks</h2>
+          <p>Optimize once offline with <strong>kiri-opt</strong>. Ship a 2-file bundle to any target with <strong>kiri-runtime</strong>.</p>
         </div>
 
+        <ol class="flow-strip" aria-label="Pipeline">
+          <li>
+            <span class="flow-step">01</span>
+            <div>
+              <strong>kiri-opt</strong>
+              <span>Quantization (1bit–8bit), pruning, C++23 Graph IR passes</span>
+            </div>
+          </li>
+          <li class="flow-arrow" aria-hidden="true">→</li>
+          <li>
+            <span class="flow-step">02</span>
+            <div>
+              <strong>2-file bundle</strong>
+              <span><code>kiri_graph.json</code> + <code>model.safetensors</code></span>
+            </div>
+          </li>
+          <li class="flow-arrow" aria-hidden="true">→</li>
+          <li>
+            <span class="flow-step">03</span>
+            <div>
+              <strong>kiri-runtime</strong>
+              <span>Static arena · 0 allocs · WebGPU / WASM / C++ / Rust / Python</span>
+            </div>
+          </li>
+        </ol>
+
         <div class="table-wrap">
-          <table class="backend-table">
+          <table class="data-table">
             <thead>
               <tr>
-                <th>Target</th>
-                <th>Execution Backend</th>
-                <th>Runtime Dependencies</th>
-                <th>Highlights</th>
+                <th>Model</th>
+                <th>FP16 → KIRI</th>
+                <th>Static Arena</th>
+                <th>Chrome WebGPU</th>
+                <th>Run Allocs</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>Browser (GPU)</strong></td>
-                <td>Core WebGPU WGSL</td>
-                <td>None (pure ES modules)</td>
-                <td><code>requiredFeatures: []</code>, 3D workgroup tiling for 150k+ vocab</td>
+                <td>
+                  <strong>Qwen3-0.6B</strong>
+                  <div class="cell-sub">151,936 vocab · KV-cache · Thinking mode</div>
+                </td>
+                <td class="mono">1.2 GB → <strong>309 MB</strong> <span class="muted">(3.9×)</span></td>
+                <td class="mono">28.0 MB</td>
+                <td class="mono ok">~100 tok/s</td>
+                <td class="mono ok">0</td>
+                <td class="cell-action"><button class="link-btn" type="button" data-jump-demo="qwen">Try ↑</button></td>
               </tr>
               <tr>
-                <td><strong>Browser (CPU)</strong></td>
-                <td>Freestanding WASM32+SIMD128</td>
-                <td>None (0 host imports)</td>
-                <td>Single WASM binary, automatic fallback from WebGPU</td>
+                <td>
+                  <strong>Laya Typed-Decisions (421M)</strong>
+                  <div class="cell-sub">ModernBERT-large · choice / score / noul</div>
+                </td>
+                <td class="mono">804 MB → <strong>218 MB</strong> <span class="muted">(3.7×)</span></td>
+                <td class="mono">53.3 MB <span class="muted">(4.5 GB naive)</span></td>
+                <td class="mono ok">106–161 ms</td>
+                <td class="mono ok">0</td>
+                <td class="cell-action"><button class="link-btn" type="button" data-jump-demo="laya">Try ↑</button></td>
               </tr>
               <tr>
-                <td><strong>Native C / C++20</strong></td>
-                <td>SIMD + Accelerate / OpenBLAS / CUDA / Metal</td>
-                <td>C++20 compiler, CMake ≥ 3.18</td>
-                <td>Stable C11 ABI (<code>kiri_runtime.h</code>), zero-copy <code>mmap</code></td>
-              </tr>
-              <tr>
-                <td><strong>Rust</strong></td>
-                <td>Safe wrapper over C++20 core</td>
-                <td><code>cargo</code></td>
-                <td>Self-contained <code>kiri-runtime</code> + <code>kiri-runtime-sys</code> crates</td>
-              </tr>
-              <tr>
-                <td><strong>Python</strong></td>
-                <td>Native C ABI via ctypes</td>
-                <td>NumPy only (PyTorch optional)</td>
-                <td>Drop-in <code>BundleSession</code> &amp; optional PyTorch exporter</td>
+                <td>
+                  <strong>Streaming Bilingual ASR</strong>
+                  <div class="cell-sub">Chunked encoder (WebGPU) + decoder (WASM)</div>
+                </td>
+                <td class="mono">Multi-function bundle</td>
+                <td class="mono">47.1 MB</td>
+                <td class="mono ok">0.36× RTF</td>
+                <td class="mono ok">0</td>
+                <td class="cell-action"><span class="muted">—</span></td>
               </tr>
             </tbody>
           </table>
         </div>
+
+        <div class="notes-grid">
+          <div class="note-item">
+            <h3>Lower live memory, not just smaller files</h3>
+            <p>All activation lifetimes are planned into a single aligned static arena at load time — zero dynamic allocations during inference.</p>
+          </div>
+          <div class="note-item">
+            <h3>Fused quantized kernels</h3>
+            <p>Executes E8 lattice, W4/W8, FWHT, and low-rank residual ops directly with on-the-fly dequantization.</p>
+          </div>
+          <div class="note-item">
+            <h3>Core WebGPU + zero-import WASM</h3>
+            <p>Runs with <code>requiredFeatures: []</code> on WebGPU and falls back automatically to a freestanding ~802 KiB WASM32+SIMD128 binary.</p>
+          </div>
+          <div class="note-item">
+            <h3>Zero framework lock-in</h3>
+            <p>No PyTorch or optimizer needed in production. Load the same bundle from C/C++20, Rust, NumPy-only Python, or browsers.</p>
+          </div>
+        </div>
       </section>
 
-      <!-- SECTION 6: MULTI-LANGUAGE QUICK START -->
+      <!-- QUICK START -->
       <section id="quickstart" class="section">
         <div class="section-head">
-          <span class="section-kicker">Deploy Optimized Bundles</span>
-          <h2>Run your KIRI-optimized model in minutes</h2>
-          <p>
-            Point KIRI Runtime at any <code>kiri_graph.json</code> + <code>model.safetensors</code>
-            bundle exported by <strong>KIRI Optimizer</strong> — zero optimizer or training framework
-            dependencies required in production.
-          </p>
+          <h2>Quick Start</h2>
+          <p>Optimize a PyTorch model with <code>pip install kiri-opt</code>, then execute the bundle with <strong>kiri-runtime</strong>.</p>
         </div>
 
-        <div class="code-showcase">
+        <div class="code-box">
           <div class="code-tabs" role="tablist" aria-label="SDK Languages">
-            <button class="code-tab active" role="tab" aria-selected="true" data-lang="web">Browser (WebGPU / WASM)</button>
-            <button class="code-tab" role="tab" aria-selected="false" data-lang="python">Python (NumPy-only)</button>
-            <button class="code-tab" role="tab" aria-selected="false" data-lang="rust">Rust</button>
-            <button class="code-tab" role="tab" aria-selected="false" data-lang="cpp">C / C++20</button>
-            <button id="btn-copy-code" class="btn copy-btn" type="button">Copy</button>
+            <button class="code-tab active" role="tab" aria-selected="true" data-lang="web" type="button">Browser</button>
+            <button class="code-tab" role="tab" aria-selected="false" data-lang="python" type="button">Python</button>
+            <button class="code-tab" role="tab" aria-selected="false" data-lang="rust" type="button">Rust</button>
+            <button class="code-tab" role="tab" aria-selected="false" data-lang="cpp" type="button">C / C++20</button>
+            <button id="btn-copy-code" class="btn sm copy-btn" type="button">Copy</button>
           </div>
 
           <pre class="code-pane active" data-lang-pane="web"><code>import { KiriBundleSession } from "@yieldspace/kiri-runtime";
 
-// Load a bundle exported by KIRI Optimizer
 const bundle = await KiriBundleSession.load(
   "./kiri_graph.json",
   "./model.safetensors",
   { backend: "auto" } // WebGPU with automatic WASM fallback
-);
-
-await bundle.runPipeline(
-  { input_ids: { data: BigInt64Array.from(promptIds, BigInt), shape: [1, promptIds.length] } },
-  {
-    maxTokens: 160,
-    onToken: (tokenId, stats) => console.log(tokenId, `${stats.tokPerSec.toFixed(1)} tok/s`),
-  }
 );</code></pre>
 
-          <pre class="code-pane" data-lang-pane="python"><code># Install (NumPy-only inference — no PyTorch or optimizer required)
-pip install kiri-runtime
+          <pre class="code-pane" data-lang-pane="python"><code>pip install kiri-runtime  # NumPy only (no PyTorch required)
 
 from kiri_runtime import BundleSession
 import numpy as np
 
-# Load a bundle exported by KIRI Optimizer
 with BundleSession.load("kiri_graph.json") as sess:
-    out = sess.run_pipeline(
-        {"input_ids": np.array([[151644, 872, 198]], dtype=np.int64)},
-        max_tokens=128,
-        on_token=lambda tok, info: print(tok, f"{info['tok_per_sec']:.1f} tok/s"),
-    )</code></pre>
+    out = sess.call("main", {"x": np.random.randn(1, 16, 64).astype(np.float32)})</code></pre>
 
-          <pre class="code-pane" data-lang-pane="rust"><code>// Cargo.toml: kiri-runtime = "0.1"
-use kiri_runtime::Session;
+          <pre class="code-pane" data-lang-pane="rust"><code>use kiri_runtime::Session;
 
-fn main() -> Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
-    // Load a model bundle exported by KIRI Optimizer
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
     let mut sess = Session::load("kiri_graph.json", "model.safetensors")?;
-    let input = [0.5_f32, -0.25, 1.0, -0.75];
-    sess.set_input_f32("x", &amp;input, &amp;[1, 4])?;
+    sess.set_input_f32("x", &amp;[0.5, -0.25, 1.0, -0.75], &amp;[1, 4])?;
     sess.run()?;
     let out = sess.get_output_f32("y")?;
     println!("y = {:?}", out);
@@ -794,47 +471,29 @@ fn main() -> Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
 }</code></pre>
 
           <pre class="code-pane" data-lang-pane="cpp"><code>#include "kiri_runtime.h"
-#include &lt;stdio.h&gt;
 
-int main(void) {
-    // Load a model bundle exported by KIRI Optimizer
-    KiriSession* sess = kiri_session_load("kiri_graph.json", "model.safetensors");
-    const float input[4] = {0.5f, -0.25f, 1.0f, -0.75f};
-    const int64_t shape[2] = {1, 4};
+KiriSession* sess = kiri_session_load("kiri_graph.json", "model.safetensors");
+const float input[4] = {0.5f, -0.25f, 1.0f, -0.75f};
+const int64_t shape[2] = {1, 4};
 
-    if (!sess) return 1;
-    if (kiri_session_set_input_f32(sess, "x", input, shape, 2) != KIRI_OK ||
-        kiri_session_run(sess) != KIRI_OK) {
-        kiri_session_free(sess);
-        return 1;
-    }
-
-    const float* out = NULL;
-    int64_t out_shape[KIRI_MAX_RANK];
-    int out_ndim = 0;
-    if (kiri_session_get_output_f32(sess, "y", &amp;out, out_shape, &amp;out_ndim) != KIRI_OK) {
-        kiri_session_free(sess);
-        return 1;
-    }
-    printf("y[0] = %.6f\n", out[0]);
-    kiri_session_free(sess);
-    return 0;
-}</code></pre>
+kiri_session_set_input_f32(sess, "x", input, shape, 2);
+kiri_session_run(sess);
+// read outputs with kiri_session_get_output_f32(...)
+kiri_session_free(sess);</code></pre>
         </div>
       </section>
 
       <footer class="footer">
-        <div class="footer-left">
-          <strong>KIRI Runtime</strong> · Dedicated runtime for KIRI-optimized models · Apache-2.0 License · Built by Yieldspace
-        </div>
+        <span><strong>KIRI Runtime</strong> · Apache-2.0 · Yieldspace</span>
         <div class="footer-links">
-          <a href="https://github.com/yieldspace/kiri-runtime" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/yieldspace/kiri" target="_blank" rel="noopener noreferrer">kiri-opt</a>
+          <a href="https://github.com/yieldspace/kiri-runtime" target="_blank" rel="noopener noreferrer">kiri-runtime</a>
           <a href="https://github.com/yieldspace/kiri-runtime/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
           <a href="https://github.com/yieldspace/kiri-runtime/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
-          <a href="https://github.com/yieldspace/kiri-runtime/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>
+          <a href="https://github.com/yieldspace/kiri-runtime/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
         </div>
       </footer>
-    </div>
+    </main>
 
     <script type="module" src="./app.mjs"></script>
   </body>
