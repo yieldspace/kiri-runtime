@@ -57,6 +57,9 @@ _LAZY_TORCH_EXPORTS: Dict[str, Tuple[str, str]] = {
     "shared_basis_cache_enabled": ("kiri_runtime.layers.compiled", "shared_basis_cache_enabled"),
     "shared_basis_cache_stats": ("kiri_runtime.layers.compiled", "shared_basis_cache_stats"),
     "shared_basis_scope": ("kiri_runtime.layers.compiled", "shared_basis_scope"),
+    # Cross-Tower Residual Layers
+    "CrossResidualLinear": ("kiri_runtime.layers.cross_residual", "CrossResidualLinear"),
+    "CrossResidualEmbedding": ("kiri_runtime.layers.cross_residual", "CrossResidualEmbedding"),
     # LRQ, RoPE & Universal Op Layers
     "LRQConv1d": ("kiri_runtime.layers.lrq", "LRQConv1d"),
     "LRQLinear": ("kiri_runtime.layers.lrq", "LRQLinear"),

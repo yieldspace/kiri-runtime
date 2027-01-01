@@ -1424,6 +1424,12 @@ export async function loadKiriWebGPU(options = {}) {
   const requiredLimits = limits?.maxComputeInvocationsPerWorkgroup >= 512 && limits.maxComputeWorkgroupSizeX >= 512
     ? { maxComputeInvocationsPerWorkgroup: 512, maxComputeWorkgroupSizeX: 512 }
     : {};
+  if (limits?.maxBufferSize > 268435456) {
+    requiredLimits.maxBufferSize = Math.min(limits.maxBufferSize, 2147483648);
+  }
+  if (limits?.maxStorageBufferBindingSize > 134217728) {
+    requiredLimits.maxStorageBufferBindingSize = Math.min(limits.maxStorageBufferBindingSize, 1073741824);
+  }
   const device = opts.device || (await adapter.requestDevice({ requiredFeatures: [], requiredLimits }));
   let runtime;
   try {

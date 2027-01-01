@@ -159,6 +159,24 @@ def _is_affine_bypass_ffn(mod: nn.Module) -> bool:
     )
 
 
+def _is_cross_residual_linear(mod: nn.Module) -> bool:
+    return (
+        mod.__class__.__name__ == "CrossResidualLinear"
+        and hasattr(mod, "base")
+        and hasattr(mod, "delta")
+        and hasattr(mod, "alpha")
+    )
+
+
+def _is_cross_residual_embedding(mod: nn.Module) -> bool:
+    return (
+        mod.__class__.__name__ == "CrossResidualEmbedding"
+        and hasattr(mod, "base")
+        and hasattr(mod, "delta")
+        and hasattr(mod, "alpha")
+    )
+
+
 def _is_licm_cached_linear(mod: nn.Module) -> bool:
     if isinstance(mod, LICMCachedLinear):
         return True
@@ -1072,11 +1090,18 @@ class _GraphBuilder:
                 "linear", [x_traced.kiri_tid], out_raw, weights=w_map, out_name=f"{prefix}.out", sym_exprs=out_sym
             )
 
-        scales = mod._effective_scales() if hasattr(mod, "_effective_scales") else mod.scales
-        w_map: Dict[str, str] = {
-            "codes": self.add_weight(f"{prefix}.codes", mod.codes),
-            "scales": self.add_weight(f"{prefix}.scales", scales),
-        }
+        if getattr(mod, "scale_row", None) is not None and mod.scales.dtype == torch.uint8:
+            w_map: Dict[str, str] = {
+                "codes": self.add_weight(f"{prefix}.codes", mod.codes),
+                "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+                "scale_row": self.add_weight(f"{prefix}.scale_row", mod.scale_row),
+            }
+        else:
+            scales = mod._effective_scales() if hasattr(mod, "_effective_scales") else mod.scales
+            w_map = {
+                "codes": self.add_weight(f"{prefix}.codes", mod.codes),
+                "scales": self.add_weight(f"{prefix}.scales", scales),
+            }
         attrs: Dict[str, Any] = {
             "k_level": int(mod.spec.e8_k),
             "group_blocks": int(mod.group_blocks),
@@ -1392,6 +1417,63 @@ class _GraphBuilder:
             sym_exprs=out_sym,
         )
 
+    def _emit_cross_residual_linear(
+        self,
+        mod: Any,
+        x_t: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        base_out_raw = out_raw.clone()
+        delta_out_raw = out_raw.clone()
+        base_t = self._emit_linear_like(mod.base, x_t, f"{prefix}.base", base_out_raw)
+        delta_t = self._emit_linear_like(mod.delta, x_t, f"{prefix}.delta", delta_out_raw)
+        alpha_shape = [1] * (out_raw.ndim - 1) + [int(mod.alpha.numel())]
+        alpha_raw = mod.alpha.detach().to(device=out_raw.device, dtype=torch.float32).reshape(alpha_shape).contiguous()
+        alpha_key = self.add_weight(f"{prefix}.alpha", alpha_raw, force_f32=True)
+        alpha_t = self.emit_op(
+            "constant", [], alpha_raw, weights={"value": alpha_key}, dtype_override="f32", sym_exprs=alpha_shape
+        )
+        base_sym = self.get_sym_exprs(base_t.kiri_tid)
+        scaled_t = self.emit_op("mul", [base_t.kiri_tid, alpha_t.kiri_tid], base_out_raw, sym_exprs=base_sym)
+        return self.emit_op(
+            "add", [scaled_t.kiri_tid, delta_t.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=base_sym
+        )
+
+    def _emit_cross_residual_embedding(
+        self,
+        mod: Any,
+        x_t: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+        in_sym: List[SymDim],
+    ) -> "_TracedTensor":
+        def _emit_emb(em: nn.Module, ep: str, raw: torch.Tensor) -> "_TracedTensor":
+            if _is_seed_vq_embedding(em):
+                return self._emit_seed_vq_embedding(em, x_t, ep, raw, in_sym)
+            if _is_quantized_embedding(em):
+                return self._emit_quantized_embedding(em, x_t, ep, raw, in_sym)
+            if isinstance(em, nn.Embedding):
+                wm = {"weight": self.add_weight(f"{ep}.weight", em.weight, force_f32=True)}
+                return self.emit_op(
+                    "embedding", [x_t.kiri_tid], raw, weights=wm, out_name=f"{ep}.out", sym_exprs=list(in_sym) + [int(em.embedding_dim)]
+                )
+            raise TypeError(f"Unsupported embedding sub-module in CrossResidualEmbedding: {type(em)!r}")
+
+        base_t = _emit_emb(mod.base, f"{prefix}.base", out_raw.clone())
+        delta_t = _emit_emb(mod.delta, f"{prefix}.delta", out_raw.clone())
+        alpha_shape = [1] * (out_raw.ndim - 1) + [int(mod.alpha.numel())]
+        alpha_raw = mod.alpha.detach().to(device=out_raw.device, dtype=torch.float32).reshape(alpha_shape).contiguous()
+        alpha_key = self.add_weight(f"{prefix}.alpha", alpha_raw, force_f32=True)
+        alpha_t = self.emit_op(
+            "constant", [], alpha_raw, weights={"value": alpha_key}, dtype_override="f32", sym_exprs=alpha_shape
+        )
+        base_sym = self.get_sym_exprs(base_t.kiri_tid)
+        scaled_t = self.emit_op("mul", [base_t.kiri_tid, alpha_t.kiri_tid], out_raw.clone(), sym_exprs=base_sym)
+        return self.emit_op(
+            "add", [scaled_t.kiri_tid, delta_t.kiri_tid], out_raw, out_name=f"{prefix}.out", sym_exprs=base_sym
+        )
+
     def _emit_leaf_module(
         self,
         mod: nn.Module,
@@ -1418,6 +1500,12 @@ class _GraphBuilder:
 
         if _is_seed_vq_conv1d(mod) or _is_quantized_conv1d(mod) or _is_lrq_conv1d(mod):
             return self._emit_conv1d_like(mod, x_t, prefix, out_raw)
+
+        if _is_cross_residual_linear(mod):
+            return self._emit_cross_residual_linear(mod, x_t, prefix, out_raw)
+
+        if _is_cross_residual_embedding(mod):
+            return self._emit_cross_residual_embedding(mod, x_t, prefix, out_raw, in_sym)
 
         if _is_affine_bypass_ffn(mod):
             return self._emit_affine_bypass_ffn(mod, x_t, prefix, out_raw)
@@ -2006,6 +2094,8 @@ def _is_leaf_module(mod: nn.Module) -> bool:
         or _is_lrq_linear(mod)
         or _is_lrq_conv1d(mod)
         or _is_shared_basis_linear(mod)
+        or _is_cross_residual_linear(mod)
+        or _is_cross_residual_embedding(mod)
         or _is_affine_bypass_ffn(mod)
         or _is_licm_cached_linear(mod)
         or _is_factorized_linear(mod)

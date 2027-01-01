@@ -12,6 +12,7 @@ from kiri_runtime.layers.compiled import (
     shared_basis_cache_stats,
     shared_basis_scope,
 )
+from kiri_runtime.layers.cross_residual import CrossResidualEmbedding, CrossResidualLinear
 from kiri_runtime.layers.lrq import LRQConv1d, LRQLinear
 from kiri_runtime.layers.ops import ISTFT, STFT, KVCacheUpdate, LengthRegulate, RelShift
 from kiri_runtime.layers.rope import RoPE
@@ -79,6 +80,8 @@ __all__ = [
     "QuantizedLinear",
     "QuantizedConv1d",
     "QuantizedEmbedding",
+    "CrossResidualLinear",
+    "CrossResidualEmbedding",
     "pack_int4",
     "unpack_int4",
     "weight_bytes",
