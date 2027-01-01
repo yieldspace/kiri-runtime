@@ -103,6 +103,10 @@ public:
         (void)sess; (void)tensor_idx;
         return KIRI_OK;
     }
+    // The compile plan, not the previous run's dispatch counters, decides
+    // whether a backend may call CPU operators in this session.
+    virtual bool needs_cpu_workspace() const noexcept { return true; }
+    virtual size_t device_scratch_bytes() const noexcept { return 0; }
     virtual size_t repacked_bytes() const noexcept { return 0; }
     virtual uint32_t gpu_ops_dispatched() const noexcept { return 0; }
     virtual uint32_t cpu_fallback_ops() const noexcept { return 0; }

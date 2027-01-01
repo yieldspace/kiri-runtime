@@ -49,11 +49,82 @@ struct ScratchPlan {
     bool uses_e8 = false;
 };
 
+// Symmetric one-row projections can consume scales and bias directly.
+bool gemv_inline_params(bool w4, int n, int k, int group_size, int scale_dtype, int bias_dtype) noexcept;
+
+#if defined(__x86_64__) && !defined(_MSC_VER)
+bool w8_gemv_split(int rows, int k, int group) noexcept;
+#endif
+
+// Immutable canonical E8 tables. K2 is FP32, K3 and K4 are signed
+// integer coordinates in units of one quarter.
+const void* raw_e8_codebook(int level);
+
 struct ScratchBuf;
 bool prepare_scratch(ScratchBuf*& storage, const ScratchPlan& plan);
 size_t scratch_bytes(const ScratchBuf& storage) noexcept;
 void free_scratch(ScratchBuf* storage) noexcept;
 
+#if defined(__wasm__)
+// A GEMV tile keeps converted scales (and optional zeros) in L1. Keep its
+// row count divisible by four so the last partial SIMD row occurs only once.
+inline int wasm_linear_tile_rows(int m, int n, int groups) {
+    if (m != 1 || groups <= 0) return n;
+    constexpr int scale_elements = 16 * 1024 / sizeof(float);
+    int rows = (scale_elements / groups) & ~3;
+    if (rows < 4) rows = 4;
+    return n < rows ? n : rows;
+}
+
+#if defined(__wasm_simd128__)
+// Symmetric, complete SIMD groups for the causal prefix. Keep the working
+// set bounded independently of the model width and prompt length.
+constexpr int wasm_prefill_max_group = 256;
+inline int wasm_prefill_group(bool w4, int k, int group_size) {
+    int g = group_size <= 0 || group_size >= k ? k : group_size;
+    int mask = w4 ? 15 : 7;
+    return g > wasm_prefill_max_group || ((k | g) & mask) ? 0 : g;
+}
+inline int wasm_prefill_e8_group(int k, int blocks) {
+    int b = blocks <= 0 || blocks >= k / 8 ? k / 8 : blocks;
+    return (k & 7) || b > wasm_prefill_max_group / 8 ? 0 : 8 * b;
+}
+struct WasmPrefillE8 {
+    int level;
+    const int8_t* signs;
+    int block_size;
+};
+int wasm_prefill_linear(bool w4, int m, int n, int k, const void* x, int x_dtype,
+                        const uint8_t* q, const void* scales, int scale_dtype,
+                        const void* bias, int bias_dtype, void* out, int group, bool reuse_input,
+                        const WasmPrefillE8* e8 = nullptr);
+#endif
+#endif
+
+// Non-owning slices of a horizontally fused linear. Their backing store is
+// the session's safetensors file, including when shared by bundle functions.
+struct LinearWeights {
+    const uint8_t* qweight;
+    const void* scales;
+};
+int horizontal_linear(
+    bool w4, int M, int K, int group_size, const void* x, int x_dtype, int s_dtype,
+    int count, const int* widths, const LinearWeights* weights, uint8_t* const* outputs);
+
+#if !defined(__wasm__)
+// Returns -1 when a scalar selection is needed.
+int try_argmax(const uint8_t* values, int dtype, size_t n);
+bool try_softmax_f32(float* row, int n);
+bool try_transpose_f32(const float* src, float* dst, size_t batches, size_t rows, size_t cols);
+// Number of vectorized elements (the caller handles any scalar tail).
+int sigmoid_gate_f32(const float* a, const float* gate, const float* up, float* out, int n);
+bool try_rms_f32(const float* a, const float* b, float* sum_out, float* out, int n,
+                 float eps, const uint8_t* gamma, int dtype);
+// Internal CPU fast path. Returns false without writing C when unsupported.
+bool try_matmul_f32(
+    bool trans_b, int m, int n, int k, const float* a, int lda,
+    const void* b, int ldb, int b_dtype, float* c, int ldc, float alpha, float beta);
+#endif
 class ScratchScope {
     ScratchBuf* previous;
 public:
