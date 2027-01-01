@@ -23,10 +23,18 @@ CORE_FILES: Tuple[str, ...] = (
     "include/kiri_runtime.h",
     "core/kiri_common.hpp",
     "core/kiri_wasm_compat.hpp",
+    "core/kiri_e8_decode.hpp",
+    "core/kiri_wasm_simd.hpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
     "core/kiri_cpu_kernels.cpp",
     "core/kiri_graph_executor.cpp",
+    "core/kiri_session_internal.hpp",
+    "core/hal/kiri_device.hpp",
+    "core/graph/kiri_runtime_fusion.hpp",
+    "core/backends/metal/kiri_metal_backend.hpp",
+    "core/backends/metal/kiri_metal_kernels_src.hpp",
+    "core/backends/metal/kiri_metal_executor.mm",
 )
 
 LICENSE_TARGETS: Tuple[str, ...] = (

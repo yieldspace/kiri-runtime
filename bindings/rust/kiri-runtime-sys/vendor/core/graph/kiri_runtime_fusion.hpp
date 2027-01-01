@@ -249,7 +249,7 @@ inline bool replan_arena_for_compiled_ops(
 } // namespace detail
 
 template <typename SessionT>
-inline bool apply_runtime_fusion(SessionT& sess, size_t& max_scratch_bytes, Str& err) {
+inline bool apply_runtime_fusion(SessionT& sess, Str& err) {
     const GraphIR& g = sess.graph;
     const size_t n_ops = sess.ops.size();
     const size_t n_tensors = g.tensors.size();
@@ -365,9 +365,6 @@ inline bool apply_runtime_fusion(SessionT& sess, size_t& max_scratch_bytes, Str&
     // Pass D: Horizontal Linear Fusion (QKV / Gate+Up) for W4Linear / W8Linear
     // ------------------------------------------------------------------
     if (sess.options.enable_repack != 0) {
-        size_t max_groups = n_ops / 2 + 1;
-        sess.owned_tensor_views.reserve(max_groups * 2);
-
         for (size_t i0 = 0; i0 < n_ops; ++i0) {
             CompiledOp& base = sess.ops[i0];
             if (base.kind != OpKind::W4Linear && base.kind != OpKind::W8Linear) continue;
@@ -431,70 +428,24 @@ inline bool apply_runtime_fusion(SessionT& sess, size_t& max_scratch_bytes, Str&
             if (n_tot64 <= 0 || int64_t(base.M) * n_tot64 > max_index) continue;
             const int n_tot = static_cast<int>(n_tot64);
 
-            const size_t w0_row_bytes = static_cast<size_t>(base.w0->shape[1]) * dtype_nbytes(base.w0->dtype);
-            const size_t w1_row_bytes = static_cast<size_t>(base.w1->shape[1]) * dtype_nbytes(base.w1->dtype);
-            const size_t total_w0_bytes = static_cast<size_t>(n_tot) * w0_row_bytes;
-            const size_t total_w1_bytes = static_cast<size_t>(n_tot) * w1_row_bytes;
-            uint8_t* w0_buf = static_cast<uint8_t*>(alloc_aligned64(total_w0_bytes));
-            uint8_t* w1_buf = static_cast<uint8_t*>(alloc_aligned64(total_w1_bytes));
-            if (!w0_buf || !w1_buf) {
-                free_aligned64(w0_buf);
-                free_aligned64(w1_buf);
-                continue;
-            }
-            size_t off0 = 0, off1 = 0;
-            for (int k = 0; k < gcnt; ++k) {
-                const CompiledOp& ok = sess.ops[grp_idx[k]];
-                const size_t b0 = static_cast<size_t>(ok.N) * w0_row_bytes;
-                const size_t b1 = static_cast<size_t>(ok.N) * w1_row_bytes;
-                mem_copy(w0_buf + off0, ok.w0->ptr, b0);
-                mem_copy(w1_buf + off1, ok.w1->ptr, b1);
-                off0 += b0;
-                off1 += b1;
-            }
-            sess.owned_aligned_bufs.push_back(w0_buf);
-            sess.owned_aligned_bufs.push_back(w1_buf);
-
-            TensorView tv0;
-            tv0.dtype = base.w0->dtype;
-            tv0.shape.clear();
-            tv0.shape.push_back(n_tot64);
-            tv0.shape.push_back(base.w0->shape[1]);
-            tv0.ptr = w0_buf;
-            tv0.nbytes = total_w0_bytes;
-            TensorView tv1;
-            tv1.dtype = base.w1->dtype;
-            tv1.shape.clear();
-            tv1.shape.push_back(n_tot64);
-            tv1.shape.push_back(base.w1->shape[1]);
-            tv1.ptr = w1_buf;
-            tv1.nbytes = total_w1_bytes;
-
-            sess.owned_tensor_views.push_back(kiri::move_val(tv0));
-            const TensorView* p_tv0 = &sess.owned_tensor_views.back();
-            sess.owned_tensor_views.push_back(kiri::move_val(tv1));
-            const TensorView* p_tv1 = &sess.owned_tensor_views.back();
-
+            // Preserve the original slices. Materializing a second set of
+            // weights here can exhaust the host (especially a WASM heap)
+            // before the device backend even gets to plan its storage.
             base.horiz_count = gcnt;
             for (int k = 0; k < gcnt; ++k) {
                 const CompiledOp& ok = sess.ops[grp_idx[k]];
                 base.horiz_N[k] = ok.N;
                 base.horiz_out_tidx[k] = ok.out_tensor_idx;
                 base.horiz_out_ptrs[k] = nullptr; // populated after arena allocation
+                base.horiz_ops[k] = grp_idx[k];
             }
             base.N = n_tot;
             base.out_numel = static_cast<size_t>(base.M) * static_cast<size_t>(n_tot);
-            base.w0 = p_tv0;
-            base.w1 = p_tv1;
-
-            const size_t need_scratch = static_cast<size_t>(base.M) * static_cast<size_t>(n_tot) * dtype_nbytes(base.out_dtype);
-            if (need_scratch > max_scratch_bytes) max_scratch_bytes = need_scratch;
 
             for (int k = 1; k < gcnt; ++k) {
                 sess.ops[grp_idx[k]].kind = OpKind::Nop;
             }
             stats.fused_horiz_linears += static_cast<uint32_t>(gcnt - 1);
-            stats.repacked_bytes += total_w0_bytes + total_w1_bytes;
         }
     }
 

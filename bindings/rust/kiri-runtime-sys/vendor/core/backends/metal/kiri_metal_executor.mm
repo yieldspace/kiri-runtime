@@ -221,9 +221,12 @@ struct MetalContext {
                     return;
                 }
                 MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
                 if (@available(macOS 15.0, *)) {
                     opts.mathMode = MTLMathModeFast;
-                } else {
+                } else
+#endif
+                {
                     #pragma clang diagnostic push
                     #pragma clang diagnostic ignored "-Wdeprecated-declarations"
                     opts.fastMathEnabled = YES;
@@ -447,6 +450,36 @@ public:
             return {nil, off};
         };
 
+        // Grouped projections can refer directly to consecutive file ranges.
+        // Otherwise gather once in the Metal buffer, never in session-owned RAM.
+        auto resolve_group = [&](const CompiledOp& op, bool scales) -> BufRef {
+            const auto* first = scales ? op.w1 : op.w0;
+            if (!op.horiz_count) return resolve_weight(first);
+            size_t bytes = 0;
+            bool contiguous = true;
+            for (int k = 0; k < op.horiz_count; ++k) {
+                const auto& part = sess.ops[op.horiz_ops[k]];
+                const auto* tv = scales ? part.w1 : part.w0;
+                contiguous &= uintptr_t(tv->ptr) == uintptr_t(first->ptr) + bytes;
+                bytes += tv->nbytes;
+            }
+            if (contiguous && weights_buf_ && raw_ptr && first->ptr >= raw_ptr &&
+                first->ptr + bytes <= raw_ptr + raw_sz && ((first->ptr - raw_ptr) & 7) == 0)
+                return resolve_weight(first);
+
+            const size_t off = align_up_sz(extra_staging.size(), 64);
+            extra_staging.resize(off + bytes);
+            auto* dst = extra_staging.data() + off;
+            for (int k = 0; k < op.horiz_count; ++k) {
+                const auto& part = sess.ops[op.horiz_ops[k]];
+                const auto* tv = scales ? part.w1 : part.w0;
+                std::memcpy(dst, tv->ptr, tv->nbytes);
+                dst += tv->nbytes;
+            }
+            repacked_bytes_ += bytes;
+            return {nil, off};
+        };
+
         std::vector<size_t> rope_extra_off(sess.rope_tables.size(), 0);
         for (size_t i = 0; i < sess.rope_tables.size(); ++i) {
             const auto& tab = sess.rope_tables[i];
@@ -466,8 +499,12 @@ public:
         for (size_t i = 0; i < sess.ops.size(); ++i) {
             const CompiledOp& op = sess.ops[i];
             MetalOpBinding& b = bindings_[i];
-            b.w[0] = resolve_weight(op.w0);
-            b.w[1] = resolve_weight(op.w1);
+            if (op.kind == OpKind::Nop) {
+                b.gpu_supported = true;
+                continue;
+            }
+            b.w[0] = resolve_group(op, false);
+            b.w[1] = resolve_group(op, true);
             b.w[2] = resolve_weight(op.w2);
             b.w[3] = resolve_weight(op.w3);
             b.w[4] = resolve_weight(op.w4);
@@ -478,11 +515,18 @@ public:
                 b.rope_inv_freq = {nil, rope_extra_off[static_cast<size_t>(op.rope_table_idx)]};
             }
             b.gpu_supported = check_op_supported(op);
+            if (op.kind == OpKind::Sdpa) {
+                // The register arrays must fit the largest runtime width.
+                const auto& q = sess.graph.tensors[op.in_tensor_idx[0]].max_shape;
+                const auto& v = sess.graph.tensors[op.in_tensor_idx[2]].max_shape;
+                b.gpu_supported = b.gpu_supported && q.back() <= 256 && v.back() <= 256;
+            }
             if (op.kind == OpKind::E8Linear && b.gpu_supported) {
                 if (!ctx.ensure_e8_lut(op.k_level)) {
                     b.gpu_supported = false;
                 } else if (op.w2 != nullptr && !op.flag0) {
-                    const size_t need = static_cast<size_t>(op.M) * op.K * dtype_nbytes(op.in_dtypes[0]);
+                    const size_t need = size_t(sess.graph.tensors[op.in_tensor_idx[0]].numel()) *
+                                        dtype_nbytes(op.in_dtypes[0]);
                     if (need > max_fwht_scratch) max_fwht_scratch = need;
                 }
             }
@@ -576,6 +620,7 @@ public:
                     }
                 }
                 if (op.kind == OpKind::Nop) continue;
+                if (!op.out_numel && op.kind != OpKind::KvCacheUpdate && op.kind != OpKind::LengthRegulate) continue;
                 if (op.kind == OpKind::Reshape && op.is_zero_copy_reshape) continue;
 
                 const MetalOpBinding& b = bindings_[i];
@@ -913,7 +958,7 @@ private:
                 [enc setBuffer:arena_buf_ offset:(op.fused_residual ? arena_off(sess, op.in_tensor_idx[1]) : 0) atIndex:6];
                 [enc setBytes:&p length:sizeof(p) atIndex:7];
 
-                if (p.M == 1u) {
+                if (p.M == 1u && (p.K & 7u) == 0u) {
                     [enc setComputePipelineState:ctx.pso_e8_gemv_m1];
                     const NSUInteger tg = static_cast<NSUInteger>((p.N + 3u) / 4u);
                     [enc dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1061,7 +1106,9 @@ private:
                            (op.kind == OpKind::Sub) ? 1u :
                            (op.kind == OpKind::Mul) ? 2u :
                            (op.kind == OpKind::Div) ? 3u : 4u;
-                p.ndim = (op.ndim > 0 && op.in_numels[0] != op.in_numels[1]) ? static_cast<uint32_t>(op.ndim) : 0u;
+                const bool needs_bcast = (op.ndim > 0) &&
+                    (op.in_numels[0] != op.out_numel || op.in_numels[1] != op.out_numel);
+                p.ndim = needs_bcast ? static_cast<uint32_t>(op.ndim) : 0u;
                 if (p.ndim > 0u) {
                     for (uint32_t d = 0; d < p.ndim; ++d) {
                         p.strides_a[d] = op.strides_a[d];

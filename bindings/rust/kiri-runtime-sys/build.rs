@@ -7,6 +7,8 @@ const WATCHED_CORE_FILES: &[&str] = &[
     "include/kiri_runtime.h",
     "core/kiri_common.hpp",
     "core/kiri_wasm_compat.hpp",
+    "core/kiri_e8_decode.hpp",
+    "core/kiri_wasm_simd.hpp",
     "core/kiri_cpu_kernels.cpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
@@ -425,7 +427,9 @@ fn compile_static_lib_unix(
         core_dir.join("kiri_graph_executor.cpp"),
     ];
     let use_metal = (target_os == "macos" || target_os == "ios")
-        && core_dir.join("backends/metal/kiri_metal_executor.mm").is_file();
+        && core_dir
+            .join("backends/metal/kiri_metal_executor.mm")
+            .is_file();
     if use_metal {
         sources.push(core_dir.join("backends/metal/kiri_metal_executor.mm"));
     }
@@ -446,9 +450,7 @@ fn compile_static_lib_unix(
 
         let mut cmd = Command::new(&cxx);
         if src.extension().and_then(|e| e.to_str()) == Some("mm") {
-            cmd.arg("-x")
-                .arg("objective-c++")
-                .arg("-fobjc-arc");
+            cmd.arg("-x").arg("objective-c++").arg("-fobjc-arc");
         }
         cmd.arg("-std=c++20")
             .arg("-O3")

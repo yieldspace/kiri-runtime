@@ -25,6 +25,8 @@ inline float load_f32(device const uchar* ptr, uint64_t idx, uint dt) {
     if (dt == 1u) return float(((device const half*)ptr)[idx]);
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
     if (dt == 2u) return float(((device const bfloat*)ptr)[idx]);
+#else
+    if (dt == 2u) return as_type<float>(uint(((device const ushort*)ptr)[idx]) << 16u);
 #endif
     if (dt == 3u) return float(((device const char*)ptr)[idx]);
     if (dt == 4u) return float(((device const uchar*)ptr)[idx]);
@@ -37,9 +39,14 @@ inline void store_f32(device uchar* ptr, uint64_t idx, uint dt, float v) {
         ((device float*)ptr)[idx] = v;
     } else if (dt == 1u) {
         ((device half*)ptr)[idx] = half(v);
-#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
     } else if (dt == 2u) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
         ((device bfloat*)ptr)[idx] = bfloat(v);
+#else
+        const uint bits = as_type<uint>(v);
+        const uint hi = bits >> 16u;
+        const uint rounded = (bits + 0x7fffu + (hi & 1u)) >> 16u;
+        ((device ushort*)ptr)[idx] = ushort((bits & 0x7fffffffu) > 0x7f800000u ? (hi | 0x40u) : rounded);
 #endif
     } else if (dt == 5u) {
         ((device int*)ptr)[idx] = int(v);
@@ -174,9 +181,6 @@ kernel void kiri_w4_gemv_m1_sym_f32(
         device const uint2* r2 = (device const uint2*)(qw + uint64_t(base_n + 2u) * p.packed_stride);
         device const uint2* r3 = (device const uint2*)(qw + uint64_t(base_n + 3u) * p.packed_stride);
         device const float4* x4 = (device const float4*)x;
-        device const half* s_h = (device const half*)scales;
-        device const float* s_f = (device const float*)scales;
-        const bool s_is_f16 = (p.s_dt == 1u);
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         device const uint2* rows[4] = {r0, r1, r2, r3};
@@ -192,9 +196,7 @@ kernel void kiri_w4_gemv_m1_sym_f32(
             // Process 1 row's uint2 at a time to halve register pressure for higher M4 occupancy.
             for (uint r = 0u; r < 4u; ++r) {
                 uint2 pk = rows[r][ch];
-                float sc = s_is_f16
-                    ? max(float(s_h[(base_n + r) * n_g + gi]), 5.960464477539063e-8f)
-                    : max(s_f[(base_n + r) * n_g + gi], 1e-12f);
+                float sc = load_scale_clamped(scales, (base_n + r) * n_g + gi, p.s_dt);
                 float d = fma(float(pk.x & 0xFu), xv0.x, 0.0f);
                 d = fma(float((pk.x >> 4u) & 0xFu), xv0.y, d);
                 d = fma(float((pk.x >> 8u) & 0xFu), xv0.z, d);
@@ -420,19 +422,16 @@ kernel void kiri_w8_gemv_m1(
         device const char4* r1 = (device const char4*)(qw + uint64_t(base_n + 1u) * p.K);
         device const char4* r2 = (device const char4*)(qw + uint64_t(base_n + 2u) * p.K);
         device const char4* r3 = (device const char4*)(qw + uint64_t(base_n + 3u) * p.K);
-        device const half* s_h = (device const half*)scales;
-        device const float* s_f = (device const float*)scales;
-        const bool s_is_f16 = (p.s_dt == 1u);
 
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (uint ch = lane; ch < n_chunks; ch += 32u) {
             uint gi = (ch << 3u) >> g_shift;
             float4 xv0 = x4[ch * 2u + 0u];
             float4 xv1 = x4[ch * 2u + 1u];
-            float s0 = s_is_f16 ? max(float(s_h[(base_n + 0u) * n_g + gi]), 5.960464477539063e-8f) : max(s_f[(base_n + 0u) * n_g + gi], 1e-12f);
-            float s1 = s_is_f16 ? max(float(s_h[(base_n + 1u) * n_g + gi]), 5.960464477539063e-8f) : max(s_f[(base_n + 1u) * n_g + gi], 1e-12f);
-            float s2 = s_is_f16 ? max(float(s_h[(base_n + 2u) * n_g + gi]), 5.960464477539063e-8f) : max(s_f[(base_n + 2u) * n_g + gi], 1e-12f);
-            float s3 = s_is_f16 ? max(float(s_h[(base_n + 3u) * n_g + gi]), 5.960464477539063e-8f) : max(s_f[(base_n + 3u) * n_g + gi], 1e-12f);
+            float s0 = load_scale_clamped(scales, (base_n + 0u) * n_g + gi, p.s_dt);
+            float s1 = load_scale_clamped(scales, (base_n + 1u) * n_g + gi, p.s_dt);
+            float s2 = load_scale_clamped(scales, (base_n + 2u) * n_g + gi, p.s_dt);
+            float s3 = load_scale_clamped(scales, (base_n + 3u) * n_g + gi, p.s_dt);
             a0 = fma(s0, dot(float4(r0[ch * 2u]), xv0) + dot(float4(r0[ch * 2u + 1u]), xv1), a0);
             a1 = fma(s1, dot(float4(r1[ch * 2u]), xv0) + dot(float4(r1[ch * 2u + 1u]), xv1), a1);
             a2 = fma(s2, dot(float4(r2[ch * 2u]), xv0) + dot(float4(r2[ch * 2u + 1u]), xv1), a2);
@@ -499,6 +498,27 @@ kernel void kiri_w8_gemv_mn(
     device const char* row = qw + uint64_t(n) * p.K;
     const uint gs = (p.group_size > 0u) ? p.group_size : p.K;
     const uint M = p.M;
+    // For short symmetric projections a quad can consume a row. Keep the
+    // four FP32 partial sums independent, as in the NEON panel kernel, and
+    // apply the common scale once after the pairwise reduction.
+    if (p.sym && p.n_g == 1u && p.x_dt == 0u && M >= 4u && p.K <= 128u && (p.K & 3u) == 0u) {
+        const uint m = lane >> 2u;
+        const uint col = lane & 3u;
+        float v = 0.0f;
+        if (m < M) {
+            device const float* input = (device const float*)x + m * p.K;
+            for (uint k = col; k < p.K; k += 4u) v = fma(float(row[k]), input[k], v);
+        }
+        v += simd_shuffle_xor(v, ushort(1));
+        v += simd_shuffle_xor(v, ushort(2));
+        if (col == 0u && m < M) {
+            float scale = load_scale_clamped(scales, n, p.s_dt);
+            float bv = p.has_bias ? load_f32(bias, n, p.b_dt) : 0.0f;
+            write_linear_out(y0, y1, y2, res_ptr, m, n, p.N0, p.N1, p.N, p.out_dt, p.res_dt,
+                             p.fused_act, p.fused_res, p.res_alpha, fma(v, scale, bv));
+        }
+        return;
+    }
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint gi = 0u; gi < p.n_g; ++gi) {
         uint c0 = gi * gs;
@@ -1410,7 +1430,8 @@ kernel void kiri_kv_cache_update(
     uint64_t dst_t = (p.pos + c) % p.max_len;
     uint64_t src_idx = (o * p.t_new + (p.skip + c)) * p.inner + i;
     uint64_t dst_idx = (o * p.max_len + dst_t) * p.inner + i;
-    if (p.elem_sz == 4u) ((device uint*)cache)[dst_idx] = ((device const uint*)src)[src_idx];
+    if (p.elem_sz == 8u) ((device ulong*)cache)[dst_idx] = ((device const ulong*)src)[src_idx];
+    else if (p.elem_sz == 4u) ((device uint*)cache)[dst_idx] = ((device const uint*)src)[src_idx];
     else if (p.elem_sz == 2u) ((device ushort*)cache)[dst_idx] = ((device const ushort*)src)[src_idx];
     else cache[dst_idx] = src[src_idx];
 }
@@ -1439,7 +1460,8 @@ kernel void kiri_kv_cache_materialize(
     uint64_t o = tmp / p.cur_len;
     uint64_t src_t = (p.start + t) % p.max_len;
     uint64_t sidx = (o * p.max_len + src_t) * p.inner + i;
-    if (p.elem_sz == 4u) ((device uint*)dst)[idx] = ((device const uint*)cache)[sidx];
+    if (p.elem_sz == 8u) ((device ulong*)dst)[idx] = ((device const ulong*)cache)[sidx];
+    else if (p.elem_sz == 4u) ((device uint*)dst)[idx] = ((device const uint*)cache)[sidx];
     else if (p.elem_sz == 2u) ((device ushort*)dst)[idx] = ((device const ushort*)cache)[sidx];
     else dst[idx] = cache[sidx];
 }
@@ -1519,7 +1541,9 @@ kernel void kiri_sdpa_sg(
         }
         float score = simd_sum(dot_qk) * p.scale;
         if (p.has_mask != 0u) {
-            score += load_f32(mask, uint64_t(mask_base + long(tk) * p.m_stride[3]), p.m_dt);
+            float bias = load_f32(mask, uint64_t(mask_base + long(tk) * p.m_stride[3]), p.m_dt);
+            if (p.m_dt <= 2u) score += bias;
+            else if (bias == 0.f) continue;
         }
         if (score == -INFINITY) continue;
         float m_new = max(m_run, score);
@@ -1595,7 +1619,9 @@ kernel void kiri_sdpa_splitkv(
         }
         float score = simd_sum(dot_qk) * p.scale;
         if (p.has_mask != 0u) {
-            score += load_f32(mask, uint64_t(mask_base + long(tk) * p.m_stride[3]), p.m_dt);
+            float bias = load_f32(mask, uint64_t(mask_base + long(tk) * p.m_stride[3]), p.m_dt);
+            if (p.m_dt <= 2u) score += bias;
+            else if (bias == 0.f) continue;
         }
         if (score == -INFINITY) continue;
         float m_new = max(m_run, score);

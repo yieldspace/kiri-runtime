@@ -124,6 +124,9 @@ inline float trunc(float x) { return std::trunc(x); }
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 extern "C" {
 uint32_t kiri_wasm_alloc(uint32_t bytes);
@@ -1118,21 +1121,16 @@ inline double ldexp_int(double x, int k) noexcept {
     return x * scale;
 }
 
-inline double exp(double x) noexcept {
-    if (__builtin_isnan(x)) return x;
-    if (x > 709.782712893384) return __builtin_inf();
-    if (x < -745.1332191019412) return 0.0;
-    constexpr double INV_LN2 = 1.44269504088896340736;
-    constexpr double LN2_HI  = 0.69314718036912381649;
-    constexpr double LN2_LO  = 1.90821492927058770002e-10;
+inline constexpr double EXP_P12 = 1.0 / 479001600.0;
+inline constexpr double INV_LN2 = 1.44269504088896340736;
+inline constexpr double LN2_HI  = 0.69314718036912381649;
+inline constexpr double LN2_LO  = 1.90821492927058770002e-10;
 
-    double kd = __builtin_floor(x * INV_LN2 + 0.5);
-    int k = static_cast<int>(kd);
-    double r = (x - kd * LN2_HI) - kd * LN2_LO;
-
+// Use the same polynomial and evaluation order for doubles and SIMD pairs.
+template <class T>
+inline T exp_reduced(T r) noexcept {
     // Degree-12 Horner evaluation of exp(r) on |r| <= ln(2)/2
-    double p = 1.0 / 479001600.0;
-    p = p * r + 1.0 / 39916800.0;
+    T p = EXP_P12 * r + 1.0 / 39916800.0;
     p = p * r + 1.0 / 3628800.0;
     p = p * r + 1.0 / 362880.0;
     p = p * r + 1.0 / 40320.0;
@@ -1143,12 +1141,38 @@ inline double exp(double x) noexcept {
     p = p * r + 1.0 / 6.0;
     p = p * r + 0.5;
     p = p * r + 1.0;
-    p = p * r + 1.0;
-    return ldexp_int(p, k);
+    return p * r + 1.0;
+}
+
+inline double exp(double x) noexcept {
+    if (__builtin_isnan(x)) return x;
+    if (x > 709.782712893384) return __builtin_inf();
+    if (x < -745.1332191019412) return 0.0;
+    double kd = __builtin_floor(x * INV_LN2 + 0.5);
+    int k = static_cast<int>(kd);
+    double r = (x - kd * LN2_HI) - kd * LN2_LO;
+
+    return ldexp_int(exp_reduced(r), k);
 }
 
 inline float exp(float x) noexcept {
     return static_cast<float>(exp(static_cast<double>(x)));
+}
+
+template <class T>
+inline T log_reduced(T m, T k) noexcept {
+    T u = (m - 1.0) / (m + 1.0);
+    T u2 = u * u;
+    T poly = (1.0 / 17.0) * u2 + 1.0 / 15.0;
+    poly = poly * u2 + 1.0 / 13.0;
+    poly = poly * u2 + 1.0 / 11.0;
+    poly = poly * u2 + 1.0 / 9.0;
+    poly = poly * u2 + 1.0 / 7.0;
+    poly = poly * u2 + 1.0 / 5.0;
+    poly = poly * u2 + 1.0 / 3.0;
+    poly = poly * u2 + 1.0;
+    constexpr double LN2 = 0.69314718055994530942;
+    return k * LN2 + 2.0 * u * poly;
 }
 
 inline double log(double x) noexcept {
@@ -1171,19 +1195,7 @@ inline double log(double x) noexcept {
         m *= 0.5;
         ++k;
     }
-    double u = (m - 1.0) / (m + 1.0);
-    double u2 = u * u;
-    double poly = 1.0 / 17.0;
-    poly = poly * u2 + 1.0 / 15.0;
-    poly = poly * u2 + 1.0 / 13.0;
-    poly = poly * u2 + 1.0 / 11.0;
-    poly = poly * u2 + 1.0 / 9.0;
-    poly = poly * u2 + 1.0 / 7.0;
-    poly = poly * u2 + 1.0 / 5.0;
-    poly = poly * u2 + 1.0 / 3.0;
-    poly = poly * u2 + 1.0;
-    constexpr double LN2 = 0.69314718055994530942;
-    return static_cast<double>(k) * LN2 + 2.0 * u * poly;
+    return log_reduced(m, static_cast<double>(k));
 }
 
 inline float log(float x) noexcept {
@@ -1226,35 +1238,39 @@ inline float round(float x) noexcept {
     );
 }
 
-inline void sincos_impl(double x, double& out_sin, double& out_cos) noexcept {
-    constexpr double INV_PIO2 = 0.63661977236758134308;
+constexpr double INV_PIO2 = 0.63661977236758134308;
+
+template <class T>
+inline void sincos_reduced(T x, T kd, T& sr, T& cr) noexcept {
     constexpr double PIO2_1   = 1.57079632673412561417;
     constexpr double PIO2_2   = 6.07710050650619224932e-11;
     constexpr double PIO2_3   = 2.02226624879595063154e-21;
 
-    double kd = __builtin_floor(x * INV_PIO2 + 0.5);
-    int64_t ki = static_cast<int64_t>(kd);
-    double r = ((x - kd * PIO2_1) - kd * PIO2_2) - kd * PIO2_3;
-    double r2 = r * r;
+    T r = ((x - kd * PIO2_1) - kd * PIO2_2) - kd * PIO2_3;
+    T r2 = r * r;
 
     // sin(r) = r * (1 - r^2/3! + r^4/5! - r^6/7! + r^8/9! - r^10/11! + r^12/13!)
-    double ps = 1.0 / 6227020800.0;
-    ps = -ps * r2 + 1.0 / 39916800.0;
+    T ps = -(1.0 / 6227020800.0) * r2 + 1.0 / 39916800.0;
     ps = -ps * r2 + 1.0 / 362880.0;
     ps = -ps * r2 + 1.0 / 5040.0;
     ps = -ps * r2 + 1.0 / 120.0;
     ps = -ps * r2 + 1.0 / 6.0;
-    double sr = r * (1.0 - r2 * ps);
+    sr = r * (1.0 - r2 * ps);
 
     // cos(r) = 1 - r^2/2! + r^4/4! - r^6/6! + r^8/8! - r^10/10! + r^12/12!
-    double pc = 1.0 / 479001600.0;
-    pc = -pc * r2 + 1.0 / 3628800.0;
+    T pc = -(1.0 / 479001600.0) * r2 + 1.0 / 3628800.0;
     pc = -pc * r2 + 1.0 / 40320.0;
     pc = -pc * r2 + 1.0 / 720.0;
     pc = -pc * r2 + 1.0 / 24.0;
     pc = -pc * r2 + 0.5;
-    double cr = 1.0 - r2 * pc;
+    cr = 1.0 - r2 * pc;
+}
 
+inline void sincos_impl(double x, double& out_sin, double& out_cos) noexcept {
+    const double kd = __builtin_floor(x * INV_PIO2 + 0.5);
+    const int64_t ki = static_cast<int64_t>(kd);
+    double sr, cr;
+    sincos_reduced(x, kd, sr, cr);
     int q = static_cast<int>(ki & 3);
     if (q == 0)      { out_sin =  sr; out_cos =  cr; }
     else if (q == 1) { out_sin =  cr; out_cos = -sr; }
@@ -1285,16 +1301,116 @@ inline float tanh(float x) noexcept {
     return static_cast<float>((e2 - 1.0) / (e2 + 1.0));
 }
 
+template <class T>
+inline T erf_poly(T ax) noexcept {
+    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, ~1 ULP in FP32)
+    T t = 1.0 / (1.0 + 0.3275911 * ax);
+    return (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+}
+
 inline float erf(float x) noexcept {
     double ax = __builtin_fabs(static_cast<double>(x));
     double sign = (x < 0.0f) ? -1.0 : 1.0;
     if (ax >= 6.0) return static_cast<float>(sign);
-    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7, ~1 ULP in FP32)
-    double t = 1.0 / (1.0 + 0.3275911 * ax);
-    double poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    double poly = erf_poly(ax);
     double y = 1.0 - poly * exp(-ax * ax);
     return static_cast<float>(sign * y);
 }
+
+#if defined(__wasm_simd128__)
+using F64x2 = double __attribute__((vector_size(16)));
+
+// Keep the scalar FP64 polynomial and rounding. Promote two lanes at a
+// time since WebAssembly SIMD does not support a four-lane double vector.
+template <class Eval>
+inline v128_t map_f64_pairs(v128_t x, Eval eval) noexcept {
+    const v128_t lo = eval(wasm_f64x2_promote_low_f32x4(x));
+    const v128_t hi = eval(wasm_f64x2_promote_low_f32x4(wasm_i32x4_shuffle(x, x, 2, 3, 2, 3)));
+    return wasm_i32x4_shuffle(wasm_f32x4_demote_f64x2_zero(lo), wasm_f32x4_demote_f64x2_zero(hi), 0, 1, 4, 5);
+}
+
+// sin(x) and cos(x) share argument reduction. For |x| <= 2^51, kd
+// and kd+1 fit the exact integer range of FP64. Adding 1 to the quadrant
+// turns sin into cos without changing the rounding of the argument.
+template <bool Cosine>
+inline v128_t sincos_f32x4(v128_t x) noexcept {
+    if (!wasm_i32x4_all_true(wasm_f32x4_le(wasm_f32x4_abs(x), wasm_f32x4_splat(0x1p51f)))) {
+        auto eval = [](float v) { return static_cast<float>(Cosine ? cos(v) : sin(v)); };
+        return wasm_f32x4_make(eval(wasm_f32x4_extract_lane(x, 0)), eval(wasm_f32x4_extract_lane(x, 1)),
+                               eval(wasm_f32x4_extract_lane(x, 2)), eval(wasm_f32x4_extract_lane(x, 3)));
+    }
+    return map_f64_pairs(x, [](F64x2 v) {
+        const F64x2 kd = wasm_f64x2_floor(v * INV_PIO2 + 0.5);
+        F64x2 sr, cr;
+        sincos_reduced(v, kd, sr, cr);
+        // The bias keeps the exponent fixed at 52, exposing the low
+        // two integer bits in the significand, including negative kd.
+        const F64x2 q = kd + (Cosine ? 0x1.8p52 + 1.0 : 0x1.8p52);
+        const auto one = wasm_i64x2_splat(1);
+        const auto odd = wasm_i64x2_eq(wasm_v128_and(q, one), one);
+        const auto sign = wasm_i64x2_shl(wasm_v128_and(q, wasm_i64x2_splat(2)), 62);
+        return wasm_v128_xor(wasm_v128_bitselect(cr, sr, odd), sign);
+    });
+}
+
+// The finite inputs to this helper lie in [-708,89]. The double exponent
+// kd + 1023 then fits in the low bits of the significand after adding 2^52.
+inline F64x2 exp_f64_pair(F64x2 v) noexcept {
+    const F64x2 kd = wasm_f64x2_floor(v * INV_LN2 + 0.5);
+    const F64x2 r = (v - kd * LN2_HI) - kd * LN2_LO;
+    const F64x2 scale = wasm_i64x2_shl(kd + (0x1p52 + 1023.0), 52);
+    return exp_reduced(r) * scale;
+}
+
+inline v128_t exp_f32x4(v128_t x) noexcept {
+    x = wasm_f32x4_pmax(x, wasm_f32x4_splat(-104.0f));
+    x = wasm_f32x4_pmin(x, wasm_f32x4_splat(89.0f));
+    return map_f64_pairs(x, exp_f64_pair);
+}
+
+inline v128_t tanh_f32x4(v128_t x) noexcept {
+    // tanh(±10) already rounds to ±1 in FP32.
+    x = wasm_f32x4_pmax(x, wasm_f32x4_splat(-10.0f));
+    x = wasm_f32x4_pmin(x, wasm_f32x4_splat(10.0f));
+    const v128_t y = map_f64_pairs(x, [](F64x2 v) {
+        const F64x2 e = exp_f64_pair(2.0 * v);
+        return (e - 1.0) / (e + 1.0);
+    });
+    // For |x| < 1e-4, the scalar x^3/3 correction is < 0.06 FP32 ulp.
+    // Adding zero preserves that rounding, including -0 - (-0) == +0.
+    const auto small = wasm_f32x4_le(wasm_f32x4_abs(x), wasm_f32x4_splat(1.e-4f));
+    return wasm_v128_bitselect(wasm_f32x4_add(x, wasm_f32x4_splat(0)), y, small);
+}
+
+inline v128_t erf_f32x4(v128_t x) noexcept {
+    const v128_t a = wasm_f32x4_pmin(wasm_f32x4_abs(x), wasm_f32x4_splat(6.0f));
+    const v128_t y = map_f64_pairs(a, [](F64x2 v) {
+        return 1.0 - erf_poly(v) * exp_f64_pair(-v * v);
+    });
+    return wasm_v128_bitselect(wasm_f32x4_neg(y), y, wasm_f32x4_lt(x, wasm_f32x4_splat(0)));
+}
+
+inline v128_t log_f32x4(v128_t x) noexcept {
+    const v128_t y = map_f64_pairs(x, [](F64x2 v) {
+        // Every positive finite FP32 input becomes a normal double, even
+        // subnormals. Extract its unbiased exponent and normalize to [1,2).
+        const auto one = wasm_f64x2_splat(1.0);
+        F64x2 k = wasm_v128_or(wasm_u64x2_shr(v, 52), wasm_f64x2_splat(0x1p52));
+        k -= 0x1p52 + 1023.0;
+        F64x2 m = wasm_v128_bitselect(v, one, wasm_i64x2_splat(0x000fffffffffffffLL));
+        const auto high = wasm_f64x2_gt(m, wasm_f64x2_splat(1.4142135623730950488));
+        const F64x2 half = wasm_v128_bitselect(wasm_f64x2_splat(0.5), one, high);
+        const F64x2 adjust = wasm_v128_and(one, high);
+        return log_reduced(m * half, k + adjust);
+    });
+    const v128_t zero = wasm_f32x4_splat(0);
+    const v128_t inf = wasm_f32x4_splat(__builtin_inff());
+    const v128_t nan = wasm_f32x4_splat(__builtin_nanf(""));
+    v128_t out = wasm_v128_bitselect(y, x, wasm_f32x4_lt(x, inf));
+    out = wasm_v128_bitselect(nan, out, wasm_f32x4_lt(x, zero));
+    return wasm_v128_bitselect(wasm_f32x4_neg(inf), out, wasm_f32x4_eq(x, zero));
+}
+#endif
 
 } // namespace math
 

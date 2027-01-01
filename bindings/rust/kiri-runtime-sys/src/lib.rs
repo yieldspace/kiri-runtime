@@ -380,10 +380,7 @@ extern "C" {
 
     pub fn kiri_session_free(sess: *mut KiriSession);
     pub fn kiri_session_backend(sess: *const KiriSession) -> KiriBackendKind;
-    pub fn kiri_session_stats(
-        sess: *const KiriSession,
-        out_stats: *mut KiriSessionStats,
-    ) -> c_int;
+    pub fn kiri_session_stats(sess: *const KiriSession, out_stats: *mut KiriSessionStats) -> c_int;
 
     pub fn kiri_session_num_inputs(sess: *const KiriSession) -> c_int;
     pub fn kiri_session_num_outputs(sess: *const KiriSession) -> c_int;

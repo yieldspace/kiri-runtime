@@ -31,7 +31,8 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DKIRI_ENABLE_AVX2=OFF
           cmake --build build -j
-          ctest --test-dir build --output-on-failure
+          # Keep per-backend dispatch counts and hardware skips visible on hosted runners.
+          ctest --test-dir build --verbose
 
       - name: Verify CMake install rules & package config
         run: |
@@ -104,7 +105,7 @@ jobs:
           #[test]
           fn standalone_sys_abi_works() {
               unsafe {
-                  assert_eq!(kiri_runtime_sys::kiri_runtime_abi_version(), 1);
+                  assert_eq!(kiri_runtime_sys::kiri_runtime_abi_version(), kiri_runtime_sys::KIRI_RUNTIME_ABI_VERSION);
                   kiri_runtime_sys::kiri_cpu_init();
                   assert!(kiri_runtime_sys::kiri_cpu_num_threads() >= 1);
               }
@@ -169,6 +170,11 @@ jobs:
             /tmp/kiri_clean_venv/bin/pip install torch
           fi
           /tmp/kiri_clean_venv/bin/pip install safetensors pytest
+          /tmp/kiri_clean_venv/bin/python - <<'PY'
+          from kiri_runtime import NativeSession
+          for device in NativeSession.available_backends():
+              print("Wheel backend", device, NativeSession.device_name_for(device))
+          PY
           /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_python_runtime.py
           /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_bundle_v2.py
 

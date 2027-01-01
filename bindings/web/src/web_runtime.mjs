@@ -81,8 +81,8 @@ export class KiriWebRuntime {
     const args = normalizeOptions(name, opts);
     const runtime = this[this.backend];
     if (!runtime) throw new Error("No KIRI backend loaded");
+    if (runtime === this.wasm) return runtime[name](args);
     const result = await runtime[name](args);
-    if (runtime === this.wasm) return result;
 
     // GPU kernels accumulate into F32. The public result follows xDtype on
     // both backends, including the byte-oriented rawOutput form.
@@ -128,55 +128,34 @@ export async function loadKiriWebRuntime(options = {}) {
     powerPreference = "high-performance",
   } = options;
 
-  let wasm = null;
-  let webgpu = null;
-  let webgpuError = null;
-  let wasmError = null;
-
-  const tryResolveRel = (rel) => {
-    try {
-      return new URL(rel, import.meta.url);
-    } catch {
-      return null;
+  const loadGpu = async () => {
+    if (!globalThis.navigator?.gpu) return null;
+    let source = wgslSource;
+    if (!source && wgslUrl !== undefined) {
+      if (!wgslUrl) return null;
+      const resp = await fetch(wgslUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${wgslUrl}`);
+      source = await resp.text();
+      if (!source) return null;
     }
+    return loadKiriWebGPU({ wgslSource: source || undefined, powerPreference });
   };
 
-  // 1. Always load C++20 WASM32+SIMD128 binary if provided
-  try {
-    if (wasmBytes) {
-      wasm = await loadKiriWasm(wasmBytes);
-    } else {
-      const resolvedWasmUrl = wasmUrl !== undefined ? wasmUrl : tryResolveRel("../dist/kiri_runtime.wasm");
-      if (resolvedWasmUrl) {
-        const resp = await fetch(resolvedWasmUrl);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${resolvedWasmUrl}`);
-        wasm = await loadKiriWasm(await resp.arrayBuffer());
-      }
-    }
-  } catch (err) {
-    wasmError = err;
-    if (!preferWebGPU) throw err;
-  }
-
-  // 2. Initialize WebGPU if available in the browser
-  if (typeof navigator !== "undefined" && navigator.gpu) {
-    try {
-      let src = wgslSource;
-      if (!src) {
-        const resolvedWgslUrl = wgslUrl !== undefined ? wgslUrl : tryResolveRel("./kernels.wgsl");
-        if (resolvedWgslUrl) {
-          const resp = await fetch(resolvedWgslUrl);
-          if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${resolvedWgslUrl}`);
-          src = await resp.text();
-        }
-      }
-      if (src) {
-        webgpu = await loadKiriWebGPU({ wgslSource: src, powerPreference });
-      }
-    } catch (err) {
-      webgpuError = err;
-      webgpu = null;
-    }
+  // Compile WASM while the adapter and shaders are being initialized.
+  // Pass URLs through to loadKiriWasm so it can use instantiateStreaming.
+  // An omitted URL selects the default. An explicit empty URL disables it.
+  const source = wasmBytes || wasmUrl;
+  const [cpuResult, gpuResult] = await Promise.allSettled([
+    source === null || source === "" ? null : loadKiriWasm(source),
+    loadGpu(),
+  ]);
+  const wasm = cpuResult.status === "fulfilled" ? cpuResult.value : null;
+  const webgpu = gpuResult.status === "fulfilled" ? gpuResult.value : null;
+  const wasmError = cpuResult.status === "rejected" ? cpuResult.reason : null;
+  const webgpuError = gpuResult.status === "rejected" ? gpuResult.reason : null;
+  if (!preferWebGPU && cpuResult.status === "rejected") {
+    webgpu?.destroy();
+    throw wasmError;
   }
 
   if (!wasm && !webgpu) {

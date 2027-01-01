@@ -4,9 +4,8 @@
  * Uses pure standard Browser Web APIs (`fetch`, `WebAssembly.instantiate`, `URL`, TypedArrays)
  * and expects zero WASM host imports (`{}`).
  *
- * IMPORTANT: Always re-create TypedArray views (`new Uint8Array(this.memory.buffer)`)
- * immediately after any `kiri_wasm_alloc()` call because `memory.grow()` detaches
- * previously created `ArrayBuffer` views.
+ * A `memory.grow()` in any WASM call can detach the previous views.
+ * Re-check the current memory buffer before reading or writing via TypedArrays.
  */
 
 /** @type {Readonly<{NONE: -1, F32: 0, F16: 1, BF16: 2, I8: 3, U8: 4, I32: 5, I64: 6}>} */
@@ -342,87 +341,104 @@ export class KiriWasmRuntime {
     return this.exports.memory;
   }
 
-  /**
-   * Allocate `byteLength` bytes in WASM linear memory and copy `data` into it.
-   * Always acquires a fresh `Uint8Array(this.memory.buffer)` AFTER `alloc()`.
-   * @param {ArrayBuffer | ArrayBufferView | null | undefined} data
-   * @param {number[]} tracker
-   * @returns {number}
-   */
-  _copyIn(data, tracker) {
-    if (data == null) {
-      return 0;
+  // Refresh every view together, and only when an allocation grew memory.
+  _heap() {
+    const buffer = this.memory.buffer;
+    if (this._views?.u8.buffer !== buffer) {
+      this._views = {
+        u8: new Uint8Array(buffer), f32: new Float32Array(buffer),
+        u16: new Uint16Array(buffer), i8: new Int8Array(buffer),
+      };
     }
-    const bytes = toBytes(data);
-    if (bytes.byteLength === 0) {
-      return 0;
-    }
-    if (bytes.byteLength > 0xffffffff) throw new RangeError("Input exceeds WASM32 address space");
-    const ptr = this.exports.kiri_wasm_alloc(bytes.byteLength) >>> 0;
-    if (ptr === 0) {
-      throw new Error(`kiri_wasm_alloc(${bytes.byteLength}) returned null`);
-    }
-    tracker.push(ptr);
-    const heap = new Uint8Array(this.memory.buffer);
-    heap.set(bytes, ptr);
-    return ptr;
+    return this._views;
   }
 
-  /**
-   * Allocate `byteLength` bytes for an output buffer in WASM linear memory.
-   * @param {number} byteLength
-   * @param {boolean} zeroInit
-   * @param {number[]} tracker
-   * @returns {number}
-   */
-  _allocOut(byteLength, zeroInit, tracker) {
-    // Validate before the WebAssembly call narrows the byte count to u32.
-    if (!Number.isInteger(byteLength) || byteLength < 0 || byteLength > 0xffffffff) {
-      throw new RangeError(`Invalid WASM32 output size: ${byteLength}`);
+  // Stage host inputs and output in one allocation. Capture resident view
+  // offsets before any allocation because memory.grow detaches old views.
+  // The final array element is reserved for the output.
+  _stage(args, outBytes, tracker, init = false) {
+    if (!Number.isInteger(outBytes) || outBytes < 0 || outBytes > 0xffffffff) {
+      throw new RangeError(`Invalid WASM32 output size: ${outBytes}`);
     }
-    if (byteLength === 0) {
-      return 0;
-    }
-    const ptr = this.exports.kiri_wasm_alloc(byteLength) >>> 0;
-    if (ptr === 0) {
-      throw new Error(`kiri_wasm_alloc(${byteLength}) returned null`);
-    }
-    tracker.push(ptr);
-    if (zeroInit) {
-      const heap = new Uint8Array(this.memory.buffer);
-      heap.fill(0, ptr, ptr + byteLength);
-    }
-    return ptr;
-  }
-
-  /**
-   * Read `byteLength` bytes out of linear memory as a detached `Uint8Array`.
-   * @param {number} ptr
-   * @param {number} byteLength
-   * @returns {Uint8Array}
-   */
-  _readOut(ptr, byteLength) {
-    if (ptr === 0 || byteLength <= 0) {
-      return new Uint8Array(0);
-    }
-    const heap = new Uint8Array(this.memory.buffer);
-    return heap.slice(ptr, ptr + byteLength);
-  }
-
-  /**
-   * Free all pointers tracked during a kernel call.
-   * @param {number[]} tracker
-   */
-  _freeAll(tracker) {
-    const freeFn = this.exports.kiri_wasm_free;
-    if (typeof freeFn !== "function") {
-      return;
-    }
-    for (let i = tracker.length - 1; i >= 0; i--) {
-      const p = tracker[i];
-      if (p !== 0) {
-        freeFn(p);
+    const original = this.memory.buffer;
+    const end = args.length - 1;
+    const alignedOut = Math.ceil(outBytes / 16) * 16;
+    let total = alignedOut;
+    for (let i = 0; i < end; i++) {
+      const data = args[i];
+      if (data == null) {
+        args[i] = 0;
+      } else {
+        if (!ArrayBuffer.isView(data) && !(data instanceof ArrayBuffer)) {
+          throw new TypeError("Expected ArrayBuffer or ArrayBufferView");
+        }
+        if (!data.byteLength) {
+          args[i] = 0;
+        } else if (data.buffer === original && data.byteOffset && !(data.byteOffset & 15)) {
+          args[i] = data.byteOffset;
+        } else {
+          if (data.buffer === original || data === original) args[i] = new Uint8Array(toBytes(data));
+          total += Math.ceil(data.byteLength / 16) * 16;
+        }
       }
+    }
+    if (init !== false && init !== true) {
+      if (init.byteLength < outBytes) throw new RangeError("Insufficient initial output data");
+      if (init.buffer === original || init === original) init = new Uint8Array(toBytes(init));
+    }
+    if (total > 0xffffffff) throw new RangeError("Kernel buffers exceed WASM32 address space");
+    const base = total ? this.exports.kiri_wasm_alloc(total) >>> 0 : 0;
+    if (base) tracker.push(base);
+    let next = base + alignedOut;
+    let heap = this._heap();
+    for (let i = 0; i < end; i++) {
+      const data = args[i];
+      if (typeof data === "number") continue;
+      // When the heap is fragmented, individual buffers can still fit.
+      const ptr = base ? next : this._allocate(data.byteLength, tracker);
+      if (!base) heap = this._heap();
+      this._store(heap, data, ptr);
+      args[i] = ptr;
+      next += Math.ceil(data.byteLength / 16) * 16;
+    }
+    const out = outBytes ? base || this._allocate(outBytes, tracker) : 0;
+    if (!base) heap = this._heap();
+    if (init === true) heap.u8.fill(0, out, out + outBytes);
+    else if (init !== false) {
+      if (init.byteLength === outBytes) this._store(heap, init, out);
+      else heap.u8.set(toBytes(init).subarray(0, outBytes), out);
+    }
+    args[end] = out;
+    return args;
+  }
+
+  _store(heap, data, ptr) {
+    if (data instanceof Float32Array) heap.f32.set(data, ptr >>> 2);
+    else if (data instanceof Uint8Array) heap.u8.set(data, ptr);
+    else if (data instanceof Int8Array) heap.i8.set(data, ptr);
+    else if (data instanceof Uint16Array) heap.u16.set(data, ptr >>> 1);
+    else heap.u8.set(toBytes(data), ptr);
+  }
+
+  _allocate(size, tracker) {
+    const ptr = this.exports.kiri_wasm_alloc(size) >>> 0;
+    if (!ptr) throw new Error(`kiri_wasm_alloc(${size}) returned null`);
+    tracker.push(ptr);
+    return ptr;
+  }
+
+  _readOut(ptr, bytes, dtype, raw) {
+    const heap = this._heap();
+    if (raw) return heap.u8.slice(ptr, ptr + bytes);
+    if (dtype === KIRI_DT.F32) return heap.f32.slice(ptr / 4, (ptr + bytes) / 4);
+    if (dtype === KIRI_DT.I8) return heap.i8.slice(ptr, ptr + bytes);
+    return heap.u16.slice(ptr / 2, (ptr + bytes) / 2);
+  }
+
+  _freeAll(tracker) {
+    const free = this.exports.kiri_wasm_free;
+    if (typeof free === "function") {
+      for (let i = tracker.length - 1; i >= 0; --i) free(tracker[i]);
     }
   }
 
@@ -557,12 +573,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const xPtr = this._copyIn(x, allocs);
-      const qwPtr = this._copyIn(qw, allocs);
-      const sPtr = this._copyIn(scales, allocs);
-      const zPtr = useSym ? 0 : this._copyIn(zeros, allocs);
-      const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
-      const outPtr = this._allocOut(outBytes, false, allocs);
+      const [xPtr, qwPtr, sPtr, zPtr, bPtr, outPtr] = this._stage(
+        [x, qw, scales, useSym ? null : zeros, bias, null], outBytes, allocs,
+      );
       const rc = this.exports.kiri_cpu_w4_linear(
         M | 0, N | 0, K | 0,
         xPtr, xDtype | 0,
@@ -576,7 +589,7 @@ export class KiriWasmRuntime {
       if (rc !== 0) {
         throw new Error(`kiri_cpu_w4_linear failed with error code ${rc}`);
       }
-      return wrapOutput(this._readOut(outPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(outPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }
@@ -612,12 +625,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const xPtr = this._copyIn(x, allocs);
-      const qwPtr = this._copyIn(qw, allocs);
-      const sPtr = this._copyIn(scales, allocs);
-      const zPtr = useSym ? 0 : this._copyIn(zeros, allocs);
-      const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
-      const outPtr = this._allocOut(outBytes, false, allocs);
+      const [xPtr, qwPtr, sPtr, zPtr, bPtr, outPtr] = this._stage(
+        [x, qw, scales, useSym ? null : zeros, bias, null], outBytes, allocs,
+      );
       const rc = this.exports.kiri_cpu_w8_linear(
         M | 0, N | 0, K | 0,
         xPtr, xDtype | 0,
@@ -631,7 +641,7 @@ export class KiriWasmRuntime {
       if (rc !== 0) {
         throw new Error(`kiri_cpu_w8_linear failed with error code ${rc}`);
       }
-      return wrapOutput(this._readOut(outPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(outPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }
@@ -663,11 +673,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const xPtr = this._copyIn(x, allocs);
-      const cPtr = this._copyIn(codes, allocs);
-      const sPtr = this._copyIn(scales, allocs);
-      const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
-      const outPtr = this._allocOut(outBytes, false, allocs);
+      const [xPtr, cPtr, sPtr, bPtr, outPtr] = this._stage(
+        [x, codes, scales, bias, null], outBytes, allocs,
+      );
       const rc = this.exports.kiri_cpu_e8_linear(
         M | 0, N | 0, K | 0,
         xPtr, xDtype | 0,
@@ -680,7 +688,7 @@ export class KiriWasmRuntime {
       if (rc !== 0) {
         throw new Error(`kiri_cpu_e8_linear failed with error code ${rc}`);
       }
-      return wrapOutput(this._readOut(outPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(outPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }
@@ -711,9 +719,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const xPtr = this._copyIn(x, allocs);
-      const sgPtr = this._copyIn(signs, allocs);
-      const yPtr = this._allocOut(outBytes, effOutStride !== effHead, allocs);
+      const [xPtr, sgPtr, yPtr] = this._stage(
+        [x, signs, null], outBytes, allocs, effOutStride !== effHead,
+      );
       const rc = this.exports.kiri_cpu_fwht_block(
         xPtr, sgPtr, yPtr,
         M | 0, strideIn | 0, effOutStride, effHead,
@@ -722,7 +730,7 @@ export class KiriWasmRuntime {
       if (rc !== 0) {
         throw new Error(`kiri_cpu_fwht_block failed with error code ${rc}`);
       }
-      return wrapOutput(this._readOut(yPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(yPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }
@@ -746,12 +754,14 @@ export class KiriWasmRuntime {
     rawOutput = false,
   }) {
     validateFwht({ x, signs, M, strideIn, strideOut, nHead, blockSize, xDtype });
-    const xBytes = toBytes(x);
+    // Cache insertion follows the kernel, which may have grown memory.
+    const snapshot = bytes => bytes.buffer === this.memory.buffer ? new Uint8Array(bytes) : bytes;
+    const xBytes = snapshot(toBytes(x));
     const meta = {
       M: M | 0,
       K: strideIn | 0,
       strideOut,
-      signs: toBytes(signs),
+      signs: snapshot(toBytes(signs)),
       nHead: nHead | 0,
       seed: seed | 0,
       blockSize: blockSize | 0,
@@ -806,12 +816,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const xPtr = this._copyIn(x, allocs);
-      const sgPtr = this._copyIn(signs, allocs);
-      const cPtr = this._copyIn(codes, allocs);
-      const sPtr = this._copyIn(scales, allocs);
-      const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
-      const yPtr = this._allocOut(outBytes, false, allocs);
+      const [xPtr, sgPtr, cPtr, sPtr, bPtr, yPtr] = this._stage(
+        [x, signs, codes, scales, bias, null], outBytes, allocs,
+      );
       const rc = this.exports.kiri_cpu_fwht_e8_linear(
         M | 0, N | 0, K | 0,
         xPtr, xDtype | 0,
@@ -825,7 +832,7 @@ export class KiriWasmRuntime {
       if (rc !== 0) {
         throw new Error(`kiri_cpu_fwht_e8_linear failed with error code ${rc}`);
       }
-      return wrapOutput(this._readOut(yPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(yPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }
@@ -865,12 +872,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const hPtr = this._copyIn(h, allocs);
-      const uwPtr = this._copyIn(uWeight, allocs);
-      const usPtr = uScales == null ? 0 : this._copyIn(uScales, allocs);
-      const uzPtr = useSym ? 0 : this._copyIn(uZeros, allocs);
-      const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
-      const yPtr = y != null ? this._copyIn(y, allocs) : this._allocOut(outBytes, true, allocs);
+      const [hPtr, uwPtr, usPtr, uzPtr, bPtr, yPtr] = this._stage(
+        [h, uWeight, uScales, useSym ? null : uZeros, bias, null], outBytes, allocs, y == null ? true : toBytes(y),
+      );
       const lrqFn = this.exports.kiri_cpu_lrq_u_add_ex || this.exports.kiri_cpu_lrq_u_add;
       const rc = lrqFn(
         hPtr, uwPtr, usPtr, uzPtr, bPtr, yPtr,
@@ -881,7 +885,7 @@ export class KiriWasmRuntime {
       if (rc !== 0) {
         throw new Error(`kiri_cpu_lrq_u_add failed with error code ${rc}`);
       }
-      return wrapOutput(this._readOut(yPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(yPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }
@@ -928,16 +932,9 @@ export class KiriWasmRuntime {
     /** @type {number[]} */
     const allocs = [];
     try {
-      const xPtr = this._copyIn(x, allocs);
-      const cPtr = this._copyIn(codes, allocs);
-      const sPtr = this._copyIn(scales, allocs);
-      const bPtr = bias == null ? 0 : this._copyIn(bias, allocs);
-      const hPtr = this._copyIn(h, allocs);
-      const uwPtr = this._copyIn(uWeight, allocs);
-      const usPtr = uScales == null ? 0 : this._copyIn(uScales, allocs);
-      const uzPtr = useSym ? 0 : this._copyIn(uZeros, allocs);
-      const yPtr = this._allocOut(outBytes, false, allocs);
-
+      const [xPtr, cPtr, sPtr, bPtr, hPtr, uwPtr, usPtr, uzPtr, yPtr] = this._stage(
+        [x, codes, scales, bias, h, uWeight, uScales, useSym ? null : uZeros, null], outBytes, allocs,
+      );
       const rc1 = this.exports.kiri_cpu_e8_linear(
         M | 0, N | 0, K | 0,
         xPtr, xDtype | 0,
@@ -962,7 +959,7 @@ export class KiriWasmRuntime {
         throw new Error(`kiri_cpu_lrq_u_add failed with error code ${rc2}`);
       }
 
-      return wrapOutput(this._readOut(yPtr, outBytes), xDtype, rawOutput);
+      return this._readOut(yPtr, outBytes, xDtype, rawOutput);
     } finally {
       this._freeAll(allocs);
     }

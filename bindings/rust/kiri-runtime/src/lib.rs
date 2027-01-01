@@ -148,7 +148,7 @@ impl SessionOptions {
         self
     }
 
-    fn to_raw(&self) -> sys::KiriSessionOptions {
+    fn to_raw(self) -> sys::KiriSessionOptions {
         let mut raw = sys::KiriSessionOptions::default();
         unsafe { sys::kiri_session_options_default(&mut raw) };
         raw.backend = self.device.into();
@@ -413,12 +413,7 @@ pub fn abi_version() -> i32 {
 /// Return the list of backends available on the current host.
 pub fn available_backends() -> Vec<Device> {
     let mask = unsafe { sys::kiri_available_backends() };
-    let all = [
-        Device::Cpu,
-        Device::Cuda,
-        Device::Metal,
-        Device::WebGpu,
-    ];
+    let all = [Device::Cpu, Device::Cuda, Device::Metal, Device::WebGpu];
     all.into_iter()
         .filter(|&d| {
             let bit = sys::KiriBackendKind::from(d) as u32;
@@ -1894,9 +1889,13 @@ mod tests {
         let v = 8usize;
         let d = 16usize;
         let gs = 16usize;
-        let emb_q: Vec<u8> = (0..(v * d / 2)).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        let emb_q: Vec<u8> = (0..(v * d / 2))
+            .map(|i| ((i * 29 + 3) & 0xff) as u8)
+            .collect();
         let emb_s = vec![0.1f32; v];
-        let lm_q: Vec<u8> = (0..(v * d / 2)).map(|i| ((i * 37 + 7) & 0xff) as u8).collect();
+        let lm_q: Vec<u8> = (0..(v * d / 2))
+            .map(|i| ((i * 37 + 7) & 0xff) as u8)
+            .collect();
         let lm_s = vec![0.1f32; v];
 
         let weights_bytes = build_safetensors(&[
@@ -1929,12 +1928,9 @@ mod tests {
         );
 
         let cpu_opts = SessionOptions::default().device(Device::Cpu);
-        let mut s_cpu = KiriSession::from_bytes_with_options(
-            graph_json.as_bytes(),
-            &weights_bytes,
-            &cpu_opts,
-        )
-        .expect("load cpu session");
+        let mut s_cpu =
+            KiriSession::from_bytes_with_options(graph_json.as_bytes(), &weights_bytes, &cpu_opts)
+                .expect("load cpu session");
         assert_eq!(s_cpu.backend(), Device::Cpu);
         let st_cpu = s_cpu.stats().expect("stats cpu");
         assert_eq!(st_cpu.backend, Device::Cpu);
@@ -1948,12 +1944,9 @@ mod tests {
         assert_eq!(toks_cpu.len(), 5);
 
         let auto_opts = SessionOptions::default().device(Device::Auto);
-        let mut s_auto = KiriSession::from_bytes_with_options(
-            graph_json.as_bytes(),
-            &weights_bytes,
-            &auto_opts,
-        )
-        .expect("load auto session");
+        let mut s_auto =
+            KiriSession::from_bytes_with_options(graph_json.as_bytes(), &weights_bytes, &auto_opts)
+                .expect("load auto session");
         assert!(backends.contains(&s_auto.backend()));
         let toks_auto = s_auto.generate(&[1, 3], &gcfg).expect("auto generate");
         assert_eq!(toks_auto, toks_cpu);

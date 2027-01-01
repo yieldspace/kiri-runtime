@@ -1,15 +1,24 @@
 // KIRI WebGPU Compute Shaders (100% Core WGSL, zero optional features)
 // Compatible with Chrome, Safari, Firefox, Edge, and Deno WebGPU (features: []).
 //
-// Entry points (all @workgroup_size(64)):
+// Entry points:
 //   1. w4_linear       - Symmetric & asymmetric packed INT4 GEMV/GEMM (BM=4 tiled)
 //   2. w8_linear       - Symmetric & asymmetric INT8 GEMV/GEMM (BM=4 tiled)
-//   3. e8_linear       - Zero-LUT exact Conway-Sloane E8 Voronoi ladder (k in {3,4,5,6}, BM=4 tiled)
-//   4. fwht_block      - In-workgroup butterfly block-FWHT (16..1024, fwd/inv)
+//   3. e8_linear       - Zero-LUT exact Conway-Sloane E8 Voronoi ladder (k in {2,3,4,5,6}, BM=4 tiled)
+//   4. fwht_block      - In-workgroup butterfly block-FWHT (1..4096, fwd/inv)
 //   5. fwht_e8_linear  - Single-dispatch fused FWHT -> E8 linear (K <= 4096)
 //   6. lrq_u_add       - In-place low-rank U(h) + optional bias epilogue (W4/W8/Linear)
-//   7. e8_build_lut    - Procedural GPU E8 LUT builder (k in {3,4}, 2 u32 / code)
-//   8. e8_linear_lut   - Exact LUT-backed E8 linear (k in {3,4}, BM=4 tiled)
+//   7. e8_build_lut    - Procedural GPU E8 LUT builder (full and compact, k in {2,3,4})
+//   8. e8_linear_lut   - Exact LUT-backed E8 linear (k in {2,3,4}, BM=4 tiled)
+//
+//   9. *_gemm - Batched packed and dense 4x4 register tiles
+//  10. *_gemv, *_gemv_wide, *_row, *_short_k, *_short_vector - Packed vector products
+//  11. gemv_tail, gemm_tail - Unaligned rows and scale groups
+//  12. w4_rms, w8_rms - Symmetric four-column products with RMS normalization
+//
+// W4/W8 and packed E8 lookup pipelines share a smaller module. Keep
+// their entry points and dependencies outside the full-only regions.
+// This file remains a valid standalone module with every entry point.
 //
 // Dtype constants (matching kiri_common.hpp):
 //   KIRI_DT_F32  = 0
@@ -34,21 +43,24 @@ struct Params {
 };
 
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> buf_a: array<u32>;          // x / h
+// Input is only read. Storage access matches buf_out so graph sessions can
+// bind disjoint input/output ranges of the same GPU arena without copying.
+@group(0) @binding(1) var<storage, read_write> buf_a: array<u32>;    // x / h
 @group(0) @binding(2) var<storage, read> buf_b: array<u32>;          // qw / codes / signs / u_weight
 @group(0) @binding(3) var<storage, read> buf_c: array<u32>;          // scales / codes(fused) / u_scales
-@group(0) @binding(4) var<storage, read> buf_d: array<u32>;          // zeros / scales(fused) / u_zeros
+@group(0) @binding(4) var<storage, read> buf_d: array<u32>;          // zeros / gamma / LUT / scales(fused) / u_zeros
 @group(0) @binding(5) var<storage, read> buf_e: array<u32>;          // bias
 @group(0) @binding(6) var<storage, read_write> buf_out: array<f32>;  // out / y
-@group(0) @binding(7) var<storage, read_write> buf_lut_out: array<u32>; // procedural E8 LUT output (2 u32/code)
+@group(0) @binding(7) var<storage, read_write> buf_lut_out: array<u32>; // procedural E8 LUT output
 
 // Per-entry-point workgroup scratch arrays (each <= 16384B WebGPU minimum limit).
-// Keeping wg_sum4 tiny (1024B) preserves full GPU occupancy for w4/w8/e8 kernels!
-var<workgroup> wg_sum4: array<f32, 256>;
-var<workgroup> wg_fwht: array<f32, 1024>;
-var<workgroup> wg_sx: array<f32, 4096>;
+var<workgroup> wg_sum4: array<f32, 128>;
+// Explicit uniforms can select any supported block size. Specialized
+// launches reserve only the span used by this workgroup.
+override FWHT_CAPACITY: u32 = 4096u;
+var<workgroup> wg_fwht: array<f32, FWHT_CAPACITY>;
 var<workgroup> wg_tA: array<vec4<f32>, 256>;
-var<workgroup> wg_tB: array<vec4<f32>, 256>;
+var<workgroup> wg_tB: array<vec4<f32>, 512>;
 
 const KIRI_DT_F32: u32 = 0u;
 const KIRI_DT_F16: u32 = 1u;
@@ -61,6 +73,7 @@ const KIRI_U_MODE_LINEAR: u32 = 2u;
 
 const KIRI_MIN_SCALE_F16: f32 = 5.960464477539063e-8;
 const KIRI_MIN_SCALE_F32: f32 = 1.0e-12;
+const E8_K2_I10_SCALE: f32 = 0.20439045214515642;
 
 // ---------------------------------------------------------------------------
 // Core WGSL sub-word decoding helpers (no pointer params for max portability)
@@ -144,114 +157,57 @@ fn clamp_scale(s: f32, s_dt: u32) -> f32 {
     return max(s, min_s);
 }
 
+// #region full-only
 // ---------------------------------------------------------------------------
-// Exact Zero-LUT Conway-Sloane E8 Voronoi Ladder Decode (k in {3, 4, 5, 6})
-// Uses exact i32 coordinates + exact u32x2 (64-bit) squared-norm comparison
-// to match kiri_cpu_kernels.cpp and PyTorch decode_e8_codes bit-for-bit.
+// Exact Zero-LUT Conway-Sloane E8 Voronoi Ladder Decode (k in {2, 3, 4, 5, 6})
 // ---------------------------------------------------------------------------
 
-// Exact 64-bit unsigned squared value of |df| <= 2^21 -> vec2<u32>(lo, hi)
-fn sq_u22_to_u64(df: i32) -> vec2<u32> {
-    let u = u32(select(-df, df, df >= 0));
-    let a = u & 0xFFFFu;
-    let b = u >> 16u;
-    let t0 = a * a;
-    let t1 = a * b;
-    let add_lo = t1 << 17u;
-    let lo = t0 + add_lo;
-    let carry = u32(lo < t0);
-    let hi = b * b + (t1 >> 15u) + carry;
-    return vec2<u32>(lo, hi);
-}
-
-fn add_u64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let lo = a.x + b.x;
-    let carry = u32(lo < a.x);
-    return vec2<u32>(lo, a.y + b.y + carry);
-}
-
-fn le_u64(a: vec2<u32>, b: vec2<u32>) -> bool {
-    return (a.y < b.y) || (a.y == b.y && a.x <= b.x);
-}
-
-// Exact integer Conway-Sloane CVP for E8 with input Y = round(y * 2^22).
-// Returns q2 = 2 * q (all even for D8, all odd for D8 + 0.5).
+// The two candidates are the integer and half-integer E8 cosets. For
+// r = abs(error) relative to the nearest integer, the other error has
+// magnitude HALF-r. Their squared distances differ by ONE*(r-ONE/4).
+// Correcting odd parity at the farthest coordinate adds ONE*(ONE-2*r)
+// to that candidate. Cancel the common factor before summing, so the
+// score and the tie break are exact i32 even at 22 fractional bits.
 fn cvp_e8_scaled22(Y: array<i32, 8>) -> array<i32, 8> {
-    let HALF: i32 = 1 << 21; // 2097152
-    let ONE_U: u32 = 1u << 22u;
-
-    // Candidate 0: D8
-    var r0: array<i32, 8>;
-    var df0: array<i32, 8>;
-    var par0: i32 = 0;
-    var idx0: u32 = 0u;
-    var max_a0: i32 = -1;
-    var d0 = vec2<u32>(0u, 0u);
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let yi = Y[i];
-        let r = (yi + HALF) >> 22u;
-        let df = yi - (r << 22u);
-        r0[i] = r;
-        df0[i] = df;
-        par0 = par0 + r;
-        let ad = select(-df, df, df >= 0);
-        if (ad > max_a0) {
-            max_a0 = ad;
-            idx0 = i;
+    let one = 1 << 22;
+    let half = 1 << 21;
+    var p0 = 0;
+    var p1 = 0;
+    var score = -2 * one;
+    var largest = -1;
+    var smallest = one;
+    var i0 = 0u;
+    var i1 = 0u;
+    var step0 = 0;
+    var step1 = 0;
+    for (var i = 0u; i < 8u; i++) {
+        let y = Y[i];
+        let r0 = (y + half) >> 22u;
+        let err = y - (r0 << 22u);
+        let d = abs(err);
+        p0 += r0;
+        p1 += y >> 22u;
+        score += d;
+        // Strict comparisons retain the first coordinate on a tie.
+        if (d > largest) {
+            largest = d;
+            i0 = i;
+            step0 = select(-2, 2, err >= 0);
         }
-        d0 = add_u64(d0, sq_u22_to_u64(df));
-    }
-    if ((par0 & 1) != 0) {
-        let df_i = df0[idx0];
-        let step = select(-1, 1, df_i >= 0);
-        let old_ad = u32(select(-df_i, df_i, df_i >= 0));
-        // (ONE - old_ad)^2 - old_ad^2 = ONE * (ONE - 2 * old_ad) >= 0
-        let diff_u = ONE_U - (old_ad << 1u);
-        let delta = vec2<u32>(diff_u << 22u, diff_u >> 10u);
-        d0 = add_u64(d0, delta);
-        r0[idx0] = r0[idx0] + step;
-    }
-
-    // Candidate 1: D8 + 0.5
-    var r1: array<i32, 8>;
-    var df1: array<i32, 8>;
-    var par1: i32 = 0;
-    var idx1: u32 = 0u;
-    var max_a1: i32 = -1;
-    var d1 = vec2<u32>(0u, 0u);
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let y1 = Y[i] - HALF;
-        let r = Y[i] >> 22u; // == (y1 + HALF) >> 22
-        let df = y1 - (r << 22u);
-        r1[i] = r;
-        df1[i] = df;
-        par1 = par1 + r;
-        let ad = select(-df, df, df >= 0);
-        if (ad > max_a1) {
-            max_a1 = ad;
-            idx1 = i;
+        if (d < smallest) {
+            smallest = d;
+            i1 = i;
+            step1 = select(-2, 2, err < 0);
         }
-        d1 = add_u64(d1, sq_u22_to_u64(df));
     }
-    if ((par1 & 1) != 0) {
-        let df_i = df1[idx1];
-        let step = select(-1, 1, df_i >= 0);
-        let old_ad = u32(select(-df_i, df_i, df_i >= 0));
-        let diff_u = ONE_U - (old_ad << 1u);
-        let delta = vec2<u32>(diff_u << 22u, diff_u >> 10u);
-        d1 = add_u64(d1, delta);
-        r1[idx1] = r1[idx1] + step;
-    }
-
+    score += (p0 & 1) * (one - 2 * largest) - (p1 & 1) * (2 * smallest);
+    let odd = score > 0;
+    let coord = select(i0, i1, odd);
+    let step = select((p0 & 1) * step0, (p1 & 1) * step1, odd);
     var q2: array<i32, 8>;
-    if (le_u64(d0, d1)) {
-        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-            q2[i] = r0[i] << 1u;
-        }
-    } else {
-        for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-            q2[i] = (r1[i] << 1u) + 1;
-        }
+    for (var i = 0u; i < 8u; i++) {
+        let v = ((Y[i] + select(half, 0, odd)) >> 22u) * 2 + i32(odd);
+        q2[i] = v + select(0, step, i == coord);
     }
     return q2;
 }
@@ -259,8 +215,6 @@ fn cvp_e8_scaled22(Y: array<i32, 8>) -> array<i32, 8> {
 // Exact k=2 (e8_1p0: 240 E8 minimal roots + 16 inner-shell axes) integer 10 * raw_i decode.
 // Every coordinate in {-1, -0.8, -0.5, 0, +0.5, +0.8, +1} becomes an exact int8 in [-10, +10].
 // Multiply by E8_K2_I10_SCALE = 0.1 / sqrt(490.24 / 2048.0) = 0.20439045214515642f for exact values.
-const E8_K2_I10_SCALE: f32 = 0.20439045214515642;
-
 fn e8_decode_k2_i10(code_in: u32) -> array<i32, 8> {
     let code = code_in & 0xFFu;
     var v = array<i32, 8>(0, 0, 0, 0, 0, 0, 0, 0);
@@ -299,7 +253,7 @@ fn e8_decode_k2_i10(code_in: u32) -> array<i32, 8> {
     return v;
 }
 
-// Exact zero-LUT decode: integer 10*raw_i for k=2 (e8_1p0), integer 4*u_i for k in {3, 4, 5, 6}.
+// Exact zero-LUT decode: integer 10*raw_i for k=2 (e8_1p0), integer 4*u_i for k in {2, 3, 4, 5, 6}.
 fn e8_decode_u4(code: u32, k_level: u32) -> array<i32, 8> {
     if (k_level == 2u) {
         return e8_decode_k2_i10(code);
@@ -442,29 +396,31 @@ fn e8_decode(code: u32, k_level: u32) -> array<f32, 8> {
     return out;
 }
 
-fn unpack_e8_code_b(row_base: u32, b: u32, k_level: u32) -> u32 {
+// #endregion full-only
+
+fn unpack_lut_code(row_base: u32, b: u32, k_level: u32) -> u32 {
     if (k_level == 2u) {
         return ld_b_u8(row_base + b);
     }
     if (k_level == 4u) {
         let off = row_base + (b << 1u);
-        return ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u);
+        return (buf_b[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu;
     }
-    if (k_level == 3u) {
-        let off = row_base + (b >> 1u) * 3u;
-        if ((b & 1u) == 0u) {
-            return ld_b_u8(off) | ((ld_b_u8(off + 1u) & 0x0Fu) << 8u);
-        }
-        return (ld_b_u8(off + 1u) >> 4u) | (ld_b_u8(off + 2u) << 4u);
+    let off = row_base + ((b * 3u) >> 1u);
+    let pair = ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u);
+    return (pair >> ((b & 1u) * 4u)) & 0xFFFu;
+}
+
+// #region full-only
+fn unpack_e8_code_b(row_base: u32, b: u32, k_level: u32) -> u32 {
+    if (k_level <= 4u) {
+        return unpack_lut_code(row_base, b, k_level);
     }
     if (k_level == 5u) {
-        let off = row_base + (b >> 1u) * 5u;
-        if ((b & 1u) == 0u) {
-            return ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u) | ((ld_b_u8(off + 2u) & 0x0Fu) << 16u);
-        }
-        return (ld_b_u8(off + 2u) >> 4u) | (ld_b_u8(off + 3u) << 4u) | (ld_b_u8(off + 4u) << 12u);
+        let off = row_base + ((b * 5u) >> 1u);
+        let trio = ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u) | (ld_b_u8(off + 2u) << 16u);
+        return (trio >> ((b & 1u) * 4u)) & 0xFFFFFu;
     }
-    // k_level == 6
     let off = row_base + b * 3u;
     return ld_b_u8(off) | (ld_b_u8(off + 1u) << 8u) | (ld_b_u8(off + 2u) << 16u);
 }
@@ -475,25 +431,23 @@ fn unpack_e8_code_c(row_base: u32, b: u32, k_level: u32) -> u32 {
     }
     if (k_level == 4u) {
         let off = row_base + (b << 1u);
-        return ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u);
+        return (buf_c[off >> 2u] >> ((off & 2u) * 8u)) & 0xFFFFu;
     }
     if (k_level == 3u) {
-        let off = row_base + (b >> 1u) * 3u;
-        if ((b & 1u) == 0u) {
-            return ld_c_u8(off) | ((ld_c_u8(off + 1u) & 0x0Fu) << 8u);
-        }
-        return (ld_c_u8(off + 1u) >> 4u) | (ld_c_u8(off + 2u) << 4u);
+        let off = row_base + ((b * 3u) >> 1u);
+        let pair = ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u);
+        return (pair >> ((b & 1u) * 4u)) & 0xFFFu;
     }
     if (k_level == 5u) {
-        let off = row_base + (b >> 1u) * 5u;
-        if ((b & 1u) == 0u) {
-            return ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u) | ((ld_c_u8(off + 2u) & 0x0Fu) << 16u);
-        }
-        return (ld_c_u8(off + 2u) >> 4u) | (ld_c_u8(off + 3u) << 4u) | (ld_c_u8(off + 4u) << 12u);
+        let off = row_base + ((b * 5u) >> 1u);
+        let trio = ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u) | (ld_c_u8(off + 2u) << 16u);
+        return (trio >> ((b & 1u) * 4u)) & 0xFFFFFu;
     }
     let off = row_base + b * 3u;
     return ld_c_u8(off) | (ld_c_u8(off + 1u) << 8u) | (ld_c_u8(off + 2u) << 16u);
 }
+
+// #endregion full-only
 
 // ---------------------------------------------------------------------------
 // 1. w4_linear: Packed INT4 (sym & asym), BM=4 batched weight-reuse, dispatch (N, ceil(M/4), 1)
@@ -505,462 +459,1145 @@ fn unpack_e8_code_c(row_base: u32, b: u32, k_level: u32) -> u32 {
 // Fold excess X and Y workgroups into Z. Reconstruct the logical tile
 // before indexing, including partial tiles at the end of a row.
 fn logical_tile(id: vec3<u32>, grid: vec3<u32>, width: u32) -> vec2<u32> {
+    if (id.z == 0u) { return id.xy; }
     let tiles = (width + grid.x - 1u) / grid.x;
     return id.xy + vec2<u32>(id.z % tiles, id.z / tiles) * grid.xy;
 }
 
-@compute @workgroup_size(64)
-fn w4_linear(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    let tile = logical_tile(wg_id, grid, P.n);
-    let n = tile.x;
-    let m0 = tile.y * 4u;
-    if (n >= P.n || m0 >= P.m) {
-        return;
+// Specialize the activation/scale loads per pipeline, so a packed inner
+// loop only performs the needed conversions. Explicit external uniforms
+// retain the dynamic dtype path.
+// Keep these bits in sync with _linearFormat in webgpu_runtime.mjs.
+const FORMAT_HORIZONTAL: u32 = 1u << 8u;
+const FORMAT_ACCUMULATE: u32 = 1u << 9u;
+const FORMAT_SWIGLU: u32 = 1u << 10u;
+const FORMAT_ASYMMETRIC: u32 = 1u << 11u;
+const FORMAT_FWHT: u32 = 1u << 20u;
+const FORMAT_LRQ: u32 = 1u << 21u;
+const FORMAT_MULTIPLY: u32 = 1u << 22u;
+const FORMAT_PARTIAL: u32 = 1u << 23u;
+const FORMAT_MIXED: u32 = 1u << 24u;
+override PACKED_FORMAT: u32 = 255u;
+
+// The two halves of fwhtE8LinearGpu share its original uniform record.
+// The transform consumes P.p2 (block size), while the projection consumes
+// P.p3 (input flags) and P.p4 (bytes per code row).
+fn from_fwht() -> bool {
+    return (PACKED_FORMAT & FORMAT_FWHT) != 0u;
+}
+
+// lrqUAddGpu retains its original 8-word record. Reuse ordinary
+// projections without allocating a second uniform or changing its format.
+fn low_rank() -> bool {
+    return (PACKED_FORMAT & FORMAT_LRQ) != 0u;
+}
+
+fn low_rank_flags() -> u32 {
+    return (P.p3 & 15u) | ((P.p3 >> 4u) & ~15u);
+}
+
+fn quant_group_size() -> u32 {
+    let group = select(P.p0, P.p1, low_rank());
+    return select(min(P.k, group), P.k, group == 0u);
+}
+
+fn linear_flags() -> u32 {
+    if (low_rank()) { return low_rank_flags(); }
+    return select(P.p2, P.p3, from_fwht());
+}
+
+fn packed_format() -> u32 {
+    if ((PACKED_FORMAT & 255u) == 255u) {
+        return select(P.p2, P.p3 & ~15u, from_fwht());
     }
-    let m_cnt = min(4u, P.m - m0);
-    let K = P.k;
-    let tid = lid.x;
-    let g = select(min(K, P.p0), K, P.p0 == 0u);
-    let n_g = (K + g - 1u) / g;
-    let k_packed = P.p3;
-    let flags = P.p2;
-    let x_dt = flags & 0xFu;
-    let s_dt = (flags >> 4u) & 0xFu;
-    let z_dt = (flags >> 8u) & 0xFu;
-    let b_dt = (flags >> 12u) & 0xFu;
-    let has_bias = ((flags >> 16u) & 1u) != 0u;
-    let has_zeros = ((flags >> 17u) & 1u) != 0u;
-    let sym = (P.p1 != 0u) || !has_zeros;
+    return PACKED_FORMAT;
+}
 
-    let qw_row = n * k_packed;
-    let sc_row = n * n_g;
+// Paired gate/up projections retain contiguous weight rows. A lane that
+// computes four channels instead visits two adjacent channels of each
+// projection, so the activation and product require no intermediate tensor.
+fn packed_columns(n: u32) -> vec4<u32> {
+    if ((PACKED_FORMAT & FORMAT_SWIGLU) != 0u) {
+        let a = n >> 1u;
+        let b = a + (P.n >> 1u);
+        return vec4<u32>(a, a + 1u, b, b + 1u);
+    }
+    return vec4<u32>(n, n + 1u, n + 2u, n + 3u);
+}
 
-    if (m_cnt == 1u) {
-        let x_row = m0 * K;
-        var acc: f32 = 0.0;
-        for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-            let sg_idx = sc_row + gi;
-            let s = clamp_scale(ld_c_scalar(sg_idx, s_dt), s_dt);
-            let z = select(ld_d_scalar(sg_idx, z_dt), 8.0, sym);
-            let c0 = gi * g;
-            let c1 = min(K, c0 + g);
-            var g_acc: f32 = 0.0;
-            for (var j: u32 = c0 + tid; j < c1; j = j + 64u) {
-                let byte_val = ld_b_u8(qw_row + (j >> 1u));
-                let nib = select(byte_val & 0x0Fu, byte_val >> 4u, (j & 1u) != 0u);
-                g_acc = fma(ld_a_scalar(x_row + j, x_dt), f32(nib) - z, g_acc);
-            }
-            acc = fma(g_acc, s, acc);
-        }
+// A horizontal dispatch reads concatenated weight rows but writes the
+// individual [M, N_i] tensors. P.p1/P.p3 are the first two column ends
+// (P.p3 == N for two outputs). Each slice reserves P.p4 rows, padded
+// to the same 256-byte boundary as the arena. The mode is a pipeline
+// constant so ordinary kernels have no extra addressing.
+fn packed_output(m: u32, n: u32) -> vec2<u32> {
+    if ((PACKED_FORMAT & FORMAT_HORIZONTAL) == 0u) {
+        return vec2<u32>(m * P.n + n, P.n);
+    }
+    let base = select(select(0u, P.p1, n >= P.p1), P.p3, n >= P.p3);
+    let end = select(select(P.p1, P.p3, n >= P.p1), P.n, n >= P.p3);
+    let stride = end - base;
+    let first = (P.p1 * P.p4 + 63u) & ~63u;
+    let second = ((P.p3 - P.p1) * P.p4 + 63u) & ~63u;
+    let offset = select(0u, first, n >= P.p1) + select(0u, second, n >= P.p3);
+    return vec2<u32>(offset + m * stride + (n - base), stride);
+}
 
-        wg_sum4[tid] = acc;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-            }
-            workgroupBarrier();
-        }
-        if (tid == 0u) {
-            var total = wg_sum4[0];
-            if (has_bias) {
-                total = total + ld_e_scalar(n, b_dt);
-            }
-            buf_out[m0 * P.n + n] = total;
-        }
+// Match the graph activation exactly, including its erf approximation.
+// The pipeline constant eliminates all unused modes, including the common
+// case with no activation. Zero is identity, other values are mode + 1.
+fn linear_activation(x: f32) -> f32 {
+    let act = (PACKED_FORMAT >> 16u) & 15u;
+    if (act == 1u) { return x / (1.0 + exp(-x)); }
+    if (act == 2u) {
+        let z = x * 0.7071067811865476;
+        let a = abs(z);
+        let t = 1.0 / (1.0 + 0.3275911 * a);
+        let p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+        let erf = select(-1.0, 1.0, z >= 0.0) * (1.0 - p * exp(-a * a));
+        return 0.5 * x * (1.0 + erf);
+    }
+    if (act == 3u) {
+        let c = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+        return 0.5 * x * (1.0 + tanh(c));
+    }
+    if (act == 4u) { return max(0.0, x); }
+    return x;
+}
+
+// A group of independent low-rank corrections uses matching horizontal
+// slices for both activations and outputs. Its residual coefficient is one
+// because P.p4 contains the reserved row count for the padded slices.
+fn accum_parts() -> bool {
+    let mask = FORMAT_HORIZONTAL | FORMAT_ACCUMULATE;
+    return (PACKED_FORMAT & mask) == mask;
+}
+
+// A projection can own the last use of its output's previous value.
+// Fetch it before any dot product or barrier in a one-row reduction.
+// The only lane allowed to fetch it is the lane that will write it.
+fn previous_output(i: u32) -> f32 {
+    if ((PACKED_FORMAT & (FORMAT_ACCUMULATE | FORMAT_MULTIPLY | FORMAT_LRQ)) != 0u) {
+        return buf_out[i];
+    }
+    return 0.0;
+}
+
+fn finish_linear(i: u32, value: f32, previous: f32) {
+    if (low_rank() || accum_parts()) {
+        buf_out[i] = previous + value;
+    } else if ((PACKED_FORMAT & FORMAT_ACCUMULATE) != 0u) {
+        // Ordinary residual projections store alpha as f32 bits in P.p4.
+        buf_out[i] = previous + bitcast<f32>(P.p4) * value;
+    } else if ((PACKED_FORMAT & FORMAT_MULTIPLY) != 0u) {
+        buf_out[i] = linear_activation(value) * previous;
     } else {
-        let xr0 = m0 * K;
-        let xr1 = select(xr0, (m0 + 1u) * K, m_cnt > 1u);
-        let xr2 = select(xr0, (m0 + 2u) * K, m_cnt > 2u);
-        let xr3 = select(xr0, (m0 + 3u) * K, m_cnt > 3u);
-
-        var acc0: f32 = 0.0;
-        var acc1: f32 = 0.0;
-        var acc2: f32 = 0.0;
-        var acc3: f32 = 0.0;
-        for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-            let sg_idx = sc_row + gi;
-            let s = clamp_scale(ld_c_scalar(sg_idx, s_dt), s_dt);
-            let z = select(ld_d_scalar(sg_idx, z_dt), 8.0, sym);
-            let c0 = gi * g;
-            let c1 = min(K, c0 + g);
-            var ga0: f32 = 0.0;
-            var ga1: f32 = 0.0;
-            var ga2: f32 = 0.0;
-            var ga3: f32 = 0.0;
-            for (var j: u32 = c0 + tid; j < c1; j = j + 64u) {
-                let byte_val = ld_b_u8(qw_row + (j >> 1u));
-                let nib = select(byte_val & 0x0Fu, byte_val >> 4u, (j & 1u) != 0u);
-                let w = f32(nib) - z;
-                ga0 = fma(ld_a_scalar(xr0 + j, x_dt), w, ga0);
-                ga1 = fma(ld_a_scalar(xr1 + j, x_dt), w, ga1);
-                if (m_cnt > 2u) { ga2 = fma(ld_a_scalar(xr2 + j, x_dt), w, ga2); }
-                if (m_cnt > 3u) { ga3 = fma(ld_a_scalar(xr3 + j, x_dt), w, ga3); }
-            }
-            acc0 = fma(ga0, s, acc0);
-            acc1 = fma(ga1, s, acc1);
-            if (m_cnt > 2u) { acc2 = fma(ga2, s, acc2); }
-            if (m_cnt > 3u) { acc3 = fma(ga3, s, acc3); }
-        }
-
-        wg_sum4[tid] = acc0;
-        wg_sum4[64u + tid] = acc1;
-        wg_sum4[128u + tid] = acc2;
-        wg_sum4[192u + tid] = acc3;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-                wg_sum4[64u + tid] = wg_sum4[64u + tid] + wg_sum4[64u + tid + stride];
-                if (m_cnt > 2u) { wg_sum4[128u + tid] = wg_sum4[128u + tid] + wg_sum4[128u + tid + stride]; }
-                if (m_cnt > 3u) { wg_sum4[192u + tid] = wg_sum4[192u + tid] + wg_sum4[192u + tid + stride]; }
-            }
-            workgroupBarrier();
-        }
-        if (tid == 0u) {
-            let b_val = select(0.0, ld_e_scalar(n, b_dt), has_bias);
-            buf_out[m0 * P.n + n] = wg_sum4[0] + b_val;
-            buf_out[(m0 + 1u) * P.n + n] = wg_sum4[64] + b_val;
-            if (m_cnt > 2u) { buf_out[(m0 + 2u) * P.n + n] = wg_sum4[128] + b_val; }
-            if (m_cnt > 3u) { buf_out[(m0 + 3u) * P.n + n] = wg_sum4[192] + b_val; }
-        }
+        buf_out[i] = linear_activation(value);
     }
 }
 
-// ---------------------------------------------------------------------------
-// 2. w8_linear: INT8 (sym & asym), BM=4 batched weight-reuse, dispatch (N, ceil(M/4), 1)
-//    Params: m=M, n=N, k=K, p0=group_size, p1=symmetric,
-//            p2=x_dt | (s_dt<<4) | (z_dt<<8) | (b_dt<<12) | (has_bias<<16) | (has_zeros<<17)
-//    Bindings: 0=P, 1=x, 2=qw, 3=scales, 4=zeros, 5=bias, 6=out
-// ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
-fn w8_linear(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    let tile = logical_tile(wg_id, grid, P.n);
-    let n = tile.x;
-    let m0 = tile.y * 4u;
-    if (n >= P.n || m0 >= P.m) {
-        return;
+fn store_linear(i: u32, value: f32) {
+    finish_linear(i, value, previous_output(i));
+}
+
+// Vectorized group-quantized GEMV. Every lane consumes a packed
+// word (two for W8) and reuses the same eight activations for four outputs.
+// The two layouts have identical binding types. Only one declaration per
+// binding is statically used by any entry point.
+@group(0) @binding(1) var<storage, read_write> x_packed: array<vec4<u32>>;
+var<workgroup> q_sums: array<vec4<f32>, 128>;
+
+fn unpack_w4x4(q: u32) -> vec4<f32> {
+    // OR the nibbles into the mantissa of 2^23 (ULP=1), then subtract
+    // 2^23 + 8. This implements integer-to-float and centering exactly.
+    let n = (vec4<u32>(q) >> vec4<u32>(0, 4, 8, 12)) & vec4<u32>(15u);
+    return bitcast<vec4<f32>>(n | vec4<u32>(0x4b000000u)) - vec4<f32>(8388616.0);
+}
+
+fn unpack_w8x4(q: u32) -> vec4<f32> {
+    let v = vec4<u32>(q) << vec4<u32>(24, 16, 8, 0);
+    return vec4<f32>(bitcast<vec4<i32>>(v) >> vec4<u32>(24u));
+}
+
+struct X8 {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+};
+
+fn unpack_x8(p: vec4<u32>, i: u32, dt: u32) -> X8 {
+    if (dt == KIRI_DT_I8) {
+        let q = select(p.xy, p.zw, (i & 1u) != 0u);
+        return X8(unpack_w8x4(q.x), unpack_w8x4(q.y));
     }
-    let m_cnt = min(4u, P.m - m0);
-    let K = P.k;
-    let tid = lid.x;
-    let g = select(min(K, P.p0), K, P.p0 == 0u);
-    let n_g = (K + g - 1u) / g;
-    let flags = P.p2;
-    let x_dt = flags & 0xFu;
-    let s_dt = (flags >> 4u) & 0xFu;
-    let z_dt = (flags >> 8u) & 0xFu;
-    let b_dt = (flags >> 12u) & 0xFu;
-    let has_bias = ((flags >> 16u) & 1u) != 0u;
-    let has_zeros = ((flags >> 17u) & 1u) != 0u;
-    let sym = (P.p1 != 0u) || !has_zeros;
+    return X8(unpack_16x4(p.xy, dt), unpack_16x4(p.zw, dt));
+}
 
-    let qw_row = n * K;
-    let sc_row = n * n_g;
+fn load_x8(i: u32, dt: u32) -> X8 {
+    if (dt == KIRI_DT_F32) {
+        return X8(bitcast<vec4<f32>>(x_packed[2u * i]),
+                  bitcast<vec4<f32>>(x_packed[2u * i + 1u]));
+    }
+    return unpack_x8(x_packed[select(i, i >> 1u, dt == KIRI_DT_I8)], i, dt);
+}
 
-    if (m_cnt == 1u) {
-        let x_row = m0 * K;
-        var acc: f32 = 0.0;
-        for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-            let sg_idx = sc_row + gi;
-            let s = clamp_scale(ld_c_scalar(sg_idx, s_dt), s_dt);
-            let z = select(ld_d_scalar(sg_idx, z_dt), 0.0, sym);
-            let c0 = gi * g;
-            let c1 = min(K, c0 + g);
-            var g_acc: f32 = 0.0;
-            for (var j: u32 = c0 + tid; j < c1; j = j + 64u) {
-                let q = f32(ld_b_i8(qw_row + j));
-                g_acc = fma(ld_a_scalar(x_row + j, x_dt), q - z, g_acc);
-            }
-            acc = fma(g_acc, s, acc);
-        }
+// As for the activation binding, only a single declaration is statically
+// used in each entry point. Dense F16/BF16 weights stay in their raw format.
+@group(0) @binding(2) var<storage, read> dense_weights: array<vec4<u32>>;
 
-        wg_sum4[tid] = acc;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-            }
-            workgroupBarrier();
-        }
-        if (tid == 0u) {
-            var total = wg_sum4[0];
-            if (has_bias) {
-                total = total + ld_e_scalar(n, b_dt);
-            }
-            buf_out[m0 * P.n + n] = total;
-        }
-    } else {
-        let xr0 = m0 * K;
-        let xr1 = select(xr0, (m0 + 1u) * K, m_cnt > 1u);
-        let xr2 = select(xr0, (m0 + 2u) * K, m_cnt > 2u);
-        let xr3 = select(xr0, (m0 + 3u) * K, m_cnt > 3u);
+fn load_dense8(i: u32, dt: u32) -> X8 {
+    if (dt == KIRI_DT_F32) {
+        return X8(bitcast<vec4<f32>>(dense_weights[2u * i]),
+                  bitcast<vec4<f32>>(dense_weights[2u * i + 1u]));
+    }
+    return unpack_x8(dense_weights[select(i, i >> 1u, dt == KIRI_DT_I8)], i, dt);
+}
 
-        var acc0: f32 = 0.0;
-        var acc1: f32 = 0.0;
-        var acc2: f32 = 0.0;
-        var acc3: f32 = 0.0;
-        for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-            let sg_idx = sc_row + gi;
-            let s = clamp_scale(ld_c_scalar(sg_idx, s_dt), s_dt);
-            let z = select(ld_d_scalar(sg_idx, z_dt), 0.0, sym);
-            let c0 = gi * g;
-            let c1 = min(K, c0 + g);
-            var ga0: f32 = 0.0;
-            var ga1: f32 = 0.0;
-            var ga2: f32 = 0.0;
-            var ga3: f32 = 0.0;
-            for (var j: u32 = c0 + tid; j < c1; j = j + 64u) {
-                let w = f32(ld_b_i8(qw_row + j)) - z;
-                ga0 = fma(ld_a_scalar(xr0 + j, x_dt), w, ga0);
-                ga1 = fma(ld_a_scalar(xr1 + j, x_dt), w, ga1);
-                if (m_cnt > 2u) { ga2 = fma(ld_a_scalar(xr2 + j, x_dt), w, ga2); }
-                if (m_cnt > 3u) { ga3 = fma(ld_a_scalar(xr3 + j, x_dt), w, ga3); }
-            }
-            acc0 = fma(ga0, s, acc0);
-            acc1 = fma(ga1, s, acc1);
-            if (m_cnt > 2u) { acc2 = fma(ga2, s, acc2); }
-            if (m_cnt > 3u) { acc3 = fma(ga3, s, acc3); }
-        }
+// The same decoder feeds vector and matrix products. A mode is constant
+// per entry point, so unused weight formats disappear at pipeline creation.
+fn packed_group_size(mode: u32, kw: u32) -> u32 {
+    // Specialize power-of-two groups without fixing the input width.
+    let words = (1u << (PACKED_FORMAT >> 25u)) >> 3u;
+    if (words != 0u) { return words; }
+    // For horizontal E8 the column boundaries occupy p1 and p3.
+    let blocks = select(P.p1, P.p2 >> 17u, (PACKED_FORMAT & FORMAT_HORIZONTAL) != 0u);
+    let group = select(quant_group_size() >> 3u, blocks, mode == 0u);
+    return select(group, kw, group == 0u);
+}
 
-        wg_sum4[tid] = acc0;
-        wg_sum4[64u + tid] = acc1;
-        wg_sum4[128u + tid] = acc2;
-        wg_sum4[192u + tid] = acc3;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-                wg_sum4[64u + tid] = wg_sum4[64u + tid] + wg_sum4[64u + tid + stride];
-                if (m_cnt > 2u) { wg_sum4[128u + tid] = wg_sum4[128u + tid] + wg_sum4[128u + tid + stride]; }
-                if (m_cnt > 3u) { wg_sum4[192u + tid] = wg_sum4[192u + tid] + wg_sum4[192u + tid + stride]; }
-            }
-            workgroupBarrier();
+fn packed_scale(mode: u32, i: u32, dt: u32) -> f32 {
+    if (mode == 1u) { return 1.0; }
+    let s = ld_c_scalar(i, dt);
+    if (mode == 0u) {
+        return s * select(0.25, E8_K2_I10_SCALE, P.p0 == 2u);
+    }
+    return clamp_scale(s, dt);
+}
+
+// K4 codes are eight base-4 digits. Recover all eight exact odd
+// coordinates from a four-bit correction, instead of fetching a random
+// eight-byte vector from a 512 KiB table. Each nibble c stores (u4+15)/2.
+//
+// The E8 closest point q2 has a common parity. With that parity fixed,
+// each c lies in [4,11] except at most one coordinate adjusted by +/-8
+// to satisfy the D8 parity constraint. The LUT supplies the common phase
+// and the index of that possible adjustment.
+fn e8_k4_nibbles(code: u32) -> u32 {
+    let r = buf_d[code >> 3u] >> ((code & 7u) * 4u);
+    // Spread d0..d6 into nibbles and form the consecutive differences
+    // of x4/2. The first digit has coefficient 4, all others 2. Setting
+    // bit 3 before subtraction prevents a borrow into the next nibble.
+    var d = code & 0x3fffu;
+    d = (d | (d << 8u)) & 0x00ff00ffu;
+    d = (d | (d << 4u)) & 0x0f0f0f0fu;
+    d = (d | (d << 2u)) & 0x33333333u;
+    let pos = ((d & 0x03333330u) << 1u) | ((d & 1u) << 2u);
+    let neg = (d >> 3u) & 0x06666666u;
+    let diff = ((0x88888888u | pos) - neg) & 0x77777777u;
+    let phase = ((r & 1u) << 2u) | (code >> 14u);
+    let c = ((diff + phase * 0x11111111u) & 0x77777777u) + 0x44444444u;
+
+    // sum(q2) is a multiple of four, so sum(c) == 4*d0 + 8*d7 (mod 16).
+    // Sum the nibbles in byte lanes, then toggle bit 3 only on mismatch.
+    let pairs = (c & 0x0f0f0f0fu) + ((c >> 4u) & 0x0f0f0f0fu);
+    let sum = (pairs * 0x01010101u) >> 24u;
+    let flip = (sum ^ (code << 2u) ^ (code >> 11u)) & 8u;
+    return c ^ (flip << ((r << 1u) & 28u));
+}
+
+fn e8_k4_values(q: u32) -> vec4<f32> {
+    let n = (vec4<u32>(q) >> vec4<u32>(0, 4, 8, 12)) & vec4<u32>(15u);
+    return bitcast<vec4<f32>>((n * 2u) | vec4<u32>(0x4b000000u)) - vec4<f32>(8388623.0);
+}
+
+fn asymmetric() -> bool {
+    if (PACKED_FORMAT == 255u) {
+        return P.p1 == 0u && (P.p2 & 131072u) != 0u;
+    }
+    return (PACKED_FORMAT & FORMAT_ASYMMETRIC) != 0u;
+}
+
+fn packed_weight8(mode: u32, n: u32, j: u32, kw: u32, scale_idx: u32) -> X8 {
+    if (mode == 0u) {
+        let decoder = (PACKED_FORMAT >> 12u) & 15u;
+        let level = select(P.p0, decoder & 7u, decoder != 0u);
+        let row_bytes = select(P.p3, P.p4, from_fwht());
+        let stride = select(row_bytes, (kw * level + 1u) >> 1u, (PACKED_FORMAT & FORMAT_HORIZONTAL) != 0u);
+        // #region full-only
+        if ((decoder & 8u) != 0u) {
+            let u = e8_decode_u4(unpack_e8_code_b(n * stride, j, level), level);
+            return X8(vec4<f32>(vec4<i32>(u[0], u[1], u[2], u[3])),
+                      vec4<f32>(vec4<i32>(u[4], u[5], u[6], u[7])));
         }
-        if (tid == 0u) {
-            let b_val = select(0.0, ld_e_scalar(n, b_dt), has_bias);
-            buf_out[m0 * P.n + n] = wg_sum4[0] + b_val;
-            buf_out[(m0 + 1u) * P.n + n] = wg_sum4[64] + b_val;
-            if (m_cnt > 2u) { buf_out[(m0 + 2u) * P.n + n] = wg_sum4[128] + b_val; }
-            if (m_cnt > 3u) { buf_out[(m0 + 3u) * P.n + n] = wg_sum4[192] + b_val; }
+        // #endregion full-only
+        let code = unpack_lut_code(n * stride, j, level);
+        if (decoder == 3u) {
+            let q = buf_d[code];
+            return X8(unpack_w4x4(q), unpack_w4x4(q >> 16u));
         }
+        if (decoder == 4u) {
+            let q = e8_k4_nibbles(code);
+            return X8(e8_k4_values(q), e8_k4_values(q >> 16u));
+        }
+        return X8(unpack_w8x4(buf_d[2u * code]), unpack_w8x4(buf_d[2u * code + 1u]));
+    }
+    return dequant8(quant_words8(mode, n, j, kw), scale_idx);
+}
+
+struct QuantWords8 {
+    lo: u32,
+    hi: u32,
+    w4: bool,
+}
+
+fn quant_words8(mode: u32, n: u32, j: u32, kw: u32) -> QuantWords8 {
+    let i = n * kw + j;
+    if (mode == 4u) {
+        // A mixed projection appends native W8 rows to the W4 matrix.
+        // P.p1 is the first column boundary, and each W8 row occupies
+        // twice as many words. The scale and output layouts are unchanged.
+        if ((PACKED_FORMAT & FORMAT_MIXED) != 0u && n >= P.p1) {
+            let v = (2u * n - P.p1) * kw + 2u * j;
+            return QuantWords8(buf_b[v], buf_b[v + 1u], false);
+        }
+        let q = buf_b[i];
+        return QuantWords8(q, q >> 16u, true);
+    }
+    return QuantWords8(buf_b[i * 2u], buf_b[i * 2u + 1u], false);
+}
+
+fn signed8(q: QuantWords8) -> X8 {
+    if (q.w4) { return X8(unpack_w4x4(q.lo), unpack_w4x4(q.hi)); }
+    return X8(unpack_w8x4(q.lo), unpack_w8x4(q.hi));
+}
+
+fn dequant8(q: QuantWords8, scale_idx: u32) -> X8 {
+    let w = signed8(q);
+    if (asymmetric()) {
+        // Recover the raw nibble before subtracting an arbitrary zero point.
+        let z = vec4<f32>(ld_d_scalar(scale_idx, (linear_flags() >> 8u) & 15u));
+        let bias = vec4<f32>(select(0.0, 8.0, q.w4));
+        return X8((w.lo + bias) - z, (w.hi + bias) - z);
+    }
+    return w;
+}
+
+fn dot8(x: X8, w: X8) -> f32 {
+    return dot(x.lo, w.lo) + dot(x.hi, w.hi);
+}
+
+// For small GEMV dispatches a projection can consume the input to an
+// RMS normalization directly. Multiply by gamma (in the unused zero-point
+// binding) during the dot products, and apply the row's inverse RMS once
+// per output before bias or activation. Bind only symmetric projections.
+override PRE_RMS_EPS: f32 = -1.0;
+
+@group(0) @binding(4) var<storage, read> rms_gamma: array<vec4<f32>>;
+
+fn gemv_scales(mode: u32, s: vec4<u32>, dt: u32) -> vec4<f32> {
+    return vec4<f32>(packed_scale(mode, s.x, dt), packed_scale(mode, s.y, dt),
+                     packed_scale(mode, s.z, dt), packed_scale(mode, s.w, dt));
+}
+
+// F32 inputs and symmetric weights allow two vector reads per lane for
+// both x and gamma. Keep a distinct entry point so binding 4 is never
+// referenced simultaneously by the scalar zero-point and vector readers.
+fn rms_gemv(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32) {
+    let partial = (PACKED_FORMAT & FORMAT_PARTIAL) != 0u;
+    let tiles = (P.n + 3u) >> 2u;
+    let tile = logical_tile(id, grid, tiles);
+    if (tile.x >= tiles || tile.y >= P.m) { return; }
+    let n = tile.x * 4u;
+    var cols = packed_columns(n);
+    if (partial) { cols = min(cols, vec4<u32>(P.n - 1u)); }
+    let kw = P.k >> 3u;
+    let group_words = packed_group_size(mode, kw);
+    let ng = 1u + (kw - 1u) / group_words;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    var acc = vec4<f32>(0.0);
+    var norm = 0.0;
+    for (var j = tid; j < kw; j += 128u) {
+        let row = load_x8(tile.y * kw + j, KIRI_DT_F32);
+        norm += dot8(row, row);
+        let x = X8(row.lo * rms_gamma[j * 2u], row.hi * rms_gamma[j * 2u + 1u]);
+        let sc = gemv_scales(mode, cols * ng + vec4<u32>(j / group_words), s_dt);
+        let v = vec4<f32>(dot8(x, signed8(quant_words8(mode, cols.x, j, kw))),
+                          dot8(x, signed8(quant_words8(mode, cols.y, j, kw))),
+                          dot8(x, signed8(quant_words8(mode, cols.z, j, kw))),
+                          dot8(x, signed8(quant_words8(mode, cols.w, j, kw))));
+        acc = fma(v, sc, acc);
+    }
+    reduce_vector(tile.y, n, tid, 128u, cols, acc, partial, norm);
+}
+
+fn packed_gemv(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, lanes: u32) {
+    let tile_n = 4u * (128u / lanes);
+    let partial = PACKED_FORMAT == 255u || (PACKED_FORMAT & FORMAT_PARTIAL) != 0u;
+    let tiles = select(P.n / tile_n, (P.n + tile_n - 1u) / tile_n, partial);
+    let tile = logical_tile(id, grid, tiles);
+    if (tile.x >= tiles || tile.y >= P.m) { return; }
+    let n = tile.x * tile_n + (tid / lanes) * 4u;
+    let lane = tid % lanes;
+    // Keep every lane active through both barriers. Only the final
+    // stores are predicated, and no invalid weight or bias row is read.
+    var cols = packed_columns(n);
+    if (partial) { cols = min(cols, vec4<u32>(P.n - 1u)); }
+    let kw = P.k >> 3u;
+    let group_words = packed_group_size(mode, kw);
+    let ng = 1u + (kw - 1u) / group_words;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    var acc = vec4<f32>(0.0);
+    for (var j = lane; j < kw; j += lanes) {
+        let x = load_x8(tile.y * kw + j, packed_format() & 15u);
+        let s = cols * ng + vec4<u32>(j / group_words);
+        let sc = gemv_scales(mode, s, s_dt);
+        let v = vec4<f32>(dot8(x, packed_weight8(mode, cols.x, j, kw, s.x)),
+                          dot8(x, packed_weight8(mode, cols.y, j, kw, s.y)),
+                          dot8(x, packed_weight8(mode, cols.z, j, kw, s.z)),
+                          dot8(x, packed_weight8(mode, cols.w, j, kw, s.w)));
+        acc = fma(v, sc, acc);
+    }
+    reduce_vector(tile.y, n, tid, lanes, cols, acc, partial, 0.0);
+}
+
+fn reduce_vector(m: u32, n: u32, tid: u32, lanes: u32, cols: vec4<u32>, value: vec4<f32>,
+                 partial: bool, norm: f32) {
+    let lane = tid % lanes;
+    var acc = value;
+    // The first eight lanes reduce columns, then lane zero reduces lanes.
+    var ss = norm;
+    if (PRE_RMS_EPS >= 0.0) { wg_sum4[tid] = ss; }
+    q_sums[tid] = acc;
+    workgroupBarrier();
+    if (lane < 8u) {
+        for (var i = 8u; i < lanes; i += 8u) {
+            acc += q_sums[tid + i];
+        }
+        if (PRE_RMS_EPS >= 0.0) {
+            for (var i = 8u; i < lanes; i += 8u) { ss += wg_sum4[tid + i]; }
+            wg_sum4[tid] = ss;
+        }
+        q_sums[tid] = acc;
+    }
+    workgroupBarrier();
+    if (lane == 0u && (!partial || n < P.n)) {
+        for (var i = 1u; i < 8u; i++) {
+            acc += q_sums[tid + i];
+        }
+        if (PRE_RMS_EPS >= 0.0) {
+            for (var i = 1u; i < 8u; i++) { ss += wg_sum4[tid + i]; }
+            let inv = inverseSqrt(PRE_RMS_EPS + ss / f32(P.k));
+            acc *= inv;
+        }
+        store_vector(m, n, cols, acc, partial);
     }
 }
 
-// ---------------------------------------------------------------------------
-// 3. e8_linear: Zero-LUT E8 Voronoi ladder (k in {3, 4, 5, 6}), BM=4 batched, dispatch (N, ceil(M/4), 1)
-//    Params: m=M, n=N, k=K, p0=k_level, p1=group_blocks,
-//            p2=x_dt | (s_dt<<4) | (b_dt<<12) | (has_bias<<16),
-//            p3=row_bytes
-//    Bindings: 0=P, 1=x, 2=codes, 3=scales, 5=bias, 6=out
-// ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
-fn e8_linear(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    let tile = logical_tile(wg_id, grid, P.n);
-    let n = tile.x;
-    let m0 = tile.y * 4u;
-    if (n >= P.n || m0 >= P.m) {
+fn store_vector(m: u32, n: u32, cols: vec4<u32>, value: vec4<f32>, partial: bool) {
+    var acc = value;
+    if ((linear_flags() & 65536u) != 0u) {
+        let b_dt = (linear_flags() >> 12u) & 15u;
+        acc += vec4<f32>(ld_e_scalar(cols.x, b_dt), ld_e_scalar(cols.y, b_dt),
+                         ld_e_scalar(cols.z, b_dt), ld_e_scalar(cols.w, b_dt));
+    }
+    if ((PACKED_FORMAT & FORMAT_SWIGLU) != 0u) {
+        let y = (acc.xy / (vec2<f32>(1.0) + exp(-acc.xy))) * acc.zw;
+        let out = m * (P.n >> 1u) + cols.x;
+        buf_out[out] = y.x;
+        buf_out[out + 1u] = y.y;
         return;
     }
-    let m_cnt = min(4u, P.m - m0);
-    let K = P.k;
-    let tid = lid.x;
-    let k_level = P.p0;
-    let B = (K + 7u) >> 3u;
-    let g_blk = select(min(B, P.p1), B, P.p1 == 0u);
-    let n_g = (B + g_blk - 1u) / g_blk;
-    let flags = P.p2;
-    let x_dt = flags & 0xFu;
-    let s_dt = (flags >> 4u) & 0xFu;
-    let b_dt = (flags >> 12u) & 0xFu;
-    let has_bias = ((flags >> 16u) & 1u) != 0u;
-    let row_bytes = P.p3;
+    let out = packed_output(m, n).x;
+    store_linear(out, acc.x);
+    if (!partial || n + 1u < P.n) { store_linear(out + 1u, acc.y); }
+    if (!partial || n + 2u < P.n) { store_linear(out + 2u, acc.z); }
+    if (!partial || n + 3u < P.n) { store_linear(out + 3u, acc.w); }
+}
 
-    let code_row = n * row_bytes;
-    let sc_row = n * n_g;
+@compute @workgroup_size(128)
+fn w4_rms(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    rms_gemv(id, grid, tid, 4u);
+}
 
-    if (m_cnt == 1u) {
-        let x_row = m0 * K;
-        var acc: f32 = 0.0;
-        for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-            let s = ld_c_scalar(sc_row + gi, s_dt);
-            let b0 = gi * g_blk;
-            let b1 = min(B, b0 + g_blk);
-            var g_acc: f32 = 0.0;
-            for (var b: u32 = b0 + tid; b < b1; b = b + 64u) {
-                let code = unpack_e8_code_b(code_row, b, k_level);
-                var u = e8_decode(code, k_level);
-                let c_base = b << 3u;
-                let lim = min(8u, K - c_base);
-                var blk_dot: f32 = 0.0;
-                for (var j: u32 = 0u; j < lim; j = j + 1u) {
-                    blk_dot = fma(u[j], ld_a_scalar(x_row + c_base + j, x_dt), blk_dot);
-                }
-                g_acc = g_acc + blk_dot;
-            }
-            acc = fma(s, g_acc, acc);
-        }
+@compute @workgroup_size(128)
+fn w4_gemv(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    packed_gemv(id, grid, tid, 4u, 128u);
+}
 
-        wg_sum4[tid] = acc;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-            }
-            workgroupBarrier();
-        }
-        if (tid == 0u) {
-            var total = wg_sum4[0];
-            if (has_bias) {
-                total = total + ld_e_scalar(n, b_dt);
-            }
-            buf_out[m0 * P.n + n] = total;
-        }
-    } else {
-        let xr0 = m0 * K;
-        let xr1 = select(xr0, (m0 + 1u) * K, m_cnt > 1u);
-        let xr2 = select(xr0, (m0 + 2u) * K, m_cnt > 2u);
-        let xr3 = select(xr0, (m0 + 3u) * K, m_cnt > 3u);
+@compute @workgroup_size(128)
+fn w4_gemv_wide(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                @builtin(local_invocation_index) tid: u32) {
+    packed_gemv(id, grid, tid, 4u, 32u);
+}
 
-        var acc0: f32 = 0.0;
-        var acc1: f32 = 0.0;
-        var acc2: f32 = 0.0;
-        var acc3: f32 = 0.0;
-        for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-            let s = ld_c_scalar(sc_row + gi, s_dt);
-            let b0 = gi * g_blk;
-            let b1 = min(B, b0 + g_blk);
-            var ga0: f32 = 0.0;
-            var ga1: f32 = 0.0;
-            var ga2: f32 = 0.0;
-            var ga3: f32 = 0.0;
-            for (var b: u32 = b0 + tid; b < b1; b = b + 64u) {
-                let code = unpack_e8_code_b(code_row, b, k_level);
-                var u = e8_decode(code, k_level);
-                let c_base = b << 3u;
-                let lim = min(8u, K - c_base);
-                var d0: f32 = 0.0;
-                var d1: f32 = 0.0;
-                var d2: f32 = 0.0;
-                var d3: f32 = 0.0;
-                for (var j: u32 = 0u; j < lim; j = j + 1u) {
-                    let uj = u[j];
-                    let cj = c_base + j;
-                    d0 = fma(uj, ld_a_scalar(xr0 + cj, x_dt), d0);
-                    d1 = fma(uj, ld_a_scalar(xr1 + cj, x_dt), d1);
-                    if (m_cnt > 2u) { d2 = fma(uj, ld_a_scalar(xr2 + cj, x_dt), d2); }
-                    if (m_cnt > 3u) { d3 = fma(uj, ld_a_scalar(xr3 + cj, x_dt), d3); }
-                }
-                ga0 = ga0 + d0;
-                ga1 = ga1 + d1;
-                if (m_cnt > 2u) { ga2 = ga2 + d2; }
-                if (m_cnt > 3u) { ga3 = ga3 + d3; }
-            }
-            acc0 = fma(s, ga0, acc0);
-            acc1 = fma(s, ga1, acc1);
-            if (m_cnt > 2u) { acc2 = fma(s, ga2, acc2); }
-            if (m_cnt > 3u) { acc3 = fma(s, ga3, acc3); }
-        }
+@compute @workgroup_size(128)
+fn w8_rms(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    rms_gemv(id, grid, tid, 8u);
+}
 
-        wg_sum4[tid] = acc0;
-        wg_sum4[64u + tid] = acc1;
-        wg_sum4[128u + tid] = acc2;
-        wg_sum4[192u + tid] = acc3;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-                wg_sum4[64u + tid] = wg_sum4[64u + tid] + wg_sum4[64u + tid + stride];
-                if (m_cnt > 2u) { wg_sum4[128u + tid] = wg_sum4[128u + tid] + wg_sum4[128u + tid + stride]; }
-                if (m_cnt > 3u) { wg_sum4[192u + tid] = wg_sum4[192u + tid] + wg_sum4[192u + tid + stride]; }
-            }
-            workgroupBarrier();
+@compute @workgroup_size(128)
+fn w8_gemv(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    packed_gemv(id, grid, tid, 8u, 128u);
+}
+
+@compute @workgroup_size(128)
+fn w8_gemv_wide(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                @builtin(local_invocation_index) tid: u32) {
+    packed_gemv(id, grid, tid, 8u, 32u);
+}
+
+@compute @workgroup_size(128)
+fn e8_gemv(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    packed_gemv(id, grid, tid, 0u, 128u);
+}
+
+// Small output matrices need more independent workgroups than the tiled
+// kernels provide. This variant also handles arbitrary output widths.
+fn packed_row(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32) {
+    let tile = logical_tile(id, grid, P.n);
+    let n = tile.x;
+    let m = tile.y;
+    if (n >= P.n || m >= P.m) { return; }
+    var previous = 0.0;
+    if (tid == 0u) { previous = previous_output(packed_output(m, n).x); }
+    let kw = P.k >> 3u;
+    let group_words = packed_group_size(mode, kw);
+    let ng = 1u + (kw - 1u) / group_words;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    var v = 0.0;
+    for (var j = tid; j < kw; j += 128u) {
+        let x = load_x8(m * kw + j, packed_format() & 15u);
+        let index = n * ng + j / group_words;
+        let scale = packed_scale(mode, index, s_dt);
+        let w = packed_weight8(mode, n, j, kw, index);
+        v = fma(dot8(x, w), scale, v);
+    }
+    reduce_row(m, n, tid, 128u, v, previous);
+}
+
+fn reduce_row(m: u32, n: u32, tid: u32, lanes: u32, acc: f32, previous: f32) {
+    let lane = tid % lanes;
+    var v = acc;
+    wg_sum4[tid] = v;
+    workgroupBarrier();
+    if (lane < 8u) {
+        for (var i = 8u; i < lanes; i += 8u) { v += wg_sum4[tid + i]; }
+        wg_sum4[tid] = v;
+    }
+    workgroupBarrier();
+    if (lane == 0u && n < P.n) {
+        for (var i = 1u; i < 8u; i++) { v += wg_sum4[tid + i]; }
+        if ((linear_flags() & 65536u) != 0u) {
+            v += ld_e_scalar(n, (linear_flags() >> 12u) & 15u);
         }
-        if (tid == 0u) {
-            let b_val = select(0.0, ld_e_scalar(n, b_dt), has_bias);
-            buf_out[m0 * P.n + n] = wg_sum4[0] + b_val;
-            buf_out[(m0 + 1u) * P.n + n] = wg_sum4[64] + b_val;
-            if (m_cnt > 2u) { buf_out[(m0 + 2u) * P.n + n] = wg_sum4[128] + b_val; }
-            if (m_cnt > 3u) { buf_out[(m0 + 3u) * P.n + n] = wg_sum4[192] + b_val; }
-        }
+        finish_linear(packed_output(m, n).x, v, previous);
     }
 }
 
+// Dynamic row counts can cross the one-column/four-column threshold
+// without compiling another pipeline. The launcher supplies a matching
+// grid, with complete four-column tiles on the packed branch.
+@compute @workgroup_size(128)
+fn w4_row(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    if (P.m * P.n >= 2048u) {
+        packed_gemv(id, grid, tid, 4u, 128u);
+    } else {
+        packed_row(id, grid, tid, 4u);
+    }
+}
+
+@compute @workgroup_size(128)
+fn w8_row(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+          @builtin(local_invocation_index) tid: u32) {
+    if (P.m * P.n >= 2048u) {
+        packed_gemv(id, grid, tid, 8u, 128u);
+    } else {
+        packed_row(id, grid, tid, 8u);
+    }
+}
+
+@compute @workgroup_size(128)
+fn e8_row(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+          @builtin(local_invocation_index) tid: u32) {
+    packed_row(id, grid, tid, 0u);
+}
+
+// One short quantization group per row is common in low-rank updates.
+// Specialize only those reductions. All other layouts use the uniform.
+override SHORT_K: u32 = 0u;
+
+fn short_width() -> u32 {
+    return select(P.k, SHORT_K, SHORT_K != 0u);
+}
+
+// Aligned short reductions load four activations at once. Fall back to
+// individual elements for unaligned groups, odd strides or padded weights.
+fn unpack_16x4(a: vec2<u32>, dt: u32) -> vec4<f32> {
+    if (dt == KIRI_DT_F16) {
+        return vec4<f32>(unpack2x16float(a.x), unpack2x16float(a.y));
+    }
+    let lo = bitcast<vec2<f32>>(a << vec2<u32>(16u));
+    let hi = bitcast<vec2<f32>>(a & vec2<u32>(0xffff0000u));
+    return vec4<f32>(lo.x, hi.x, lo.y, hi.y);
+}
+
+fn load_a4(i: u32, dt: u32) -> vec4<f32> {
+    if (dt == KIRI_DT_F32) {
+        return vec4<f32>(bitcast<f32>(buf_a[i]), bitcast<f32>(buf_a[i + 1u]),
+                         bitcast<f32>(buf_a[i + 2u]), bitcast<f32>(buf_a[i + 3u]));
+    }
+    if (dt == KIRI_DT_I8) { return unpack_w8x4(buf_a[i >> 2u]); }
+    return unpack_16x4(vec2<u32>(buf_a[i >> 1u], buf_a[(i >> 1u) + 1u]), dt);
+}
+
+fn load_b4(i: u32, dt: u32) -> vec4<f32> {
+    if (dt == KIRI_DT_F32) {
+        return vec4<f32>(bitcast<f32>(buf_b[i]), bitcast<f32>(buf_b[i + 1u]),
+                         bitcast<f32>(buf_b[i + 2u]), bitcast<f32>(buf_b[i + 3u]));
+    }
+    if (dt == KIRI_DT_I8) { return unpack_w8x4(buf_b[i >> 2u]); }
+    return unpack_16x4(vec2<u32>(buf_b[i >> 1u], buf_b[(i >> 1u) + 1u]), dt);
+}
+
+fn short_input(m: u32, n: u32) -> u32 {
+    let k = short_width();
+    var x = m * k;
+    if (accum_parts()) {
+        let arm = u32(n >= P.p1) + u32(n >= P.p3);
+        x += arm * ((P.p4 * k + 63u) & ~63u);
+    }
+    return x;
+}
+
+fn short_weight4(i: u32, mode: u32, dt: u32, z: f32) -> vec4<f32> {
+    if (mode == KIRI_U_MODE_W4) {
+        let q = unpack_w4x4(buf_b[i >> 3u] >> ((i & 4u) * 4u));
+        return (q + vec4<f32>(8.0)) - vec4<f32>(z);
+    }
+    if (mode == KIRI_U_MODE_W8) {
+        return unpack_w8x4(buf_b[i >> 2u]) - vec4<f32>(z);
+    }
+    return load_b4(i, dt);
+}
+
+fn short_dot(m: u32, n: u32, x_dt: u32, mode: u32, w_dt: u32,
+             begin: u32, end: u32, z: f32, stride: u32) -> f32 {
+    let k = short_width();
+    let x = short_input(m, n);
+    let w = n * k;
+    var acc = 0.0;
+    if (((begin | end | k) & 3u) == 0u && (mode != KIRI_U_MODE_W4 || stride * 2u == k)) {
+        for (var j = begin; j < end; j += 4u) {
+            let q = short_weight4(w + j, mode, w_dt, z);
+            acc += dot(q, load_a4(x + j, x_dt));
+        }
+        return acc;
+    }
+    for (var j = begin; j < end; j++) {
+        var q: f32;
+        if (mode == KIRI_U_MODE_W4) {
+            let b = ld_b_u8(n * stride + (j >> 1u));
+            q = f32((b >> ((j & 1u) * 4u)) & 15u) - z;
+        } else if (mode == KIRI_U_MODE_W8) {
+            q = f32(ld_b_i8(w + j)) - z;
+        } else {
+            q = ld_b_scalar(w + j, w_dt);
+        }
+        acc = fma(ld_a_scalar(x + j, x_dt), q, acc);
+    }
+    return acc;
+}
+
+// Small ranks use one invocation per output. Hoist each scale and
+// zero point out of the inner loop, including partial last groups.
+fn short_quant(m: u32, n: u32, mode: u32, format: u32, stride: u32, g: u32,
+               has_zeros: bool, z_dt: u32) -> f32 {
+    let k = short_width();
+    let x_dt = format & 15u;
+    let s_dt = (format >> 4u) & 15u;
+    let ng = (k + g - 1u) / g;
+    var y = 0.0;
+    for (var group = 0u; group < ng; group++) {
+        let index = n * ng + group;
+        let s = clamp_scale(ld_c_scalar(index, s_dt), s_dt);
+        var z = select(0.0, 8.0, mode == KIRI_U_MODE_W4);
+        if (has_zeros) { z = ld_d_scalar(index, z_dt); }
+        let v = short_dot(m, n, x_dt, mode, 0u, group * g, min(k, (group + 1u) * g), z, stride);
+        y = fma(v, s, y);
+    }
+    return y;
+}
+
+fn finish_short(n: u32, out: u32, value: f32, previous: f32) {
+    let flags = linear_flags();
+    var y = value;
+    if ((flags & 65536u) != 0u) {
+        y += ld_e_scalar(n, (flags >> 12u) & 15u);
+    }
+    finish_linear(out, y, previous);
+}
+
+// A full aligned quantization group with F32 input can read each four
+// activations as a vector. Use a separate entry point so the scalar and
+// vector declarations of binding 1 are never used together.
+fn short_vector(id: vec3<u32>, grid: vec3<u32>, tid: u32, w4: bool) {
+    let tile = logical_tile(id, grid, (P.n + 63u) / 64u);
+    let n = tile.x * 64u + tid;
+    let m = tile.y;
+    if (n >= P.n || m >= P.m) { return; }
+    let out = packed_output(m, n).x;
+    let previous = previous_output(out);
+    let mode = select(KIRI_U_MODE_W8, KIRI_U_MODE_W4, w4);
+    let s_dt = (packed_format() >> 4u) & 15u;
+    let scale = clamp_scale(ld_c_scalar(n, s_dt), s_dt);
+    var z = select(0.0, 8.0, w4);
+    if (asymmetric()) { z = ld_d_scalar(n, (linear_flags() >> 8u) & 15u); }
+    let x = short_input(m, n) >> 2u;
+    var v = 0.0;
+    for (var j = 0u; j < (SHORT_K >> 2u); j++) {
+        let q = short_weight4(n * SHORT_K + 4u * j, mode, 0u, z);
+        v += dot(q, bitcast<vec4<f32>>(x_packed[x + j]));
+    }
+    finish_short(n, out, v * scale, previous);
+}
+
+@compute @workgroup_size(64)
+fn w4_short_vector(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                   @builtin(local_invocation_index) tid: u32) {
+    short_vector(id, grid, tid, true);
+}
+
+@compute @workgroup_size(64)
+fn w8_short_vector(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                   @builtin(local_invocation_index) tid: u32) {
+    short_vector(id, grid, tid, false);
+}
+
+fn quant_short_k(id: vec3<u32>, grid: vec3<u32>, tid: u32, w4: bool) {
+    let tile = logical_tile(id, grid, (P.n + 63u) / 64u);
+    let n = tile.x * 64u + tid;
+    let m = tile.y;
+    if (n >= P.n || m >= P.m) { return; }
+    let out = packed_output(m, n).x;
+    let previous = previous_output(out);
+    let mode = select(KIRI_U_MODE_W8, KIRI_U_MODE_W4, w4);
+    let stride = (short_width() + 1u) >> 1u;
+    let flags = linear_flags();
+    let g = select(quant_group_size(), SHORT_K, SHORT_K != 0u);
+    let y = short_quant(m, n, mode, packed_format(), stride, g,
+                        asymmetric(), (flags >> 8u) & 15u);
+    finish_short(n, out, y, previous);
+}
+
+@compute @workgroup_size(64)
+fn w4_short_k(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+              @builtin(local_invocation_index) tid: u32) {
+    quant_short_k(id, grid, tid, true);
+}
+
+@compute @workgroup_size(64)
+fn w8_short_k(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+              @builtin(local_invocation_index) tid: u32) {
+    quant_short_k(id, grid, tid, false);
+}
+
+// Batched packed GEMM. For small M (e.g. a streaming encoder chunk), a
+// 32x32 tile launches too few workgroups to hide the LUT and memory latency.
+// Instead use 8 to 64 lanes along K and a 4x4 register tile per lane. No
+// subgroup size assumptions or optional features are needed.
+override MATRIX_LANES: u32 = 32u;
+var<workgroup> mm_sums: array<vec4<f32>, 512>;
+
+struct MatrixRows {
+    x0: X8, x1: X8, x2: X8, x3: X8,
+};
+
+fn matrix_rows(m: u32, j: u32, kw: u32, dt: u32) -> MatrixRows {
+    return MatrixRows(
+        load_x8(m * kw + j, dt),
+        load_x8(min(m + 1u, P.m - 1u) * kw + j, dt),
+        load_x8(min(m + 2u, P.m - 1u) * kw + j, dt),
+        load_x8(min(m + 3u, P.m - 1u) * kw + j, dt));
+}
+
+fn matrix_dot(x: MatrixRows, w: X8) -> vec4<f32> {
+    return vec4<f32>(dot8(x.x0, w), dot8(x.x1, w), dot8(x.x2, w), dot8(x.x3, w));
+}
+
+fn matrix_madd(acc: vec4<f32>, x: MatrixRows, mode: u32, n: u32, j: u32, kw: u32, ng: u32, group_id: u32, dt: u32) -> vec4<f32> {
+    let index = n * ng + group_id;
+    let scale = packed_scale(mode, index, dt);
+    let w = packed_weight8(mode, n, j, kw, index);
+    return fma(matrix_dot(x, w), vec4<f32>(scale), acc);
+}
+
+fn matrix_result(i: u32, column: u32) -> vec4<f32> {
+    var v = mm_sums[i] + mm_sums[i + 1u] + mm_sums[i + 2u] + mm_sums[i + 3u]
+          + mm_sums[i + 4u] + mm_sums[i + 5u] + mm_sums[i + 6u] + mm_sums[i + 7u];
+    if ((linear_flags() & 65536u) != 0u) {
+        v += vec4<f32>(ld_e_scalar(column, (linear_flags() >> 12u) & 15u));
+    }
+    return v;
+}
+
+// Interleave two E8 blocks to overlap the LUT fetches and unpacking.
+// Each dot still accumulates in the original order. The wider loop is
+// enabled only for full pairs of 64-lane, eight-value blocks.
+override E8_PAIRED: bool = false;
+
+fn packed_gemm(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, lanes: u32) {
+    let width = 4u * (128u / lanes);
+    let tiles = (P.n + width - 1u) / width;
+    let tile = logical_tile(id, grid, tiles);
+    let m = 4u * tile.y;
+    if (tile.x >= tiles || m >= P.m) { return; }
+    let n = width * tile.x + (tid / lanes) * 4u;
+    let lane = tid % lanes;
+    let cols = min(packed_columns(n), vec4<u32>(P.n - 1u));
+    let kw = P.k >> 3u;
+    let group_words = packed_group_size(mode, kw);
+    let ng = 1u + (kw - 1u) / group_words;
+    let x_dt = packed_format() & 15u;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    var c0 = vec4<f32>(0.0);
+    var c1 = vec4<f32>(0.0);
+    var c2 = vec4<f32>(0.0);
+    var c3 = vec4<f32>(0.0);
+    for (var j = lane; j < kw; j += select(lanes, 2u * lanes, E8_PAIRED)) {
+        let x = matrix_rows(m, j, kw, x_dt);
+        var next: MatrixRows;
+        if (E8_PAIRED) { next = matrix_rows(m, j + lanes, kw, x_dt); }
+        let group_id = j / group_words;
+        let next_group = (j + lanes) / group_words;
+        c0 = matrix_madd(c0, x, mode, cols.x, j, kw, ng, group_id, s_dt);
+        if (E8_PAIRED) { c0 = matrix_madd(c0, next, mode, cols.x, j + lanes, kw, ng, next_group, s_dt); }
+        c1 = matrix_madd(c1, x, mode, cols.y, j, kw, ng, group_id, s_dt);
+        if (E8_PAIRED) { c1 = matrix_madd(c1, next, mode, cols.y, j + lanes, kw, ng, next_group, s_dt); }
+        c2 = matrix_madd(c2, x, mode, cols.z, j, kw, ng, group_id, s_dt);
+        if (E8_PAIRED) { c2 = matrix_madd(c2, next, mode, cols.z, j + lanes, kw, ng, next_group, s_dt); }
+        c3 = matrix_madd(c3, x, mode, cols.w, j, kw, ng, group_id, s_dt);
+        if (E8_PAIRED) { c3 = matrix_madd(c3, next, mode, cols.w, j + lanes, kw, ng, next_group, s_dt); }
+    }
+    reduce_matrix(m, n, tid, lanes, c0, c1, c2, c3);
+}
+
+fn reduce_matrix(m: u32, n: u32, tid: u32, lanes: u32,
+                 c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>) {
+    let lane = tid % lanes;
+    mm_sums[tid] = c0;
+    mm_sums[tid + 128u] = c1;
+    mm_sums[tid + 256u] = c2;
+    mm_sums[tid + 384u] = c3;
+    workgroupBarrier();
+    // Leave eight terms per column for matrix_result. With only eight
+    // lanes the register tile already has this layout. Sixteen lanes each
+    // fold two columns, wider groups fold one column per active lane.
+    if (lanes == 16u) {
+        let i = tid - lane + (lane >> 3u) * 128u + (lane & 7u);
+        mm_sums[i] += mm_sums[i + 8u];
+        mm_sums[i + 256u] += mm_sums[i + 264u];
+    } else if (lanes >= 32u && lane < 32u) {
+        let i = tid - lane + (lane >> 3u) * 128u + (lane & 7u);
+        var v = mm_sums[i] + mm_sums[i + 8u] + mm_sums[i + 16u] + mm_sums[i + 24u];
+        if (lanes == 64u) {
+            v += mm_sums[i + 32u] + mm_sums[i + 40u] + mm_sums[i + 48u] + mm_sums[i + 56u];
+        }
+        mm_sums[i] = v;
+    }
+    if (lanes > 8u) { workgroupBarrier(); }
+    let swiglu = (PACKED_FORMAT & FORMAT_SWIGLU) != 0u;
+    if (lane < select(4u, 2u, swiglu) && n + lane < P.n) {
+        let i = tid - lane + lane * 128u;
+        let column = packed_columns(n).x + lane;
+        var v = matrix_result(i, column);
+        var y = packed_output(m, column);
+        if (swiglu) {
+            let width_out = P.n >> 1u;
+            let gate = matrix_result(i + 256u, column + width_out);
+            v = (v / (vec4<f32>(1.0) + exp(-v))) * gate;
+            y = vec2<u32>(m * width_out + column, width_out);
+        }
+        store_linear(y.x, v.x);
+        if (m + 1u < P.m) { store_linear(y.x + y.y, v.y); }
+        if (m + 2u < P.m) { store_linear(y.x + y.y * 2u, v.z); }
+        if (m + 3u < P.m) { store_linear(y.x + y.y * 3u, v.w); }
+    }
+}
+
+@compute @workgroup_size(128)
+fn w4_gemm(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    packed_gemm(id, grid, tid, 4u, MATRIX_LANES);
+}
+
+@compute @workgroup_size(128)
+fn w8_gemm(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    packed_gemm(id, grid, tid, 8u, MATRIX_LANES);
+}
+
+@compute @workgroup_size(128)
+fn e8_gemm(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+           @builtin(local_invocation_index) tid: u32) {
+    packed_gemm(id, grid, tid, 0u, MATRIX_LANES);
+}
+
+// Fallback for arbitrary packing and group boundaries. All
+// lanes contribute to one output column and up to four input rows.
+fn store_four_rows(sum: vec4<f32>, tid: u32, m: u32, n: u32) {
+    var acc = sum;
+    q_sums[tid] = acc;
+    workgroupBarrier();
+    if (tid < 8u) {
+        for (var i = 8u; i < 64u; i += 8u) { acc += q_sums[tid + i]; }
+        q_sums[tid] = acc;
+    }
+    workgroupBarrier();
+    if (tid == 0u) {
+        for (var i = 1u; i < 8u; i++) { acc += q_sums[i]; }
+        if ((linear_flags() & 65536u) != 0u) {
+            acc += vec4<f32>(ld_e_scalar(n, (linear_flags() >> 12u) & 15u));
+        }
+        let y = packed_output(m, n);
+        store_linear(y.x, acc.x);
+        if (m + 1u < P.m) { store_linear(y.x + y.y, acc.y); }
+        if (m + 2u < P.m) { store_linear(y.x + y.y * 2u, acc.z); }
+        if (m + 3u < P.m) { store_linear(y.x + y.y * 3u, acc.w); }
+    }
+}
+
+fn scalar_quantized(id: vec3<u32>, grid: vec3<u32>, tid: u32, w4: bool) {
+    let tile = logical_tile(id, grid, P.n);
+    let n = tile.x;
+    let m = tile.y * 4u;
+    if (n >= P.n || m >= P.m) { return; }
+    let g = quant_group_size();
+    let ng = 1u + (P.k - 1u) / g;
+    let x_dt = packed_format() & 15u;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    let x = m * P.k;
+    let asym = asymmetric();
+    var acc = vec4<f32>(0.0);
+    // Follow only groups that contain this lane's next packed value.
+    // Small groups no longer serialize all lanes through every group.
+    for (var k = tid; k < P.k;) {
+        let group_id = k / g;
+        let i = n * ng + group_id;
+        let s = clamp_scale(ld_c_scalar(i, s_dt), s_dt);
+        var z = select(0.0, 8.0, w4);
+        if (asym) { z = ld_d_scalar(i, (linear_flags() >> 8u) & 15u); }
+        var v = vec4<f32>(0.0);
+        let end = min(P.k, (group_id + 1u) * g);
+        for (; k < end; k += 64u) {
+            var q: f32;
+            if (w4) {
+                let b = ld_b_u8(n * select(P.p3, P.p4, low_rank()) + (k >> 1u));
+                q = f32((b >> ((k & 1u) * 4u)) & 15u);
+            } else {
+                q = f32(ld_b_i8(n * P.k + k));
+            }
+            let w = q - z;
+            v.x = fma(ld_a_scalar(x + k, x_dt), w, v.x);
+            if (m + 1u < P.m) { v.y = fma(ld_a_scalar(x + P.k + k, x_dt), w, v.y); }
+            if (m + 2u < P.m) { v.z = fma(ld_a_scalar(x + 2u * P.k + k, x_dt), w, v.z); }
+            if (m + 3u < P.m) { v.w = fma(ld_a_scalar(x + 3u * P.k + k, x_dt), w, v.w); }
+        }
+        acc = fma(v, vec4<f32>(s), acc);
+    }
+    store_four_rows(acc, tid, m, n);
+}
+
+@compute @workgroup_size(64)
+fn w4_linear(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    scalar_quantized(id, grid, tid, true);
+}
+
+@compute @workgroup_size(64)
+fn w8_linear(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    scalar_quantized(id, grid, tid, false);
+}
+
+// #region full-only
 // ---------------------------------------------------------------------------
-// 4. fwht_block: In-workgroup butterfly block-FWHT, dispatch (n_full, M, 1)
-//    Params: m=M, n=n_head, k=block_size (16..1024),
+// 3. Arbitrary E8 input alignment, partial last blocks and explicit
+//    uniform buffers. Reuse the four-row reduction for either decoder.
+// ---------------------------------------------------------------------------
+fn partial_x8(offset: u32, count: u32, dt: u32) -> X8 {
+    if (count >= 8u) {
+        return X8(vec4<f32>(ld_a_scalar(offset, dt), ld_a_scalar(offset + 1u, dt),
+                           ld_a_scalar(offset + 2u, dt), ld_a_scalar(offset + 3u, dt)),
+                  vec4<f32>(ld_a_scalar(offset + 4u, dt), ld_a_scalar(offset + 5u, dt),
+                           ld_a_scalar(offset + 6u, dt), ld_a_scalar(offset + 7u, dt)));
+    }
+    var x = X8(vec4<f32>(0.0), vec4<f32>(0.0));
+    x.lo.x = ld_a_scalar(offset, dt);
+    if (count >= 2u) { x.lo.y = ld_a_scalar(offset + 1u, dt); }
+    if (count >= 3u) { x.lo.z = ld_a_scalar(offset + 2u, dt); }
+    if (count >= 4u) { x.lo.w = ld_a_scalar(offset + 3u, dt); }
+    if (count >= 5u) { x.hi.x = ld_a_scalar(offset + 4u, dt); }
+    if (count >= 6u) { x.hi.y = ld_a_scalar(offset + 5u, dt); }
+    if (count >= 7u) { x.hi.z = ld_a_scalar(offset + 6u, dt); }
+    return x;
+}
+
+fn scalar_x8(offset: u32, k: u32, dt: u32) -> X8 {
+    return partial_x8(offset, P.k - k, dt);
+}
+
+fn e8_tail(id: vec3<u32>, grid: vec3<u32>, tid: u32, lut: bool) {
+    let tile = logical_tile(id, grid, P.n);
+    let n = tile.x;
+    let m = tile.y * 4u;
+    if (n >= P.n || m >= P.m) { return; }
+    let blocks = (P.k + 7u) >> 3u;
+    let group = packed_group_size(0u, blocks);
+    let ng = 1u + (blocks - 1u) / group;
+    let x_dt = packed_format() & 15u;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    var acc = vec4<f32>(0.0);
+    for (var b = tid; b < blocks; b += 64u) {
+        let si = n * ng + b / group;
+        let s = packed_scale(0u, si, s_dt);
+        var w: X8;
+        if (lut) {
+            w = packed_weight8(0u, n, b, blocks, si);
+        } else {
+            let bytes = select(P.p3, P.p4, from_fwht());
+            let u = e8_decode_u4(unpack_e8_code_b(n * bytes, b, P.p0), P.p0);
+            w = X8(vec4<f32>(vec4<i32>(u[0], u[1], u[2], u[3])),
+                   vec4<f32>(vec4<i32>(u[4], u[5], u[6], u[7])));
+        }
+        let k = b * 8u;
+        let offset = m * P.k + k;
+        var v = vec4<f32>(0.0);
+        v.x = dot8(scalar_x8(offset, k, x_dt), w);
+        if (m + 1u < P.m) { v.y = dot8(scalar_x8(offset + P.k, k, x_dt), w); }
+        if (m + 2u < P.m) { v.z = dot8(scalar_x8(offset + 2u * P.k, k, x_dt), w); }
+        if (m + 3u < P.m) { v.w = dot8(scalar_x8(offset + 3u * P.k, k, x_dt), w); }
+        acc = fma(v, vec4<f32>(s), acc);
+    }
+    store_four_rows(acc, tid, m, n);
+}
+
+@compute @workgroup_size(64)
+fn e8_linear(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    e8_tail(id, grid, tid, false);
+}
+
+@compute @workgroup_size(64)
+fn e8_linear_lut(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                 @builtin(local_invocation_index) tid: u32) {
+    e8_tail(id, grid, tid, true);
+}
+
+// ---------------------------------------------------------------------------
+// 4. fwht_block: In-workgroup butterfly block-FWHT, dispatch (ceil(n_head / max(256, bs)), M, 1)
+//    Params: m=M, n=n_head, k=block_size (1..4096),
 //            p0=stride_in, p1=stride_out, p2=inverse, p3=x_dt
 //    Bindings: 0=P, 1=x, 2=signs(i8), 6=out(f32)
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
-fn fwht_block(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    let bs = P.k;
-    let n_full = P.n / bs;
-    let tile = logical_tile(wg_id, grid, n_full);
-    let b = tile.x;
-    let m = tile.y;
-    if (b >= n_full || m >= P.m) {
-        return;
-    }
-    let tid = lid.x;
-    let stride_in = P.p0;
-    let stride_out = P.p1;
-    let inv = P.p2 != 0u;
-    let x_dt = P.p3;
-    let j0 = b * bs;
-    let in_base = m * stride_in + j0;
-    let out_base = m * stride_out + j0;
-    let inv_sq = inverseSqrt(f32(bs));
+override FWHT_SIZE: u32 = 0u;
+override FWHT_PROJECTION: bool = false;
 
-    // Cooperative load + forward sign multiply
-    for (var i: u32 = tid; i < bs; i = i + 64u) {
-        var v = ld_a_scalar(in_base + i, x_dt);
-        if (!inv) {
-            v = v * f32(ld_b_i8(j0 + i));
+fn fwht4(v: vec4<f32>) -> vec4<f32> {
+    let p = vec4<f32>(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    return vec4<f32>(p.xy + p.zw, p.xy - p.zw);
+}
+
+fn fwht_prepare(in_base: u32, j0: u32, count: u32, bs: u32, dt: u32, inv: bool, tid: u32) -> u32 {
+    // Fuse sign application and the first two butterfly stages on load.
+    if (bs < 4u) {
+        for (var i = tid; i < count; i += 128u) {
+            var v = ld_a_scalar(in_base + i, dt);
+            if (!inv) { v *= f32(ld_b_i8(j0 + i)); }
+            wg_fwht[i] = v;
         }
-        wg_fwht[i] = v;
+    } else {
+        for (var p = tid; p < count / 4u; p += 128u) {
+            let i = p * 4u;
+            let b = in_base + i;
+            var v = vec4<f32>(ld_a_scalar(b, dt), ld_a_scalar(b + 1u, dt),
+                              ld_a_scalar(b + 2u, dt), ld_a_scalar(b + 3u, dt));
+            if (!inv) { v *= unpack_w8x4(buf_b[(j0 + i) >> 2u]); }
+            let x = fwht4(v);
+            wg_fwht[i] = x.x;
+            wg_fwht[i + 1u] = x.y;
+            wg_fwht[i + 2u] = x.z;
+            wg_fwht[i + 3u] = x.w;
+        }
     }
     workgroupBarrier();
-
-    // In-workgroup butterfly stages (uniform loop bounds -> uniform barriers)
-    let n_pairs = bs >> 1u;
-    for (var h: u32 = 1u; h < bs; h = h << 1u) {
-        let low_mask = h - 1u;
-        for (var p: u32 = tid; p < n_pairs; p = p + 64u) {
-            let group = p & ~low_mask;
-            let off = p & low_mask;
-            let i0 = (group << 1u) | off;
-            let i1 = i0 | h;
-            let a = wg_fwht[i0];
-            let bv = wg_fwht[i1];
-            wg_fwht[i0] = a + bv;
-            wg_fwht[i1] = a - bv;
+    // Each radix-four step performs two ordinary FWHT stages in the
+    // original arithmetic order, with one barrier instead of two.
+    var h = select(4u, 1u, bs < 4u);
+    for (; 4u * h <= bs; h *= 4u) {
+        let mask = h - 1u;
+        for (var p = tid; p < count / 4u; p += 128u) {
+            let i = ((p & ~mask) << 2u) | (p & mask);
+            let v = fwht4(vec4<f32>(wg_fwht[i], wg_fwht[i + h], wg_fwht[i + 2u * h], wg_fwht[i + 3u * h]));
+            wg_fwht[i] = v.x;
+            wg_fwht[i + h] = v.y;
+            wg_fwht[i + 2u * h] = v.z;
+            wg_fwht[i + 3u * h] = v.w;
         }
         workgroupBarrier();
     }
+    return h;
+}
 
-    // Scale + inverse sign multiply + store
-    for (var i: u32 = tid; i < bs; i = i + 64u) {
-        var v = wg_fwht[i] * inv_sq;
-        if (inv) {
-            v = v * f32(ld_b_i8(j0 + i));
+@compute @workgroup_size(128)
+fn fwht_block(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32
+) {
+    let bs = select(FWHT_SIZE, select(P.k, P.p2, FWHT_PROJECTION), FWHT_SIZE == 0u);
+    let head = select(P.n, P.k, FWHT_PROJECTION);
+    // Batch independent small blocks to keep the 128 lanes busy. The
+    // span is a multiple of the power-of-two block size.
+    let span = max(256u, bs);
+    let n_full = (head + span - 1u) / span;
+    let tile = logical_tile(wg_id, grid, n_full);
+    if (tile.x >= n_full || tile.y >= P.m) { return; }
+    let j0 = tile.x * span;
+    let count = min(span, head - j0);
+    let in_base = tile.y * select(P.p0, P.k, FWHT_PROJECTION) + j0;
+    let out_base = tile.y * select(P.p1, P.k, FWHT_PROJECTION) + j0;
+    let inv = !FWHT_PROJECTION && P.p2 != 0u;
+    let dt = select(PACKED_FORMAT, P.p3 & 15u, PACKED_FORMAT == 255u);
+    let inv_sq = inverseSqrt(f32(bs));
+
+    let h = fwht_prepare(in_base, j0, count, bs, dt, inv, tid);
+    // Odd log2(block size) leaves one radix-two stage. Its outputs
+    // are final and can go directly to storage.
+    if (h < bs) {
+        for (var p = tid; p < count / 2u; p += 128u) {
+            let mask = h - 1u;
+            let i = ((p & ~mask) << 1u) | (p & mask);
+            let a = wg_fwht[i];
+            let b = wg_fwht[i + h];
+            var lo = (a + b) * inv_sq;
+            var hi = (a - b) * inv_sq;
+            if (inv) {
+                lo *= f32(ld_b_i8(j0 + i));
+                hi *= f32(ld_b_i8(j0 + i + h));
+            }
+            buf_out[out_base + i] = lo;
+            buf_out[out_base + i + h] = hi;
         }
+        return;
+    }
+    for (var i = tid; i < count; i += 128u) {
+        var v = wg_fwht[i] * inv_sq;
+        if (inv) { v *= f32(ld_b_i8(j0 + i)); }
         buf_out[out_base + i] = v;
     }
 }
@@ -973,7 +1610,7 @@ fn fwht_block(
 //            p4=row_bytes
 //    Bindings: 0=P, 1=x, 2=signs(i8), 3=codes, 4=scales, 5=bias, 6=out(f32)
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
+@compute @workgroup_size(128)
 fn fwht_e8_linear(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(num_workgroups) grid: vec3<u32>,
@@ -989,91 +1626,53 @@ fn fwht_e8_linear(
     let tid = lid.x;
     let k_level = P.p0;
     let bs = P.p2;
-    let n_fb = K / bs;
-    let B = (K + 7u) >> 3u;
-    let g_blk = select(min(B, P.p1), B, P.p1 == 0u);
-    let n_g = (B + g_blk - 1u) / g_blk;
+    let blocks = (K + 7u) >> 3u;
+    let group = select(P.p1, blocks, P.p1 == 0u);
+    let ng = 1u + (blocks - 1u) / group;
     let flags = P.p3;
-    let x_dt = flags & 0xFu;
-    let s_dt = (flags >> 4u) & 0xFu;
-    let b_dt = (flags >> 12u) & 0xFu;
-    let has_bias = ((flags >> 16u) & 1u) != 0u;
-    let row_bytes = P.p4;
-
-    let x_row = m * K;
+    let x_dt = flags & 15u;
+    let s_dt = (flags >> 4u) & 15u;
     let inv_sq = inverseSqrt(f32(bs));
-
-    // Step 1: Load x[m, :] * signs into workgroup SRAM
-    for (var j: u32 = tid; j < K; j = j + 64u) {
-        wg_sx[j] = ld_a_scalar(x_row + j, x_dt) * f32(ld_b_i8(j));
-    }
-    workgroupBarrier();
-
-    // Step 2: Parallel in-workgroup butterfly FWHT across all blocks
-    let total_pairs = n_fb * (bs >> 1u);
-    let half_bs = bs >> 1u;
-    for (var h: u32 = 1u; h < bs; h = h << 1u) {
-        let low_mask = h - 1u;
-        for (var tp: u32 = tid; tp < total_pairs; tp = tp + 64u) {
-            let fb = tp / half_bs;
-            let p = tp - fb * half_bs;
-            let group = p & ~low_mask;
-            let off = p & low_mask;
-            let i0 = fb * bs + ((group << 1u) | off);
-            let i1 = i0 | h;
-            let a = wg_sx[i0];
-            let bv = wg_sx[i1];
-            wg_sx[i0] = a + bv;
-            wg_sx[i1] = a - bv;
+    let h = fwht_prepare(m * K, 0u, K, bs, x_dt, false, tid);
+    if (h < bs) {
+        for (var p = tid; p < K / 2u; p += 128u) {
+            let mask = h - 1u;
+            let i = ((p & ~mask) << 1u) | (p & mask);
+            let a = wg_fwht[i];
+            let b = wg_fwht[i + h];
+            wg_fwht[i] = (a + b) * inv_sq;
+            wg_fwht[i + h] = (a - b) * inv_sq;
         }
-        workgroupBarrier();
-    }
-
-    // Apply 1 / sqrt(block_size)
-    for (var j: u32 = tid; j < K; j = j + 64u) {
-        wg_sx[j] = wg_sx[j] * inv_sq;
+    } else {
+        for (var i = tid; i < K; i += 128u) { wg_fwht[i] *= inv_sq; }
     }
     workgroupBarrier();
 
-    // Step 3: Zero-materialization E8 dot product directly from wg_sx
-    let code_row = n * row_bytes;
-    let sc_row = n * n_g;
-    var acc: f32 = 0.0;
-    for (var gi: u32 = 0u; gi < n_g; gi = gi + 1u) {
-        let s = ld_d_scalar(sc_row + gi, s_dt);
-        let b0 = gi * g_blk;
-        let b1 = min(B, b0 + g_blk);
-        var g_acc: f32 = 0.0;
-        for (var b: u32 = b0 + tid; b < b1; b = b + 64u) {
-            let code = unpack_e8_code_c(code_row, b, k_level);
-            var u = e8_decode(code, k_level);
-            let c_base = b << 3u;
-            let lim = min(8u, K - c_base);
-            var blk_dot: f32 = 0.0;
-            for (var j: u32 = 0u; j < lim; j = j + 1u) {
-                blk_dot = fma(u[j], wg_sx[c_base + j], blk_dot);
-            }
-            g_acc = g_acc + blk_dot;
+    var acc = 0.0;
+    for (var b = tid; b < blocks; b += 128u) {
+        let scale = ld_d_scalar(n * ng + b / group, s_dt);
+        let u = e8_decode(unpack_e8_code_c(n * P.p4, b, k_level), k_level);
+        let start = b * 8u;
+        var v = 0.0;
+        for (var j = 0u; j < min(8u, K - start); j++) {
+            v = fma(u[j], wg_fwht[start + j], v);
         }
-        acc = fma(s, g_acc, acc);
+        acc = fma(scale, v, acc);
     }
-
-    // Ensure every thread finished reading wg_sx before reusing [0..63] for reduction
+    // Reuse transform storage after the final dot product, keeping the
+    // total footprint within WebGPU's 16 KiB workgroup minimum.
     workgroupBarrier();
-    wg_sx[tid] = acc;
+    wg_fwht[tid] = acc;
     workgroupBarrier();
-    for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-        if (tid < stride) {
-            wg_sx[tid] = wg_sx[tid] + wg_sx[tid + stride];
-        }
-        workgroupBarrier();
+    if (tid < 8u) {
+        for (var i = 8u; i < 128u; i += 8u) { acc += wg_fwht[tid + i]; }
+        wg_fwht[tid] = acc;
     }
+    workgroupBarrier();
     if (tid == 0u) {
-        var total = wg_sx[0];
-        if (has_bias) {
-            total = total + ld_e_scalar(n, b_dt);
-        }
-        buf_out[m * P.n + n] = total;
+        for (var i = 1u; i < 8u; i++) { acc += wg_fwht[i]; }
+        if ((flags & 65536u) != 0u) { acc += ld_e_scalar(n, (flags >> 12u) & 15u); }
+        store_linear(m * P.n + n, acc);
     }
 }
 
@@ -1097,76 +1696,68 @@ fn lrq_u_add(
     if (n >= P.n || m >= P.m) {
         return;
     }
-    let R = P.k;
-    let u_mode = P.p0;
-    let g = select(min(R, P.p1), R, P.p1 == 0u);
-    let n_g = (R + g - 1u) / g;
-    let flags = P.p3;
-    let h_dt = flags & 0xFu;
-    let u_w_dt = (flags >> 4u) & 0xFu;
-    let u_s_dt = (flags >> 8u) & 0xFu;
-    let u_z_dt = (flags >> 12u) & 0xFu;
-    let b_dt = (flags >> 16u) & 0xFu;
-    let has_bias = ((flags >> 20u) & 1u) != 0u;
-    let has_zeros = ((flags >> 21u) & 1u) != 0u;
-    let u_sym = (P.p2 != 0u) || !has_zeros;
-    let u_row_bytes = P.p4;
-
-    let h_row = m * R;
-    let sc_row = n * n_g;
-    var acc: f32 = 0.0;
-
-    if (u_mode == KIRI_U_MODE_W4) {
-        let uw_row = n * u_row_bytes;
-        for (var j: u32 = 0u; j < R; j = j + 1u) {
-            let byte_val = ld_b_u8(uw_row + (j >> 1u));
-            let nib = select(byte_val & 0x0Fu, byte_val >> 4u, (j & 1u) != 0u);
-            let sg_idx = sc_row + (j / g);
-            let s = clamp_scale(ld_c_scalar(sg_idx, u_s_dt), u_s_dt);
-            let z = select(ld_d_scalar(sg_idx, u_z_dt), 8.0, u_sym);
-            let uv = (f32(nib) - z) * s;
-            acc = fma(ld_a_scalar(h_row + j, h_dt), uv, acc);
-        }
-    } else if (u_mode == KIRI_U_MODE_W8) {
-        let uw_row = n * R;
-        for (var j: u32 = 0u; j < R; j = j + 1u) {
-            let q = f32(ld_b_i8(uw_row + j));
-            let sg_idx = sc_row + (j / g);
-            let s = clamp_scale(ld_c_scalar(sg_idx, u_s_dt), u_s_dt);
-            let z = select(ld_d_scalar(sg_idx, u_z_dt), 0.0, u_sym);
-            let uv = (q - z) * s;
-            acc = fma(ld_a_scalar(h_row + j, h_dt), uv, acc);
-        }
+    // A caller that supplies its own uniform buffer may change the
+    // mode and dtypes at submission. Known layouts use the packed paths.
+    let mode = P.p0;
+    var acc = 0.0;
+    if (mode == KIRI_U_MODE_LINEAR) {
+        acc = short_dot(m, n, P.p3 & 15u, mode, (P.p3 >> 4u) & 15u, 0u, P.k, 0.0, P.p4);
     } else {
-        // KIRI_U_MODE_LINEAR
-        let uw_row = n * R;
-        for (var j: u32 = 0u; j < R; j = j + 1u) {
-            let uv = ld_b_scalar(uw_row + j, u_w_dt);
-            acc = fma(ld_a_scalar(h_row + j, h_dt), uv, acc);
-        }
+        let g = select(min(P.k, P.p1), P.k, P.p1 == 0u);
+        let has_zeros = P.p2 == 0u && (P.p3 & (1u << 21u)) != 0u;
+        acc = short_quant(m, n, mode, low_rank_flags(), P.p4, g, has_zeros, (P.p3 >> 12u) & 15u);
     }
-
-    if (has_bias) {
-        acc = acc + ld_e_scalar(n, b_dt);
+    if ((P.p3 & (1u << 20u)) != 0u) {
+        acc += ld_e_scalar(n, (P.p3 >> 16u) & 15u);
     }
-    let y_idx = m * P.n + n;
-    buf_out[y_idx] = buf_out[y_idx] + acc;
+    buf_out[m * P.n + n] += acc;
 }
 
 // ---------------------------------------------------------------------------
-// 7. e8_build_lut: Procedural GPU E8 LUT builder (k in {3, 4}), dispatch (ceil(n_codes/64), 1, 1)
-//    Params: m=n_codes, n=0, k=k_level
-//    Bindings: 0=P, 7=buf_lut_out (array<u32>, 2 packed u32 words per code storing 8 exact i8 = 4*u_i)
+// 7. e8_build_lut: full i8 (p0=0), signed K3 nibbles (p0=3), or
+//    K4 correction nibbles (p0=4). All codebooks use whole groups of 64.
 // ---------------------------------------------------------------------------
+var<workgroup> e8_corrections: array<u32, 64>;
+
 @compute @workgroup_size(64)
 fn e8_build_lut(
-    @builtin(global_invocation_id) gid: vec3<u32>
+    @builtin(workgroup_id) id: vec3<u32>,
+    @builtin(num_workgroups) grid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32
 ) {
-    let code = gid.x;
-    if (code >= P.m) {
+    let tile = logical_tile(id, grid, P.m >> 6u);
+    if (tile.x >= (P.m >> 6u) || tile.y != 0u) { return; }
+    let code = tile.x * 64u + tid;
+    let u4 = e8_decode_u4(code, P.k);
+    if (P.p0 == 3u) {
+        // K3 coordinates are odd integers in [-7,7].
+        var packed = 0u;
+        for (var j = 0u; j < 8u; j++) {
+            packed |= u32(u4[j] + 8) << (4u * j);
+        }
+        buf_lut_out[code] = packed;
         return;
     }
-    let u4 = e8_decode_u4(code, P.k);
+    if (P.p0 == 4u) {
+        // The last base digit has no difference term. Its low three bits
+        // therefore encode the common phase, even after a parity flip.
+        let c7 = u32(u4[7] + 15) >> 1u;
+        let phase = ((c7 + 4u) >> 2u) & 1u;
+        var coord = 0u;
+        for (var j = 0u; j < 8u; j++) {
+            if (abs(u4[j]) > 7) { coord = j; }
+        }
+        e8_corrections[tid] = phase | (coord << 1u);
+        workgroupBarrier();
+        if ((tid & 7u) == 0u) {
+            var packed = 0u;
+            for (var j = 0u; j < 8u; j++) {
+                packed |= e8_corrections[tid + j] << (4u * j);
+            }
+            buf_lut_out[code >> 3u] = packed;
+        }
+        return;
+    }
     let w0 = (u32(u4[0]) & 0xFFu) |
              ((u32(u4[1]) & 0xFFu) << 8u) |
              ((u32(u4[2]) & 0xFFu) << 16u) |
@@ -1180,403 +1771,327 @@ fn e8_build_lut(
 }
 
 // ---------------------------------------------------------------------------
-// 8. e8_linear_lut: Exact GPU-LUT E8 Voronoi linear (k in {3, 4}), BM=4 batched,
-//    dispatch (N, ceil(M/4), 1).
-//    Params: m=M, n=N, k=K, p0=k_level, p1=group_blocks,
-//            p2=x_dt | (s_dt<<4) | (b_dt<<12) | (has_bias<<16),
-//            p3=row_bytes
-//    Bindings: 0=P, 1=x, 2=codes, 3=scales, 4=lut(u32[n_codes*2]), 5=bias, 6=out
+// 9. Larger matrices amortize weight loads and E8 decoding in a 32 x 64 tile.
+// Store vectors at fixed K contiguously so neighboring invocations do
+// not all read different rows from the same workgroup-memory bank.
 // ---------------------------------------------------------------------------
-@compute @workgroup_size(64)
-fn e8_linear_lut(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    let tile = logical_tile(wg_id, grid, P.n);
-    let n = tile.x;
-    let m0 = tile.y * 4u;
-    if (n >= P.n || m0 >= P.m) {
-        return;
+fn tile_write(m: u32, n: u32, v: vec4<f32>) {
+    if (n >= P.n) { return; }
+    var y = v;
+    if ((linear_flags() & 65536u) != 0u) {
+        y += vec4<f32>(ld_e_scalar(n, (linear_flags() >> 12u) & 15u));
     }
-    let m_cnt = min(4u, P.m - m0);
-    let K = P.k;
-    let tid = lid.x;
-    let k_level = P.p0;
-    let B = (K + 7u) >> 3u;
-    let g_blk = select(min(B, P.p1), B, P.p1 == 0u);
-    let n_g = (B + g_blk - 1u) / g_blk;
-    let flags = P.p2;
-    let x_dt = flags & 0xFu;
-    let s_dt = (flags >> 4u) & 0xFu;
-    let b_dt = (flags >> 12u) & 0xFu;
-    let has_bias = ((flags >> 16u) & 1u) != 0u;
-    let row_bytes = P.p3;
-
-    let code_row = n * row_bytes;
-    let sc_row = n * n_g;
-    let lut_scale = select(0.25, E8_K2_I10_SCALE, k_level == 2u);
-
-    if (m_cnt == 1u) {
-        let x_row = m0 * K;
-        var acc: f32 = 0.0;
-        for (var b: u32 = tid; b < B; b = b + 64u) {
-            let gi = b / g_blk;
-            let s = ld_c_scalar(sc_row + gi, s_dt) * lut_scale;
-            let code = unpack_e8_code_b(code_row, b, k_level);
-            let w0 = bitcast<i32>(buf_d[code * 2u]);
-            let w1 = bitcast<i32>(buf_d[code * 2u + 1u]);
-            let u0 = f32(extractBits(w0, 0u, 8u));
-            let u1 = f32(extractBits(w0, 8u, 8u));
-            let u2 = f32(extractBits(w0, 16u, 8u));
-            let u3 = f32(extractBits(w0, 24u, 8u));
-            let u4 = f32(extractBits(w1, 0u, 8u));
-            let u5 = f32(extractBits(w1, 8u, 8u));
-            let u6 = f32(extractBits(w1, 16u, 8u));
-            let u7 = f32(extractBits(w1, 24u, 8u));
-            let c_base = b << 3u;
-            var blk_dot: f32 = 0.0;
-            if (c_base + 8u <= K) {
-                let xi = x_row + c_base;
-                blk_dot = fma(u0, ld_a_scalar(xi + 0u, x_dt), blk_dot);
-                blk_dot = fma(u1, ld_a_scalar(xi + 1u, x_dt), blk_dot);
-                blk_dot = fma(u2, ld_a_scalar(xi + 2u, x_dt), blk_dot);
-                blk_dot = fma(u3, ld_a_scalar(xi + 3u, x_dt), blk_dot);
-                blk_dot = fma(u4, ld_a_scalar(xi + 4u, x_dt), blk_dot);
-                blk_dot = fma(u5, ld_a_scalar(xi + 5u, x_dt), blk_dot);
-                blk_dot = fma(u6, ld_a_scalar(xi + 6u, x_dt), blk_dot);
-                blk_dot = fma(u7, ld_a_scalar(xi + 7u, x_dt), blk_dot);
-            } else {
-                let lim = K - c_base;
-                var u = array<f32, 8>(u0, u1, u2, u3, u4, u5, u6, u7);
-                for (var j: u32 = 0u; j < lim; j = j + 1u) {
-                    blk_dot = fma(u[j], ld_a_scalar(x_row + c_base + j, x_dt), blk_dot);
-                }
-            }
-            acc = fma(s, blk_dot, acc);
-        }
-
-        wg_sum4[tid] = acc;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-            }
-            workgroupBarrier();
-        }
-        if (tid == 0u) {
-            var total = wg_sum4[0];
-            if (has_bias) {
-                total = total + ld_e_scalar(n, b_dt);
-            }
-            buf_out[m0 * P.n + n] = total;
-        }
-    } else {
-        let xr0 = m0 * K;
-        let xr1 = select(xr0, (m0 + 1u) * K, m_cnt > 1u);
-        let xr2 = select(xr0, (m0 + 2u) * K, m_cnt > 2u);
-        let xr3 = select(xr0, (m0 + 3u) * K, m_cnt > 3u);
-
-        var acc0: f32 = 0.0;
-        var acc1: f32 = 0.0;
-        var acc2: f32 = 0.0;
-        var acc3: f32 = 0.0;
-        for (var b: u32 = tid; b < B; b = b + 64u) {
-            let gi = b / g_blk;
-            let s = ld_c_scalar(sc_row + gi, s_dt) * lut_scale;
-            let code = unpack_e8_code_b(code_row, b, k_level);
-            let w0 = bitcast<i32>(buf_d[code * 2u]);
-            let w1 = bitcast<i32>(buf_d[code * 2u + 1u]);
-            let u0 = f32(extractBits(w0, 0u, 8u));
-            let u1 = f32(extractBits(w0, 8u, 8u));
-            let u2 = f32(extractBits(w0, 16u, 8u));
-            let u3 = f32(extractBits(w0, 24u, 8u));
-            let u4 = f32(extractBits(w1, 0u, 8u));
-            let u5 = f32(extractBits(w1, 8u, 8u));
-            let u6 = f32(extractBits(w1, 16u, 8u));
-            let u7 = f32(extractBits(w1, 24u, 8u));
-            let c_base = b << 3u;
-            var d0: f32 = 0.0;
-            var d1: f32 = 0.0;
-            var d2: f32 = 0.0;
-            var d3: f32 = 0.0;
-            if (c_base + 8u <= K) {
-                let x0 = xr0 + c_base;
-                d0 = fma(u0, ld_a_scalar(x0 + 0u, x_dt), d0);
-                d0 = fma(u1, ld_a_scalar(x0 + 1u, x_dt), d0);
-                d0 = fma(u2, ld_a_scalar(x0 + 2u, x_dt), d0);
-                d0 = fma(u3, ld_a_scalar(x0 + 3u, x_dt), d0);
-                d0 = fma(u4, ld_a_scalar(x0 + 4u, x_dt), d0);
-                d0 = fma(u5, ld_a_scalar(x0 + 5u, x_dt), d0);
-                d0 = fma(u6, ld_a_scalar(x0 + 6u, x_dt), d0);
-                d0 = fma(u7, ld_a_scalar(x0 + 7u, x_dt), d0);
-
-                let x1 = xr1 + c_base;
-                d1 = fma(u0, ld_a_scalar(x1 + 0u, x_dt), d1);
-                d1 = fma(u1, ld_a_scalar(x1 + 1u, x_dt), d1);
-                d1 = fma(u2, ld_a_scalar(x1 + 2u, x_dt), d1);
-                d1 = fma(u3, ld_a_scalar(x1 + 3u, x_dt), d1);
-                d1 = fma(u4, ld_a_scalar(x1 + 4u, x_dt), d1);
-                d1 = fma(u5, ld_a_scalar(x1 + 5u, x_dt), d1);
-                d1 = fma(u6, ld_a_scalar(x1 + 6u, x_dt), d1);
-                d1 = fma(u7, ld_a_scalar(x1 + 7u, x_dt), d1);
-
-                if (m_cnt > 2u) {
-                    let x2 = xr2 + c_base;
-                    d2 = fma(u0, ld_a_scalar(x2 + 0u, x_dt), d2);
-                    d2 = fma(u1, ld_a_scalar(x2 + 1u, x_dt), d2);
-                    d2 = fma(u2, ld_a_scalar(x2 + 2u, x_dt), d2);
-                    d2 = fma(u3, ld_a_scalar(x2 + 3u, x_dt), d2);
-                    d2 = fma(u4, ld_a_scalar(x2 + 4u, x_dt), d2);
-                    d2 = fma(u5, ld_a_scalar(x2 + 5u, x_dt), d2);
-                    d2 = fma(u6, ld_a_scalar(x2 + 6u, x_dt), d2);
-                    d2 = fma(u7, ld_a_scalar(x2 + 7u, x_dt), d2);
-                }
-                if (m_cnt > 3u) {
-                    let x3 = xr3 + c_base;
-                    d3 = fma(u0, ld_a_scalar(x3 + 0u, x_dt), d3);
-                    d3 = fma(u1, ld_a_scalar(x3 + 1u, x_dt), d3);
-                    d3 = fma(u2, ld_a_scalar(x3 + 2u, x_dt), d3);
-                    d3 = fma(u3, ld_a_scalar(x3 + 3u, x_dt), d3);
-                    d3 = fma(u4, ld_a_scalar(x3 + 4u, x_dt), d3);
-                    d3 = fma(u5, ld_a_scalar(x3 + 5u, x_dt), d3);
-                    d3 = fma(u6, ld_a_scalar(x3 + 6u, x_dt), d3);
-                    d3 = fma(u7, ld_a_scalar(x3 + 7u, x_dt), d3);
-                }
-            } else {
-                let lim = K - c_base;
-                var u = array<f32, 8>(u0, u1, u2, u3, u4, u5, u6, u7);
-                for (var j: u32 = 0u; j < lim; j = j + 1u) {
-                    let uj = u[j];
-                    let cj = c_base + j;
-                    d0 = fma(uj, ld_a_scalar(xr0 + cj, x_dt), d0);
-                    d1 = fma(uj, ld_a_scalar(xr1 + cj, x_dt), d1);
-                    if (m_cnt > 2u) { d2 = fma(uj, ld_a_scalar(xr2 + cj, x_dt), d2); }
-                    if (m_cnt > 3u) { d3 = fma(uj, ld_a_scalar(xr3 + cj, x_dt), d3); }
-                }
-            }
-            acc0 = fma(s, d0, acc0);
-            acc1 = fma(s, d1, acc1);
-            if (m_cnt > 2u) { acc2 = fma(s, d2, acc2); }
-            if (m_cnt > 3u) { acc3 = fma(s, d3, acc3); }
-        }
-
-        wg_sum4[tid] = acc0;
-        wg_sum4[64u + tid] = acc1;
-        wg_sum4[128u + tid] = acc2;
-        wg_sum4[192u + tid] = acc3;
-        workgroupBarrier();
-        for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
-            if (tid < stride) {
-                wg_sum4[tid] = wg_sum4[tid] + wg_sum4[tid + stride];
-                wg_sum4[64u + tid] = wg_sum4[64u + tid] + wg_sum4[64u + tid + stride];
-                if (m_cnt > 2u) { wg_sum4[128u + tid] = wg_sum4[128u + tid] + wg_sum4[128u + tid + stride]; }
-                if (m_cnt > 3u) { wg_sum4[192u + tid] = wg_sum4[192u + tid] + wg_sum4[192u + tid + stride]; }
-            }
-            workgroupBarrier();
-        }
-        if (tid == 0u) {
-            let b_val = select(0.0, ld_e_scalar(n, b_dt), has_bias);
-            buf_out[m0 * P.n + n] = wg_sum4[0] + b_val;
-            buf_out[(m0 + 1u) * P.n + n] = wg_sum4[64] + b_val;
-            if (m_cnt > 2u) { buf_out[(m0 + 2u) * P.n + n] = wg_sum4[128] + b_val; }
-            if (m_cnt > 3u) { buf_out[(m0 + 3u) * P.n + n] = wg_sum4[192] + b_val; }
-        }
-    }
+    let out = packed_output(m, n);
+    if (m < P.m) { store_linear(out.x, y.x); }
+    if (m + 8u < P.m) { store_linear(out.x + 8u * out.y, y.y); }
+    if (m + 16u < P.m) { store_linear(out.x + 16u * out.y, y.z); }
+    if (m + 24u < P.m) { store_linear(out.x + 24u * out.y, y.w); }
 }
 
-// ---------------------------------------------------------------------------
-// 9. e8_linear_lut_tiled: High-throughput 32x32x32 shared-memory tiled E8 GEMM
-//    (k in {2, 3, 4}), 8x8 workgroup = 64 threads, 4x4 register tile per thread,
-//    cooperative vec4 sA load + cooperative E8 decode into sB (2 blocks/thread!).
-//    Dispatch: (ceil(N/32), ceil(M/32), 1).
-//    Bindings: 0=P, 1=x, 2=codes, 3=scales, 4=lut(u32[n_codes*2]), 5=bias, 6=out
-// ---------------------------------------------------------------------------
-@compute @workgroup_size(8, 8, 1)
-fn e8_linear_lut_tiled(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(num_workgroups) grid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>
-) {
-    let tx = lid.x;
-    let ty = lid.y;
-    let tid = ty * 8u + tx;
-    let tile = logical_tile(wg_id, grid, (P.n + 31u) / 32u);
-    let n_base = tile.x * 32u;
-    let m_base = tile.y * 32u;
-    let M = P.m;
-    let N = P.n;
-    let K = P.k;
-    let k_level = P.p0;
-    let B = (K + 7u) >> 3u;
-    let g_blk = select(min(B, P.p1), B, P.p1 == 0u);
-    let n_g = (B + g_blk - 1u) / g_blk;
-    let flags = P.p2;
-    let x_dt = flags & 0xFu;
-    let s_dt = (flags >> 4u) & 0xFu;
-    let b_dt = (flags >> 12u) & 0xFu;
-    let has_bias = ((flags >> 16u) & 1u) != 0u;
-    let row_bytes = P.p3;
-    let lut_scale = select(0.25, E8_K2_I10_SCALE, k_level == 2u);
+struct TileValues {
+    c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, c3: vec4<f32>,
+};
 
+fn tile_step(tid: u32, v: TileValues) -> TileValues {
+    let ty = tid & 7u;
+    let tx = tid >> 3u;
+    var c0 = v.c0;
+    var c1 = v.c1;
+    var c2 = v.c2;
+    var c3 = v.c3;
+    workgroupBarrier();
+    for (var k = 0u; k < 256u; k += 32u) {
+        let a0 = wg_tA[k + ty];
+        let a1 = wg_tA[k + ty + 8u];
+        let a2 = wg_tA[k + ty + 16u];
+        let a3 = wg_tA[k + ty + 24u];
+        let b0 = wg_tB[k * 2u + tx];
+        let b1 = wg_tB[k * 2u + tx + 16u];
+        let b2 = wg_tB[k * 2u + tx + 32u];
+        let b3 = wg_tB[k * 2u + tx + 48u];
+        c0 += vec4<f32>(dot(a0, b0), dot(a1, b0), dot(a2, b0), dot(a3, b0));
+        c1 += vec4<f32>(dot(a0, b1), dot(a1, b1), dot(a2, b1), dot(a3, b1));
+        c2 += vec4<f32>(dot(a0, b2), dot(a1, b2), dot(a2, b2), dot(a3, b2));
+        c3 += vec4<f32>(dot(a0, b3), dot(a1, b3), dot(a2, b3), dot(a3, b3));
+    }
+    workgroupBarrier();
+    return TileValues(c0, c1, c2, c3);
+}
+
+fn tile_finish(tid: u32, m0: u32, n0: u32, v: TileValues) {
+    let ty = tid & 7u;
+    let tx = tid >> 3u;
+    tile_write(m0 + ty, n0 + tx, v.c0);
+    tile_write(m0 + ty, n0 + tx + 16u, v.c1);
+    tile_write(m0 + ty, n0 + tx + 32u, v.c2);
+    tile_write(m0 + ty, n0 + tx + 48u, v.c3);
+}
+
+@compute @workgroup_size(128)
+fn e8_linear_lut_tiled(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                       @builtin(local_invocation_index) tid: u32) {
+    let tile = logical_tile(id, grid, (P.n + 63u) >> 6u);
+    let m0 = tile.y * 32u;
+    let n0 = tile.x * 64u;
+    if (m0 >= P.m || n0 >= P.n) { return; }
+    let blocks = (P.k + 7u) >> 3u;
+    let group = packed_group_size(0u, blocks);
+    let ng = 1u + (blocks - 1u) / group;
+    let x_dt = packed_format() & 15u;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    var v: TileValues;
+    for (var base = 0u; base < blocks; base += 4u) {
+        let b = base + (tid & 3u);
+        let row = tid >> 2u;
+        let m = m0 + row;
+        let ia = (tid & 3u) * 64u + row;
+        var x = X8(vec4<f32>(0.0), vec4<f32>(0.0));
+        if (m < P.m && b < blocks) {
+            x = scalar_x8(m * P.k + b * 8u, b * 8u, x_dt);
+        }
+        wg_tA[ia] = x.lo;
+        wg_tA[ia + 32u] = x.hi;
+        for (var phase = 0u; phase < 2u; phase++) {
+            let outer = phase * 32u + row;
+            let n = n0 + outer;
+            var w = X8(vec4<f32>(0.0), vec4<f32>(0.0));
+            if (n < P.n && b < blocks) {
+                let si = n * ng + b / group;
+                let s = packed_scale(0u, si, s_dt);
+                let q = packed_weight8(0u, n, b, blocks, si);
+                w = X8(q.lo * s, q.hi * s);
+            }
+            let ib = (tid & 3u) * 128u + outer;
+            wg_tB[ib] = w.lo;
+            wg_tB[ib + 64u] = w.hi;
+        }
+        v = tile_step(tid, v);
+    }
+    tile_finish(tid, m0, n0, v);
+}
+
+// Dense paths share the reduction and epilogue with packed projections.
+// The weight dtype takes the place of the scale dtype.
+@compute @workgroup_size(64)
+fn dense_single(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                @builtin(local_invocation_index) tid: u32) {
+    let tile = logical_tile(id, grid, (P.n + 63u) / 64u);
+    let n = tile.x * 64u + tid;
+    let m = tile.y;
+    if (n >= P.n || m >= P.m) { return; }
+    let format = packed_format();
+    var v = short_dot(m, n, format & 15u, KIRI_U_MODE_LINEAR, (format >> 4u) & 15u, 0u, P.k, 0.0, 0u);
+    if ((linear_flags() & 65536u) != 0u) {
+        v += ld_e_scalar(n, (linear_flags() >> 12u) & 15u);
+    }
+    store_linear(m * P.n + n, v);
+}
+
+fn dense_product(id: vec3<u32>, grid: vec3<u32>, tid: u32, lanes: u32) {
+    let width = 128u / lanes;
+    let tiles = (P.n + width - 1u) / width;
+    let tile = logical_tile(id, grid, tiles);
+    if (tile.x >= tiles || tile.y >= P.m) { return; }
+    let n = tile.x * width + tid / lanes;
+    let m = tile.y;
+    var previous = 0.0;
+    if (tid % lanes == 0u && n < P.n) { previous = previous_output(packed_output(m, n).x); }
+    let kw = P.k >> 3u;
+    var v = 0.0;
+    for (var j = tid % lanes; j < kw; j += lanes) {
+        let x = load_x8(m * kw + j, packed_format() & 15u);
+        let w = load_dense8(min(n, P.n - 1u) * kw + j, (packed_format() >> 4u) & 15u);
+        v += dot8(x, w);
+    }
+    reduce_row(m, n, tid, lanes, v, previous);
+}
+
+@compute @workgroup_size(128)
+fn dense_row(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    dense_product(id, grid, tid, 128u);
+}
+
+@compute @workgroup_size(128)
+fn dense_rows(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+               @builtin(local_invocation_index) tid: u32) {
+    dense_product(id, grid, tid, 32u);
+}
+
+fn dense_matrix(id: vec3<u32>, grid: vec3<u32>, tid: u32, lanes: u32) {
+    let width = 4u * (128u / lanes);
+    let tiles = (P.n + width - 1u) / width;
+    let tile = logical_tile(id, grid, tiles);
+    let m = 4u * tile.y;
+    if (tile.x >= tiles || m >= P.m) { return; }
+    let n = width * tile.x + (tid / lanes) * 4u;
+    let cols = min(packed_columns(n), vec4<u32>(P.n - 1u));
+    let kw = P.k >> 3u;
+    let x_dt = packed_format() & 15u;
+    let w_dt = (packed_format() >> 4u) & 15u;
     var c0 = vec4<f32>(0.0);
     var c1 = vec4<f32>(0.0);
     var c2 = vec4<f32>(0.0);
     var c3 = vec4<f32>(0.0);
+    for (var j = tid % lanes; j < kw; j += lanes) {
+        let x = matrix_rows(m, j, kw, x_dt);
+        c0 += matrix_dot(x, load_dense8(cols.x * kw + j, w_dt));
+        c1 += matrix_dot(x, load_dense8(cols.y * kw + j, w_dt));
+        c2 += matrix_dot(x, load_dense8(cols.z * kw + j, w_dt));
+        c3 += matrix_dot(x, load_dense8(cols.w * kw + j, w_dt));
+    }
+    reduce_matrix(m, n, tid, lanes, c0, c1, c2, c3);
+}
 
-    let a_row0 = (ty * 4u + 0u) * 8u;
-    let a_row1 = (ty * 4u + 1u) * 8u;
-    let a_row2 = (ty * 4u + 2u) * 8u;
-    let a_row3 = (ty * 4u + 3u) * 8u;
-    let b_row0 = (tx * 4u + 0u) * 8u;
-    let b_row1 = (tx * 4u + 1u) * 8u;
-    let b_row2 = (tx * 4u + 2u) * 8u;
-    let b_row3 = (tx * 4u + 3u) * 8u;
+@compute @workgroup_size(128)
+fn dense_gemm(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+              @builtin(local_invocation_index) tid: u32) {
+    dense_matrix(id, grid, tid, MATRIX_LANES);
+}
 
-    for (var k_tile: u32 = 0u; k_tile < K; k_tile = k_tile + 32u) {
-        // 1. Cooperative load of A tile (32 x 32 floats = 256 vec4s -> 4 vec4/thread)
-        for (var st: u32 = 0u; st < 4u; st = st + 1u) {
-            let idx = tid + st * 64u;
-            let mr = idx >> 3u;
-            let kv = idx & 7u;
-            let gm = m_base + mr;
-            let gk = k_tile + (kv << 2u);
-            var va = vec4<f32>(0.0);
-            if (gm < M && gk < K) {
-                let base_i = gm * K + gk;
-                if (x_dt == KIRI_DT_F32 && gk + 4u <= K) {
-                    va = vec4<f32>(
-                        bitcast<f32>(buf_a[base_i]),
-                        bitcast<f32>(buf_a[base_i + 1u]),
-                        bitcast<f32>(buf_a[base_i + 2u]),
-                        bitcast<f32>(buf_a[base_i + 3u])
-                    );
-                } else {
-                    va = vec4<f32>(
-                        select(0.0, ld_a_scalar(base_i + 0u, x_dt), gk + 0u < K),
-                        select(0.0, ld_a_scalar(base_i + 1u, x_dt), gk + 1u < K),
-                        select(0.0, ld_a_scalar(base_i + 2u, x_dt), gk + 2u < K),
-                        select(0.0, ld_a_scalar(base_i + 3u, x_dt), gk + 3u < K)
-                    );
-                }
+@compute @workgroup_size(128)
+fn dense_shared(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+                @builtin(local_invocation_index) tid: u32) {
+    let tile = logical_tile(id, grid, (P.n + 63u) >> 6u);
+    let m0 = tile.y * 32u;
+    let n0 = tile.x * 64u;
+    if (m0 >= P.m || n0 >= P.n) { return; }
+    let blocks = P.k >> 3u;
+    let x_dt = packed_format() & 15u;
+    let w_dt = (packed_format() >> 4u) & 15u;
+    let row = tid >> 2u;
+    let ia = (tid & 3u) * 64u + row;
+    let ib = (tid & 3u) * 128u + row;
+    var v: TileValues;
+    for (var base = 0u; base < blocks; base += 4u) {
+        let b = base + (tid & 3u);
+        var x = X8(vec4<f32>(0.0), vec4<f32>(0.0));
+        if (m0 + row < P.m && b < blocks) {
+            x = load_x8((m0 + row) * blocks + b, x_dt);
+        }
+        wg_tA[ia] = x.lo;
+        wg_tA[ia + 32u] = x.hi;
+        for (var phase = 0u; phase < 64u; phase += 32u) {
+            let n = n0 + phase + row;
+            var w = X8(vec4<f32>(0.0), vec4<f32>(0.0));
+            if (n < P.n && b < blocks) {
+                w = load_dense8(n * blocks + b, w_dt);
             }
-            wg_tA[idx] = va;
+            wg_tB[ib + phase] = w.lo;
+            wg_tB[ib + phase + 64u] = w.hi;
         }
+        v = tile_step(tid, v);
+    }
+    tile_finish(tid, m0, n0, v);
+}
 
-        // 2. Cooperative decode of B tile (32 N-rows x 4 E8 blocks = 128 blocks -> 2 blocks/thread)
-        for (var st: u32 = 0u; st < 2u; st = st + 1u) {
-            let bi = tid + st * 64u;
-            let nr = bi >> 2u;
-            let kb = bi & 3u;
-            let gn = n_base + nr;
-            let b = (k_tile >> 3u) + kb;
-            let dst_v = nr * 8u + (kb << 1u);
-            if (gn < N && b < B) {
-                let gi = b / g_blk;
-                let s = ld_c_scalar(gn * n_g + gi, s_dt) * lut_scale;
-                let code = unpack_e8_code_b(gn * row_bytes, b, k_level);
-                let w0 = bitcast<i32>(buf_d[code * 2u]);
-                let w1 = bitcast<i32>(buf_d[code * 2u + 1u]);
-                var v0 = vec4<f32>(
-                    f32(extractBits(w0, 0u, 8u)),
-                    f32(extractBits(w0, 8u, 8u)),
-                    f32(extractBits(w0, 16u, 8u)),
-                    f32(extractBits(w0, 24u, 8u))
-                ) * s;
-                var v1 = vec4<f32>(
-                    f32(extractBits(w1, 0u, 8u)),
-                    f32(extractBits(w1, 8u, 8u)),
-                    f32(extractBits(w1, 16u, 8u)),
-                    f32(extractBits(w1, 24u, 8u))
-                ) * s;
-                let c_base = b << 3u;
-                if (c_base + 8u > K) {
-                    let lim = K - c_base;
-                    v0 = vec4<f32>(
-                        select(0.0, v0.x, 0u < lim),
-                        select(0.0, v0.y, 1u < lim),
-                        select(0.0, v0.z, 2u < lim),
-                        select(0.0, v0.w, 3u < lim)
-                    );
-                    v1 = vec4<f32>(
-                        select(0.0, v1.x, 4u < lim),
-                        select(0.0, v1.y, 5u < lim),
-                        select(0.0, v1.z, 6u < lim),
-                        select(0.0, v1.w, 7u < lim)
-                    );
-                }
-                wg_tB[dst_v] = v0;
-                wg_tB[dst_v + 1u] = v1;
-            } else {
-                wg_tB[dst_v] = vec4<f32>(0.0);
-                wg_tB[dst_v + 1u] = vec4<f32>(0.0);
-            }
+// Unaligned rows or groups. TAIL_MODE selects E8 (0), dense (1),
+// W4 (4) or W8 (8). Keep the final word inside its row; the corresponding
+// activation lanes outside the group are zero.
+override TAIL_MODE: u32 = 0u;
+
+fn align_pair(lo: u32, hi: u32, shift: u32) -> u32 {
+    return select((lo >> shift) | (hi << ((32u - shift) & 31u)), lo, shift == 0u);
+}
+
+fn tail_weight8(n: u32, k: u32, si: u32, mode: u32, stride: u32) -> X8 {
+    if (mode == 0u) { return packed_weight8(0u, n, k >> 3u, (P.k + 7u) >> 3u, si); }
+    if (mode == 1u) {
+        let i = n * P.k + k;
+        let last = n * P.k + P.k - 1u;
+        let dt = (packed_format() >> 4u) & 15u;
+        return X8(vec4<f32>(ld_b_scalar(i, dt), ld_b_scalar(min(i + 1u, last), dt),
+                            ld_b_scalar(min(i + 2u, last), dt), ld_b_scalar(min(i + 3u, last), dt)),
+                  vec4<f32>(ld_b_scalar(min(i + 4u, last), dt), ld_b_scalar(min(i + 5u, last), dt),
+                            ld_b_scalar(min(i + 6u, last), dt), ld_b_scalar(min(i + 7u, last), dt)));
+    }
+    let w4 = mode == 4u;
+    let row = n * stride;
+    let byte = row + select(k, k >> 1u, w4);
+    let shift = (byte & 3u) * 8u + select(0u, (k & 1u) * 4u, w4);
+    let i = byte >> 2u;
+    let last = (row + stride - 1u) >> 2u;
+    let lo = buf_b[i];
+    let mid = buf_b[min(i + 1u, last)];
+    let a = align_pair(lo, mid, shift);
+    if (w4) { return dequant8(QuantWords8(a, a >> 16u, true), si); }
+    let b = align_pair(mid, buf_b[min(i + 2u, last)], shift);
+    return dequant8(QuantWords8(a, b, false), si);
+}
+
+fn tail_group_size(mode: u32) -> u32 {
+    if (mode == 1u) { return P.k; }
+    if (mode == 0u) {
+        let blocks = (P.k + 7u) >> 3u;
+        return min(blocks, packed_group_size(0u, blocks)) * 8u;
+    }
+    return quant_group_size();
+}
+
+fn unaligned_product(id: vec3<u32>, grid: vec3<u32>, tid: u32, mode: u32, rows: bool) {
+    let tiles = (P.n + 15u) >> 4u;
+    let tile = logical_tile(id, grid, tiles);
+    let m = tile.y * select(1u, 4u, rows);
+    if (tile.x >= tiles || m >= P.m) { return; }
+    let n = tile.x * 16u + (tid >> 5u) * 4u;
+    let lane = tid & 31u;
+    let cols = min(packed_columns(n), vec4<u32>(P.n - 1u));
+    let w4 = mode == 4u;
+    let g = tail_group_size(mode);
+    let ng = 1u + (P.k - 1u) / g;
+    // Count 8-element units within each group independently. A unit
+    // may end early at a scale boundary or at the last element of K.
+    let per_group = (g + 7u) >> 3u;
+    let last = P.k - (ng - 1u) * g;
+    let units = per_group * (ng - 1u) + ((last + 7u) >> 3u);
+    let x_dt = packed_format() & 15u;
+    let s_dt = (packed_format() >> 4u) & 15u;
+    let stride = select(P.k, select(P.p3, P.p4, low_rank()), w4);
+    var c0 = vec4<f32>(0.0);
+    var c1 = vec4<f32>(0.0);
+    var c2 = vec4<f32>(0.0);
+    var c3 = vec4<f32>(0.0);
+    for (var j = lane; j < units; j += 32u) {
+        let group = j / per_group;
+        let k = group * g + (j - group * per_group) * 8u;
+        let count = min(P.k, (group + 1u) * g) - k;
+        let x0 = partial_x8(m * P.k + k, count, x_dt);
+        let si = cols * ng + vec4<u32>(group);
+        let scale = vec4<f32>(packed_scale(mode, si.x, s_dt), packed_scale(mode, si.y, s_dt),
+                              packed_scale(mode, si.z, s_dt), packed_scale(mode, si.w, s_dt));
+        let w0 = tail_weight8(cols.x, k, si.x, mode, stride);
+        let w1 = tail_weight8(cols.y, k, si.y, mode, stride);
+        let w2 = tail_weight8(cols.z, k, si.z, mode, stride);
+        let w3 = tail_weight8(cols.w, k, si.w, mode, stride);
+        if (rows) {
+            let x = MatrixRows(x0, partial_x8(min(m + 1u, P.m - 1u) * P.k + k, count, x_dt),
+                              partial_x8(min(m + 2u, P.m - 1u) * P.k + k, count, x_dt),
+                              partial_x8(min(m + 3u, P.m - 1u) * P.k + k, count, x_dt));
+            c0 = fma(matrix_dot(x, w0), vec4<f32>(scale.x), c0);
+            c1 = fma(matrix_dot(x, w1), vec4<f32>(scale.y), c1);
+            c2 = fma(matrix_dot(x, w2), vec4<f32>(scale.z), c2);
+            c3 = fma(matrix_dot(x, w3), vec4<f32>(scale.w), c3);
+        } else {
+            let v = vec4<f32>(dot8(x0, w0), dot8(x0, w1), dot8(x0, w2), dot8(x0, w3));
+            c0 = fma(v, scale, c0);
         }
-
-        workgroupBarrier();
-
-        // 3. Pure register-blocked 4x4 vec4 dot inner loop (512 FMAs/thread per tile!)
-        for (var kv: u32 = 0u; kv < 8u; kv = kv + 1u) {
-            let a0 = wg_tA[a_row0 + kv];
-            let a1 = wg_tA[a_row1 + kv];
-            let a2 = wg_tA[a_row2 + kv];
-            let a3 = wg_tA[a_row3 + kv];
-            let b0 = wg_tB[b_row0 + kv];
-            let b1 = wg_tB[b_row1 + kv];
-            let b2 = wg_tB[b_row2 + kv];
-            let b3 = wg_tB[b_row3 + kv];
-            c0 = c0 + vec4<f32>(dot(a0, b0), dot(a0, b1), dot(a0, b2), dot(a0, b3));
-            c1 = c1 + vec4<f32>(dot(a1, b0), dot(a1, b1), dot(a1, b2), dot(a1, b3));
-            c2 = c2 + vec4<f32>(dot(a2, b0), dot(a2, b1), dot(a2, b2), dot(a2, b3));
-            c3 = c3 + vec4<f32>(dot(a3, b0), dot(a3, b1), dot(a3, b2), dot(a3, b3));
-        }
-
-        workgroupBarrier();
     }
-
-    // 4. Write 4x4 output tile with optional bias
-    let gn0 = n_base + tx * 4u;
-    var bv = vec4<f32>(0.0);
-    if (has_bias) {
-        bv = vec4<f32>(
-            select(0.0, ld_e_scalar(gn0 + 0u, b_dt), gn0 + 0u < N),
-            select(0.0, ld_e_scalar(gn0 + 1u, b_dt), gn0 + 1u < N),
-            select(0.0, ld_e_scalar(gn0 + 2u, b_dt), gn0 + 2u < N),
-            select(0.0, ld_e_scalar(gn0 + 3u, b_dt), gn0 + 3u < N)
-        );
-    }
-    let r0 = c0 + bv;
-    let r1 = c1 + bv;
-    let r2 = c2 + bv;
-    let r3 = c3 + bv;
-
-    let gm0 = m_base + ty * 4u;
-    if (gm0 + 0u < M) {
-        let o = (gm0 + 0u) * N + gn0;
-        if (gn0 + 0u < N) { buf_out[o + 0u] = r0.x; }
-        if (gn0 + 1u < N) { buf_out[o + 1u] = r0.y; }
-        if (gn0 + 2u < N) { buf_out[o + 2u] = r0.z; }
-        if (gn0 + 3u < N) { buf_out[o + 3u] = r0.w; }
-    }
-    if (gm0 + 1u < M) {
-        let o = (gm0 + 1u) * N + gn0;
-        if (gn0 + 0u < N) { buf_out[o + 0u] = r1.x; }
-        if (gn0 + 1u < N) { buf_out[o + 1u] = r1.y; }
-        if (gn0 + 2u < N) { buf_out[o + 2u] = r1.z; }
-        if (gn0 + 3u < N) { buf_out[o + 3u] = r1.w; }
-    }
-    if (gm0 + 2u < M) {
-        let o = (gm0 + 2u) * N + gn0;
-        if (gn0 + 0u < N) { buf_out[o + 0u] = r2.x; }
-        if (gn0 + 1u < N) { buf_out[o + 1u] = r2.y; }
-        if (gn0 + 2u < N) { buf_out[o + 2u] = r2.z; }
-        if (gn0 + 3u < N) { buf_out[o + 3u] = r2.w; }
-    }
-    if (gm0 + 3u < M) {
-        let o = (gm0 + 3u) * N + gn0;
-        if (gn0 + 0u < N) { buf_out[o + 0u] = r3.x; }
-        if (gn0 + 1u < N) { buf_out[o + 1u] = r3.y; }
-        if (gn0 + 2u < N) { buf_out[o + 2u] = r3.z; }
-        if (gn0 + 3u < N) { buf_out[o + 3u] = r3.w; }
+    if (rows) {
+        reduce_matrix(m, n, tid, 32u, c0, c1, c2, c3);
+    } else {
+        reduce_vector(m, n, tid, 32u, cols, c0, true, 0.0);
     }
 }
+
+@compute @workgroup_size(128)
+fn gemv_tail(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    unaligned_product(id, grid, tid, TAIL_MODE, false);
+}
+
+@compute @workgroup_size(128)
+fn gemm_tail(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>,
+             @builtin(local_invocation_index) tid: u32) {
+    unaligned_product(id, grid, tid, TAIL_MODE, true);
+}
+// #endregion full-only

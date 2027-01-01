@@ -105,6 +105,10 @@ export interface KiriAutoregressiveResult {
 }
 
 export interface KiriStepChunkOptions {
+  /** Return only these named chunk outputs. State and decoder inputs still advance. */
+  outputs?: readonly string[] | null;
+  /** Keep unrequested, dtype-compatible streaming state on the GPU. Defaults to true. */
+  gpuState?: boolean;
   reset?: boolean;
   config?: Record<string, unknown>;
 }

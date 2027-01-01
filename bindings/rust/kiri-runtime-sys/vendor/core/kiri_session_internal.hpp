@@ -18,24 +18,29 @@ namespace kiri {
 
 inline void* alloc_aligned64(size_t bytes) {
     if (bytes > max_buffer_bytes()) return nullptr;
-    size_t sz = align_up(bytes == 0 ? 64 : bytes, 64);
+    const size_t sz = align_up(bytes == 0 ? 64 : bytes, 64);
+    size_t clear_bytes = sz;
     void* ptr = nullptr;
 #if defined(_WIN32)
     ptr = _aligned_malloc(sz, 64);
 #elif defined(__wasm__)
+    // memory.grow returns zero-filled pages. Clear previously mapped bytes,
+    // including the reused prefix of a block that grew at the heap boundary.
+    const size_t old_end = __builtin_wasm_memory_size(0) * 65536u;
     uint32_t raw = kiri_wasm_alloc(static_cast<uint32_t>(sz + 64));
     if (raw != 0u) {
         uintptr_t aligned = (static_cast<uintptr_t>(raw) + sizeof(uint32_t) + 63u) & ~uintptr_t(63u);
         reinterpret_cast<uint32_t*>(aligned)[-1] = raw;
         ptr = reinterpret_cast<void*>(aligned);
+        clear_bytes = aligned < old_end ? min_val(sz, old_end - aligned) : 0;
     }
 #else
     if (::posix_memalign(&ptr, 64, sz) != 0) {
         ptr = nullptr;
     }
 #endif
-    if (ptr) {
-        mem_set(ptr, 0, sz);
+    if (ptr && clear_bytes) {
+        mem_set(ptr, 0, clear_bytes);
     }
     return ptr;
 }
@@ -211,6 +216,8 @@ struct LicmSlot {
 struct RopeTable {
     int max_t = 0;
     int half = 0;
+    double theta = 0.0;
+    size_t position_tensor = SIZE_MAX; // no dynamic position input
     bool valid = false;
     int64_t cached_offset = 0;
     int cached_t = 0;
@@ -225,9 +232,9 @@ struct FftPlan {
     kiri::Vec<float> chirp_re, chirp_im, kernel_re, kernel_im;
     kiri::Vec<double> short_cos, short_sin;
     int log2_n = 0;
-    kiri::Vec<int> bitrev;    // [n_fft]
-    kiri::Vec<float> cos_tab; // [n_fft / 2]
-    kiri::Vec<float> sin_tab; // [n_fft / 2]
+    kiri::Vec<int> bitrev;    // pairs of indices to swap, at most work_n entries
+    kiri::Vec<float> cos_tab; // [work_n / 2]
+    kiri::Vec<float> sin_tab; // [work_n / 2]
     kiri::Vec<float> window;  // [n_fft] centered periodic Hann or custom window
 };
 
@@ -351,6 +358,9 @@ struct CompiledOp {
     int      horiz_N[3] = {};
     uint8_t* horiz_out_ptrs[3] = {};
     size_t   horiz_out_tidx[3] = {};
+    // Original ops retain their immutable TensorViews even when their
+    // dispatch is elided. Each backend chooses its physical layout.
+    size_t   horiz_ops[3] = {};
 
     // Float attributes
     float f0 = 0.0f;
@@ -490,9 +500,6 @@ struct KiriSession {
     float*   w_chunk = nullptr;
     size_t   w_chunk_bytes = 0;
 
-    kiri::Vec<void*> owned_aligned_bufs;
-    kiri::Vec<kiri::TensorView> owned_tensor_views;
-
     kiri::Vec<kiri::CompiledOp> ops;
     kiri::Vec<kiri::LicmSlot>   licm_slots;
     kiri::Vec<kiri::RopeTable>  rope_tables;
@@ -517,15 +524,14 @@ struct KiriSession {
     uint64_t run_alloc_count = 0;
     kiri::Str last_error;
     const char* exception_error = nullptr;
+#if !defined(__wasm__) || defined(__wasm_simd128__)
+    size_t prefill_input = SIZE_MAX;
+#endif
 
     ~KiriSession() {
-        // Release GPU backend FIRST so any zero-copy buffers wrapping weights or
-        // owned_aligned_bufs are released before host backing storage is freed.
+        // Release GPU buffers before their host backing storage.
         delete backend;
         backend = nullptr;
-        for (size_t i = 0; i < owned_aligned_bufs.size(); ++i) {
-            kiri::free_aligned64(owned_aligned_bufs[i]);
-        }
         if (!arena_owned_by_backend) {
             kiri::free_aligned64(arena);
         }
