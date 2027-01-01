@@ -9639,7 +9639,10 @@ KIRI_RT_API int kiri_session_stats(
     out_stats->struct_size         = static_cast<uint32_t>(sizeof(KiriSessionStats));
     out_stats->backend             = sess->active_backend;
     out_stats->arena_bytes         = sess->arena_bytes;
-    out_stats->naive_bytes         = sess->graph.naive_bytes;
+    const uint64_t max_sz = static_cast<uint64_t>(~size_t{0});
+    out_stats->naive_bytes         = sess->graph.naive_bytes > max_sz
+                                         ? ~size_t{0}
+                                         : static_cast<size_t>(sess->graph.naive_bytes);
     out_stats->weight_mmap_bytes   = sess->weights.total_bytes();
     out_stats->scratch_bytes       = sess->scratch_bytes + sess->w_chunk_bytes + sess->e8_u8_scale_scratch_bytes +
                                      (sess->backend ? sess->backend->device_scratch_bytes() : 0) +

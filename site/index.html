@@ -272,19 +272,39 @@
               <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
             </dl>
           </article>
+
+          <article class="bench-card">
+            <div class="bench-top">
+              <span class="pill violet">KIRI-Optimized Decision Model</span>
+              <span class="bench-tag">804 MB FP16 → 218 MB (3.7× smaller)</span>
+            </div>
+            <h3>Laya Typed-Decisions (ModernBERT-large · 421M)</h3>
+            <p>
+              Non-autoregressive calibrated decision model compressed 3.7× with W4 quantization and
+              sibling fusion, executing <code>decide</code> and <code>act_score</code> for typed
+              <code>choice</code>, <code>score</code>, and <code>noul</code> routing in one pass.
+            </p>
+            <dl class="bench-metrics">
+              <div><dt>Optimized Bundle</dt><dd class="emerald">218 MB</dd></div>
+              <div><dt>Static Arena</dt><dd>53.3 MB</dd></div>
+              <div><dt>Chrome WebGPU</dt><dd id="bench-laya-latency" class="emerald">106–161 ms</dd></div>
+              <div><dt>Run Allocs</dt><dd class="emerald">0</dd></div>
+            </dl>
+          </article>
         </div>
       </section>
 
-      <!-- SECTION 4: EMBEDDED LIVE DEMO (QWEN3-0.6B) -->
+      <!-- SECTION 4: EMBEDDED LIVE DEMO (QWEN3-0.6B & LAYA TYPED-DECISIONS) -->
       <section id="demo" class="section demo-section">
         <div class="section-head">
           <span class="section-kicker">Interactive Demo</span>
           <h2>Run a KIRI-optimized model — right inside this tab</h2>
           <p>
-            Try a real <strong>Qwen3-0.6B</strong> bundle compressed by <strong>KIRI Optimizer</strong>
-            from <strong>1.2 GB FP16 → 309 MB (3.9× smaller)</strong> and executed 100% locally by
-            <strong>KIRI Runtime</strong> on WebGPU or WASM — or run an instant zero-download runtime
-            self-test first.
+            Try <strong>Qwen3-0.6B</strong> (LLM chat, <strong>1.2 GB → 309 MB</strong>) or
+            <strong>Laya Typed-Decisions</strong> (calibrated <code>choice</code> / <code>score</code> /
+            <code>noul</code> decision engine, <strong>804 MB → 218 MB</strong>), executed 100%
+            locally by <strong>KIRI Runtime</strong> on WebGPU or WASM — or run an instant
+            zero-download self-test first.
           </p>
         </div>
 
@@ -300,8 +320,36 @@
           <pre id="selftest-log" class="selftest-log" hidden></pre>
         </div>
 
+        <!-- Demo Model Switcher -->
+        <div class="demo-switcher" role="tablist" aria-label="Choose Interactive Demo Model">
+          <button
+            id="demo-tab-qwen"
+            class="demo-tab active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="demo-qwen"
+            data-demo="qwen"
+          >
+            <span class="demo-tab-title">Qwen3-0.6B Chat</span>
+            <span class="demo-tab-meta">LLM · 309 MB</span>
+          </button>
+          <button
+            id="demo-tab-laya"
+            class="demo-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="demo-laya"
+            data-demo="laya"
+          >
+            <span class="demo-tab-title">Laya Typed-Decisions</span>
+            <span class="demo-tab-meta">Choice / Score / Noul · 218 MB</span>
+          </button>
+        </div>
+
         <!-- Embedded Qwen3-0.6B Playground -->
-        <div class="demo-frame">
+        <div id="demo-qwen" class="demo-frame" role="tabpanel" aria-labelledby="demo-tab-qwen">
           <div class="demo-frame-header">
             <div class="demo-frame-title">
               <span class="pill accent">KIRI-Optimized Bundle</span>
@@ -461,6 +509,163 @@
               ></textarea>
               <button id="btn-send" type="submit" class="btn primary" disabled>Send</button>
             </form>
+          </div>
+        </div>
+
+        <!-- Embedded Laya Typed-Decisions Playground -->
+        <div id="demo-laya" class="demo-frame" role="tabpanel" aria-labelledby="demo-tab-laya" hidden>
+          <div class="demo-frame-header">
+            <div class="demo-frame-title">
+              <span class="pill violet">KIRI-Optimized Bundle</span>
+              <strong>Laya Typed-Decisions on KIRI Runtime</strong>
+              <span class="demo-frame-sub">Optimized 804 MB → 218 MB (3.7× smaller) · <code>choice</code> / <code>score</code> / <code>noul</code> · Calibrated Probabilities + Act/Escalate</span>
+            </div>
+            <div class="demo-frame-badges">
+              <span id="laya-badge-offline" class="pill">Not Cached</span>
+              <span class="pill ok"><span class="dot"></span>0 Bytes Sent</span>
+            </div>
+          </div>
+
+          <!-- Live Telemetry HUD -->
+          <div class="hud-grid" aria-label="Laya Live Inference Telemetry">
+            <div class="hud-card">
+              <div class="hud-label">Active Backend</div>
+              <div id="laya-hud-backend" class="hud-value accent">—</div>
+              <div id="laya-hud-backend-sub" class="hud-sub">WebGPU / WASM</div>
+            </div>
+            <div class="hud-card">
+              <div class="hud-label">Decision Latency</div>
+              <div id="laya-hud-latency" class="hud-value">—</div>
+              <div id="laya-hud-latency-sub" class="hud-sub">decide / act_score</div>
+            </div>
+            <div class="hud-card">
+              <div class="hud-label">Input Tokens</div>
+              <div id="laya-hud-seq" class="hud-value">—</div>
+              <div id="laya-hud-seq-sub" class="hud-sub">max 1024 · 32 markers</div>
+            </div>
+            <div class="hud-card">
+              <div class="hud-label">Static Arena</div>
+              <div id="laya-hud-arena" class="hud-value">—</div>
+              <div id="laya-hud-ops" class="hud-sub">0 ops compiled</div>
+            </div>
+            <div class="hud-card">
+              <div class="hud-label">Last Run Allocs</div>
+              <div id="laya-hud-allocs" class="hud-value emerald">0</div>
+              <div class="hud-sub">WASM / GPU buffers</div>
+            </div>
+            <div class="hud-card">
+              <div class="hud-label">Model Weights</div>
+              <div id="laya-hud-weights" class="hud-value">—</div>
+              <div id="laya-hud-vocab" class="hud-sub">50,368 vocab</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="loader-bar">
+              <input
+                id="laya-url-input"
+                class="url-input"
+                type="text"
+                placeholder="Bundle base URL (kiri_graph.json, model.safetensors, tokenizer.json)"
+                aria-label="Laya Model Bundle Base URL"
+              />
+              <select id="laya-backend-select" class="select-ctrl" aria-label="Laya Execution Backend">
+                <option value="auto" selected>Backend: Auto (WebGPU)</option>
+                <option value="webgpu">Backend: WebGPU Only</option>
+                <option value="wasm">Backend: WASM SIMD128</option>
+              </select>
+              <button id="laya-btn-load" class="btn primary">Load Model</button>
+              <label class="btn" for="laya-local-folder-input" title="Load a local exported Laya bundle folder from disk">
+                Local Folder…
+              </label>
+              <input
+                id="laya-local-folder-input"
+                type="file"
+                webkitdirectory
+                multiple
+                style="display: none"
+              />
+              <button id="laya-btn-clear-cache" class="btn" title="Clear cached model weights from browser storage">
+                Clear Cache
+              </button>
+            </div>
+
+            <div id="laya-progress-wrap" class="progress-wrap">
+              <div class="progress-meta">
+                <span id="laya-progress-label">Ready</span>
+                <span id="laya-progress-detail">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="laya-progress-fill" class="progress-fill"></div>
+              </div>
+            </div>
+
+            <div id="laya-presets" class="chips-bar" aria-label="Laya Preset Scenarios"></div>
+
+            <div class="laya-workspace">
+              <form id="laya-form" class="laya-input-pane">
+                <div class="laya-field">
+                  <label class="laya-label" for="laya-qtype">Question Type</label>
+                  <select id="laya-qtype" class="select-ctrl">
+                    <option value="choice" selected>choice — Pick one option</option>
+                    <option value="score">score — Ordinal rating levels</option>
+                    <option value="noul">noul — Calibrated true / false</option>
+                  </select>
+                </div>
+
+                <div class="laya-field">
+                  <label class="laya-label" for="laya-ins">Question / Instruction</label>
+                  <input
+                    id="laya-ins"
+                    class="laya-input"
+                    type="text"
+                    placeholder="What decision should Laya make?"
+                  />
+                </div>
+
+                <div id="laya-criteria-wrap" class="laya-field">
+                  <label class="laya-label" for="laya-criteria">
+                    Options / Criteria
+                    <span id="laya-criteria-hint" class="laya-hint">One per line: <code>key: description</code></span>
+                  </label>
+                  <textarea
+                    id="laya-criteria"
+                    class="laya-textarea"
+                    rows="4"
+                    placeholder="billing: Payments, refunds, invoices&#10;technical: Bugs, outages, API issues"
+                  ></textarea>
+                </div>
+
+                <div class="laya-field">
+                  <label class="laya-label" for="laya-state">
+                    Context / State
+                    <span class="laya-hint">JSON object/array or plain text</span>
+                  </label>
+                  <textarea
+                    id="laya-state"
+                    class="laya-textarea"
+                    rows="6"
+                    placeholder='{"ticket": "I was charged twice for invoice #4821."}'
+                  ></textarea>
+                </div>
+
+                <div class="laya-actions">
+                  <button id="laya-btn-run" type="submit" class="btn primary" disabled>Run Decision</button>
+                  <span id="laya-run-status" class="laya-status">Load the model to run decisions locally.</span>
+                </div>
+              </form>
+
+              <div id="laya-output" class="laya-output-pane" aria-live="polite">
+                <div class="empty-state">
+                  <h3>Execute a KIRI-Optimized Laya Bundle</h3>
+                  <p>
+                    Click <strong>Load Model</strong> above (or select a local exported bundle folder),
+                    then pick a preset or edit the question and state to get calibrated probabilities and
+                    an <code>act_score</code> decision (act vs. escalate) in a single non-autoregressive pass.
+                  </p>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </section>

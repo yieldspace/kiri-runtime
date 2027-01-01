@@ -509,7 +509,7 @@ struct GraphIR {
     int version = 1;
     Str name;
     size_t arena_bytes = 0;
-    size_t naive_bytes = 0;
+    uint64_t naive_bytes = 0;
     uint32_t num_slots = 0;
 
     Map<Str, int64_t> max_dims; // Optional symbolic max dims e.g. {"B": 1, "T": 256}
@@ -585,7 +585,7 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
     const int64_t num_ops = static_cast<int64_t>(graph.ops.size());
 
     // Ensure every tensor has valid byte size
-    size_t naive_sum = 0;
+    uint64_t naive_sum = 0;
     bool needs_planning = force || (graph.arena_bytes == 0);
     for (auto& t : graph.tensors) {
         size_t elem_sz = dtype_nbytes(t.dtype);
@@ -611,7 +611,7 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
             return false;
         }
         if (!t.bytes) t.bytes = computed_bytes;
-        if (t.bytes > max_buffer_bytes() - naive_sum ||
+        if (static_cast<uint64_t>(t.bytes) > (~uint64_t{0}) - naive_sum ||
             (t.arena_offset >= 0 &&
              (static_cast<uint64_t>(t.arena_offset) > max_buffer_bytes() - t.bytes ||
               static_cast<size_t>(t.arena_offset) % elem_sz != 0))) {
@@ -621,7 +621,7 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
         // The declared capacity may include padding. Never use it as a
         // logical tensor size, or to force allocation of unused memory.
         t.bytes = computed_bytes;
-        naive_sum += t.bytes;
+        naive_sum += static_cast<uint64_t>(t.bytes);
         if (t.arena_offset < 0) {
             needs_planning = true;
         }
@@ -710,7 +710,8 @@ inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nul
             unique_offsets.insert(t.arena_offset);
         }
         if (!needs_planning && max_end <= max_buffer_bytes() - (KIRI_ARENA_ALIGN - 1) &&
-            (max_end <= naive_sum || (max_end - naive_sum) / KIRI_ARENA_ALIGN < nt)) {
+            (static_cast<uint64_t>(max_end) <= naive_sum ||
+             (static_cast<uint64_t>(max_end) - naive_sum) / KIRI_ARENA_ALIGN < nt)) {
             graph.arena_bytes = align_up(max_end);
             graph.num_slots = static_cast<uint32_t>(unique_offsets.size());
             return true;
@@ -953,12 +954,13 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     int64_t nb = root.get_int("naive_bytes", 0);
     if ((root.find("arena_bytes") && !root.find("arena_bytes")->is_int()) ||
         (root.find("naive_bytes") && !root.find("naive_bytes")->is_int()) ||
-        static_cast<uint64_t>(ab) > max_buffer_bytes() || static_cast<uint64_t>(nb) > max_buffer_bytes()) {
+        ab < 0 || nb < 0 ||
+        static_cast<uint64_t>(ab) > max_buffer_bytes()) {
         err = "Invalid graph byte size";
         return false;
     }
     graph.arena_bytes = ab > 0 ? static_cast<size_t>(ab) : 0;
-    graph.naive_bytes = nb > 0 ? static_cast<size_t>(nb) : 0;
+    graph.naive_bytes = nb > 0 ? static_cast<uint64_t>(nb) : 0;
 
     graph.max_dims.clear();
     if (const json::Value* md_v = root.find("max_dims")) {

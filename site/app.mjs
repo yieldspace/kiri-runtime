@@ -1,5 +1,12 @@
 import { ByteLevelBPETokenizer, formatQwen3ChatML } from "./tokenizer.mjs";
 import { clearModelCache, fetchModel } from "./model-cache.mjs";
+import {
+  LAYA_DEFAULT_URL,
+  LAYA_PRESETS,
+  parseQuestionForm,
+  parseStateInput,
+  runLayaDecision,
+} from "./laya.mjs";
 
 const DEFAULT_MODEL_URL = "https://huggingface.co/yieldspace/qwen3-0.6b-kiri/resolve/main";
 
@@ -61,6 +68,44 @@ const btnSend = $("btn-send");
 const btnSelfTest = $("btn-selftest");
 const selfTestLog = $("selftest-log");
 
+// Demo Switcher & Laya DOM References
+const demoTabs = document.querySelectorAll(".demo-tab");
+const demoQwenPanel = $("demo-qwen");
+const demoLayaPanel = $("demo-laya");
+
+const layaBadgeOffline = $("laya-badge-offline");
+const layaHudBackend = $("laya-hud-backend");
+const layaHudBackendSub = $("laya-hud-backend-sub");
+const layaHudLatency = $("laya-hud-latency");
+const layaHudLatencySub = $("laya-hud-latency-sub");
+const layaHudSeq = $("laya-hud-seq");
+const layaHudSeqSub = $("laya-hud-seq-sub");
+const layaHudArena = $("laya-hud-arena");
+const layaHudOps = $("laya-hud-ops");
+const layaHudAllocs = $("laya-hud-allocs");
+const layaHudWeights = $("laya-hud-weights");
+const layaHudVocab = $("laya-hud-vocab");
+
+const layaUrlInput = $("laya-url-input");
+const layaBackendSelect = $("laya-backend-select");
+const layaBtnLoad = $("laya-btn-load");
+const layaLocalFolderInput = $("laya-local-folder-input");
+const layaBtnClearCache = $("laya-btn-clear-cache");
+const layaProgressWrap = $("laya-progress-wrap");
+const layaProgressLabel = $("laya-progress-label");
+const layaProgressDetail = $("laya-progress-detail");
+const layaProgressFill = $("laya-progress-fill");
+const layaPresetsBar = $("laya-presets");
+const layaForm = $("laya-form");
+const layaQtype = $("laya-qtype");
+const layaIns = $("laya-ins");
+const layaCriteriaHint = $("laya-criteria-hint");
+const layaCriteria = $("laya-criteria");
+const layaStateInput = $("laya-state");
+const layaBtnRun = $("laya-btn-run");
+const layaRunStatus = $("laya-run-status");
+const layaOutput = $("laya-output");
+
 // App State
 const state = {
   bundle: null,
@@ -71,6 +116,17 @@ const state = {
   abortController: null,
   messages: [], // { role: "user" | "assistant", content: string }
 };
+
+const layaState = {
+  bundle: null,
+  tokenizer: null,
+  source: null,
+  requestedBackend: null,
+  busy: null,
+  activePresetId: null,
+};
+
+let hasWebGpuAdapter = false;
 
 function setBusy(operation) {
   state.busy = operation;
@@ -123,14 +179,49 @@ function hideProgress() {
   progressWrap.classList.remove("visible");
 }
 
-function setOfflineBadge(cached) {
+function setOfflineBadgeFor(el, cached) {
+  if (!el) return;
   if (cached) {
-    badgeOffline.className = "pill ok";
-    badgeOffline.innerHTML = `<span class="dot"></span>Model Cached`;
+    el.className = "pill ok";
+    el.innerHTML = `<span class="dot"></span>Model Cached`;
   } else {
-    badgeOffline.className = "pill";
-    badgeOffline.textContent = "Not Cached";
+    el.className = "pill";
+    el.textContent = "Not Cached";
   }
+}
+
+function setOfflineBadge(cached) {
+  setOfflineBadgeFor(badgeOffline, cached);
+}
+
+function destroyOtherBundle(activeDemo) {
+  if (activeDemo === "laya" && state.bundle) {
+    try { state.bundle.destroy(); } catch (err) { console.warn(err); }
+    state.bundle = null;
+    state.tokenizer = null;
+    btnSend.disabled = true;
+    hudBackend.textContent = "—";
+    hudBackendSub.textContent = "Freed for Laya";
+  } else if (activeDemo === "qwen" && layaState.bundle) {
+    try { layaState.bundle.destroy(); } catch (err) { console.warn(err); }
+    layaState.bundle = null;
+    layaState.tokenizer = null;
+    layaBtnRun.disabled = true;
+    layaRunStatus.textContent = "Load the model to run decisions locally.";
+    layaHudBackend.textContent = "—";
+    layaHudBackendSub.textContent = "Freed for Qwen3";
+  }
+}
+
+function switchDemo(key) {
+  const target = key === "laya" ? "laya" : "qwen";
+  demoTabs.forEach((tab) => {
+    const active = tab.dataset.demo === target;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
+  demoQwenPanel.hidden = target !== "qwen";
+  demoLayaPanel.hidden = target !== "laya";
 }
 
 async function detectEnvironment() {
@@ -139,6 +230,7 @@ async function detectEnvironment() {
     try {
       const adapter = await navigator.gpu.requestAdapter();
       if (adapter) {
+        hasWebGpuAdapter = true;
         badgeGpu.className = "pill ok";
         badgeGpu.innerHTML = `<span class="dot"></span>WebGPU Ready`;
         return;
@@ -147,6 +239,7 @@ async function detectEnvironment() {
       // fall through
     }
   }
+  hasWebGpuAdapter = false;
   badgeGpu.className = "pill warn";
   badgeGpu.innerHTML = `<span class="dot"></span>WASM SIMD128 Mode`;
 }
@@ -184,6 +277,7 @@ async function loadModel(source) {
     const tokenizer = ByteLevelBPETokenizer.fromJSON(data.tokenizer);
     const { mod, wasmUrl } = await loadRuntimeModule();
     setProgress(`Initializing ${requested.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
+    destroyOtherBundle("qwen");
     const t0 = performance.now();
     pending = await mod.KiriBundleSession.load(data.graph, data.weights, {
       backend: requested,
@@ -631,13 +725,408 @@ localFolderInput.addEventListener("change", (ev) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Laya Typed-Decisions Demo Logic
+// ---------------------------------------------------------------------------
+
+let layaProgressTimer;
+function setLayaProgress(label, pct, detail = "") {
+  clearTimeout(layaProgressTimer);
+  layaProgressWrap.classList.add("visible");
+  layaProgressLabel.textContent = label;
+  layaProgressDetail.textContent = detail || `${Math.round(pct)}%`;
+  layaProgressFill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
+
+function hideLayaProgress() {
+  layaProgressWrap.classList.remove("visible");
+}
+
+function setLayaBusy(operation) {
+  layaState.busy = operation;
+  for (const el of [
+    layaBtnLoad,
+    layaUrlInput,
+    layaBackendSelect,
+    layaLocalFolderInput,
+    layaBtnClearCache,
+    layaQtype,
+    layaIns,
+    layaCriteria,
+    layaStateInput,
+  ]) {
+    el.disabled = Boolean(operation);
+  }
+  layaBtnRun.disabled = Boolean(operation) || !layaState.bundle;
+}
+
+function updateLayaCriteriaHint() {
+  const t = layaQtype.value;
+  if (t === "choice") {
+    layaCriteriaHint.innerHTML = "One per line: <code>key: description</code>";
+    layaCriteria.placeholder =
+      "billing: Payments, refunds, invoices\ntechnical: Bugs, outages, API issues";
+  } else if (t === "score") {
+    layaCriteriaHint.innerHTML = "One level per line (low → high)";
+    layaCriteria.placeholder = "very low\nlow\nmoderate\nhigh\nsevere";
+  } else {
+    layaCriteriaHint.innerHTML = "Optional: <code>false: ...</code> / <code>true: ...</code>";
+    layaCriteria.placeholder =
+      "(Optional — leave empty for default false/true descriptions)";
+  }
+}
+
+function applyLayaPreset(preset) {
+  layaState.activePresetId = preset.id;
+  layaQtype.value = preset.t;
+  layaIns.value = preset.ins;
+  layaCriteria.value = preset.criteriaText;
+  layaStateInput.value = preset.stateText;
+  updateLayaCriteriaHint();
+  layaPresetsBar.querySelectorAll(".chip").forEach((chip) => {
+    chip.classList.toggle("active", chip.dataset.presetId === preset.id);
+  });
+}
+
+function initLayaPresets() {
+  layaPresetsBar.innerHTML = "";
+  for (const preset of LAYA_PRESETS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip";
+    btn.dataset.presetId = preset.id;
+    btn.textContent = `${preset.label} · ${preset.badge}`;
+    btn.title = `${preset.workflow} (${preset.t})`;
+    btn.addEventListener("click", () => {
+      if (layaState.busy) return;
+      applyLayaPreset(preset);
+      if (layaState.bundle) {
+        executeLayaDecision();
+      } else {
+        setLayaProgress("Click 'Load Model' first, then run a decision.", 0, "Model not loaded");
+      }
+    });
+    layaPresetsBar.appendChild(btn);
+  }
+  if (LAYA_PRESETS.length > 0) applyLayaPreset(LAYA_PRESETS[0]);
+}
+
+async function readLayaModel(source) {
+  if (source.files) {
+    const [graph, tokenizer, weights] = source.files;
+    setLayaProgress("Reading local bundle files…", 35, fmtMB(weights.size));
+    return {
+      graph: JSON.parse(await graph.text()),
+      tokenizer: JSON.parse(await tokenizer.text()),
+      weights: await weights.arrayBuffer(),
+    };
+  }
+  setLayaProgress("Checking model files…", 0);
+  return fetchModel(
+    source.base,
+    (received, size, elapsed) => {
+      const speed = received / (1024 * 1024) / Math.max(elapsed / 1000, 0.05);
+      setLayaProgress(
+        "Loading model.safetensors…",
+        (received * 100) / size,
+        `${fmtMB(received)} / ${fmtMB(size)} (${speed.toFixed(1)} MB/s)`
+      );
+    },
+    source.cacheVersion,
+    (version) => {
+      if (layaState.source?.cacheVersion === version) {
+        layaState.source.cacheVersion = null;
+        setOfflineBadgeFor(layaBadgeOffline, false);
+      }
+    }
+  );
+}
+
+function normalizeLayaGraphForWeb(graph, requested) {
+  // Raw CLI-exported Laya bundles default to preferred_backend="cpu".
+  // When Auto is chosen in a WebGPU-capable browser, clone and allow WebGPU.
+  if (requested !== "auto" || !hasWebGpuAdapter || !graph?.functions) {
+    return graph;
+  }
+  const cloned = { ...graph, functions: { ...graph.functions } };
+  for (const [name, fn] of Object.entries(cloned.functions)) {
+    if (fn && String(fn.preferred_backend || "").toLowerCase() === "cpu") {
+      cloned.functions[name] = { ...fn, preferred_backend: "auto" };
+    }
+  }
+  return cloned;
+}
+
+async function loadLayaModel(source) {
+  if (layaState.busy || state.busy) return;
+  setLayaBusy("loading");
+  layaRunStatus.textContent = "Loading bundle…";
+  const requested = layaBackendSelect.value || "auto";
+  let pending;
+  try {
+    const data = await readLayaModel(source);
+    const tokenizer = ByteLevelBPETokenizer.fromJSON(data.tokenizer);
+    const { mod, wasmUrl } = await loadRuntimeModule();
+    setLayaProgress(`Initializing ${requested.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
+    destroyOtherBundle("laya");
+    const graphForWeb = normalizeLayaGraphForWeb(data.graph, requested);
+    const t0 = performance.now();
+    try {
+      pending = await mod.KiriBundleSession.load(graphForWeb, data.weights, {
+        backend: requested,
+        overridePreferredBackend: requested !== "auto",
+        strictBackend: requested === "webgpu",
+        wasmUrl,
+      });
+    } catch (err) {
+      if (requested === "auto" && hasWebGpuAdapter) {
+        console.warn("WebGPU load failed for Laya, falling back to WASM:", err);
+        setLayaProgress("WebGPU unavailable for this bundle — falling back to WASM SIMD128…", 97, "Fallback");
+        pending = await mod.KiriBundleSession.load(graphForWeb, data.weights, {
+          backend: "wasm",
+          overridePreferredBackend: true,
+          wasmUrl,
+        });
+      } else {
+        throw err;
+      }
+    }
+    const initMs = performance.now() - t0;
+    const step = pending.defaultFunction || pending.functionNames[0];
+    const backend = pending.getSession(step)?.backend || requested;
+    const stats = pending.arenaStats();
+
+    const cacheVersion = await data.cache?.().catch(() => null);
+    const previous = layaState.bundle;
+    layaState.bundle = pending;
+    pending = null;
+    layaState.tokenizer = tokenizer;
+    layaState.source = { ...source, cacheVersion };
+    layaState.requestedBackend = requested;
+    try { previous?.destroy(); } catch (err) { console.warn(err); }
+
+    setOfflineBadgeFor(layaBadgeOffline, Boolean(cacheVersion));
+    layaHudBackend.textContent = backend === "webgpu" ? "WebGPU" : "WASM SIMD128";
+    layaHudBackendSub.textContent = `Init: ${initMs.toFixed(0)} ms`;
+    layaHudArena.textContent = fmtMB(stats.total_arena_bytes);
+    layaHudOps.textContent = `${stats.total_num_ops} ops compiled`;
+    layaHudAllocs.textContent = String(stats.total_run_alloc_count ?? 0);
+    layaHudWeights.textContent = fmtMB(data.weights.byteLength);
+    layaHudVocab.textContent = `${tokenizer.vocabSize.toLocaleString()} vocab`;
+    layaRunStatus.textContent = `Ready on ${layaHudBackend.textContent}.`;
+    setLayaProgress(`Model ready on ${layaHudBackend.textContent} (${initMs.toFixed(0)} ms)`, 100, "Ready");
+    layaProgressTimer = setTimeout(hideLayaProgress, 1800);
+  } catch (err) {
+    console.error(err);
+    if (layaState.requestedBackend) layaBackendSelect.value = layaState.requestedBackend;
+    layaRunStatus.textContent = `Load failed: ${err?.message || err}`;
+    setLayaProgress(`Load failed: ${err?.message || err}`, 0, "Error");
+  } finally {
+    setLayaBusy(null);
+    pending?.destroy();
+  }
+}
+
+async function loadLayaFromUrl(baseUrlRaw) {
+  if (layaState.busy || state.busy) return;
+  const base = String(baseUrlRaw || "").trim().replace(/\/+$/, "");
+  if (!base) {
+    setLayaProgress("Enter a valid bundle base URL or select a local folder.", 0, "Error");
+    return;
+  }
+  await loadLayaModel({ base });
+}
+
+async function loadLayaFromLocalFiles(fileList) {
+  if (layaState.busy || state.busy) return;
+  const all = Array.from(fileList || []);
+  const files = ["kiri_graph.json", "tokenizer.json", "model.safetensors"].map((name) => {
+    const matches = all.filter((f) => f.name === name);
+    return matches.length === 1 ? matches[0] : null;
+  });
+  layaLocalFolderInput.value = "";
+  if (
+    files.some((f) => !f) ||
+    new Set(files.map((f) => f.webkitRelativePath?.slice(0, -f.name.length))).size !== 1
+  ) {
+    setLayaProgress(
+      "Choose one folder containing kiri_graph.json, model.safetensors, and tokenizer.json.",
+      0,
+      "Missing files"
+    );
+    return;
+  }
+  await loadLayaModel({ files });
+}
+
+function renderLayaResult(res) {
+  const bestLabel = res.options.labels[res.bestIndex] ?? res.options.keys[res.bestIndex];
+  const bestPct = (res.probs[res.bestIndex] * 100).toFixed(1);
+  const actPct = (res.actProbs.act * 100).toFixed(1);
+  const escPct = (res.actProbs.escalate * 100).toFixed(1);
+  const actWinner = res.actProbs.act >= res.actProbs.escalate ? "ACT" : "ESCALATE";
+
+  const optionRows = res.options.labels
+    .map((label, i) => {
+      const pct = (res.probs[i] * 100).toFixed(1);
+      const logit = res.logits[i].toFixed(4);
+      const isWin = i === res.bestIndex;
+      return `
+        <div class="laya-bar-row">
+          <div class="laya-bar-head">
+            <span class="laya-bar-name">${escapeHtml(label)}</span>
+            <span class="laya-bar-vals">${pct}% · logit ${logit}</span>
+          </div>
+          <div class="laya-bar-track">
+            <div class="laya-bar-fill${isWin ? " winner" : ""}" style="width: ${Math.max(0, Math.min(100, res.probs[i] * 100)).toFixed(2)}%"></div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  const debugText = [
+    `qtype: ${res.qtype}  bucket: ${res.bucket}  T: ${res.temperature.toFixed(4)}`,
+    `seq_len (S): ${res.seqLen}  num_markers (M): ${res.numMarkers}`,
+    `marker_positions: [${res.markers.join(", ")}]`,
+    `decide_ms: ${res.decideMs.toFixed(1)}  act_score_ms: ${res.actMs.toFixed(1)}  total_ms: ${res.totalMs.toFixed(1)}`,
+    `act_features: [${res.actFeats.map((v) => v.toFixed(4)).join(", ")}]`,
+    `act_logits: [${res.actLogits.map((v) => v.toFixed(4)).join(", ")}]`,
+    `rendered_options:\n${res.options.rendered.map((r, i) => `  [${i}] ${r}`).join("\n")}`,
+  ].join("\n");
+
+  layaOutput.innerHTML = `
+    <div class="laya-winner-card">
+      <div>
+        <div class="laya-winner-meta">Decision · ${escapeHtml(res.qtype)} · ${escapeHtml(res.bucket)}</div>
+        <div class="laya-winner-label">${escapeHtml(bestLabel)}</div>
+      </div>
+      <div>
+        <div class="laya-winner-prob">${bestPct}%</div>
+        <div class="laya-winner-temp">T = ${res.temperature.toFixed(3)}</div>
+      </div>
+    </div>
+
+    <div class="laya-bars">
+      <div class="laya-section-title">
+        <span>Calibrated Probabilities</span>
+        <span>${res.numMarkers} options</span>
+      </div>
+      ${optionRows}
+    </div>
+
+    <div class="laya-act-card">
+      <div class="laya-section-title">
+        <span>Act vs. Escalate (act_score)</span>
+        <span>${actWinner}</span>
+      </div>
+      <div class="laya-bar-row">
+        <div class="laya-bar-head">
+          <span class="laya-bar-name">Act (autonomous)</span>
+          <span class="laya-bar-vals">${actPct}%</span>
+        </div>
+        <div class="laya-bar-track">
+          <div class="laya-bar-fill act" style="width: ${actPct}%"></div>
+        </div>
+      </div>
+      <div class="laya-bar-row">
+        <div class="laya-bar-head">
+          <span class="laya-bar-name">Escalate (human review)</span>
+          <span class="laya-bar-vals">${escPct}%</span>
+        </div>
+        <div class="laya-bar-track">
+          <div class="laya-bar-fill escalate" style="width: ${escPct}%"></div>
+        </div>
+      </div>
+    </div>
+
+    <details class="laya-debug">
+      <summary>Inspect tokens, markers &amp; calibration metadata</summary>
+      <pre>${escapeHtml(debugText)}</pre>
+    </details>`;
+}
+
+async function executeLayaDecision() {
+  if (layaState.busy) return;
+  if (!layaState.bundle || !layaState.tokenizer) {
+    setLayaProgress("Load the model first before running a decision.", 0, "Not loaded");
+    return;
+  }
+
+  let q, stateObj;
+  try {
+    q = parseQuestionForm(layaQtype.value, layaIns.value, layaCriteria.value);
+    stateObj = parseStateInput(layaStateInput.value);
+  } catch (err) {
+    layaRunStatus.textContent = err.message;
+    setLayaProgress(err.message, 0, "Input error");
+    return;
+  }
+
+  hideLayaProgress();
+  setLayaBusy("running");
+  layaRunStatus.textContent = "Running decide + act_score…";
+  try {
+    const res = await runLayaDecision(layaState.bundle, layaState.tokenizer, stateObj, q);
+    renderLayaResult(res);
+    const stats = layaState.bundle.arenaStats();
+    layaHudLatency.textContent = `${res.totalMs.toFixed(0)} ms`;
+    layaHudLatencySub.textContent = `${res.decideMs.toFixed(0)} ms / ${res.actMs.toFixed(1)} ms`;
+    layaHudSeq.textContent = `${res.seqLen} tok`;
+    layaHudSeqSub.textContent = `${res.numMarkers} markers · max 1024`;
+    layaHudAllocs.textContent = String(stats.total_run_alloc_count ?? 0);
+    layaRunStatus.textContent = `Done in ${res.totalMs.toFixed(0)} ms on ${layaHudBackend.textContent}.`;
+  } catch (err) {
+    console.error(err);
+    layaRunStatus.textContent = `Error: ${err?.message || err}`;
+    layaOutput.innerHTML = `<div class="empty-state"><h3 style="color: var(--rose)">Execution Error</h3><p>${escapeHtml(err?.message || err)}</p></div>`;
+  } finally {
+    setLayaBusy(null);
+  }
+}
+
+demoTabs.forEach((tab) => {
+  tab.addEventListener("click", () => switchDemo(tab.dataset.demo));
+});
+
+layaQtype.addEventListener("change", updateLayaCriteriaHint);
+layaBtnLoad.addEventListener("click", () => loadLayaFromUrl(layaUrlInput.value));
+layaBackendSelect.addEventListener("change", async () => {
+  if (layaState.source && !layaState.busy) await loadLayaModel(layaState.source);
+});
+layaLocalFolderInput.addEventListener("change", (ev) => {
+  if (ev.target.files?.length) loadLayaFromLocalFiles(ev.target.files);
+});
+layaBtnClearCache.addEventListener("click", async () => {
+  if (layaState.busy || state.busy) return;
+  setLayaBusy("clearing");
+  try {
+    await clearModelCache();
+    if (layaState.source) layaState.source.cacheVersion = null;
+    if (state.source) state.source.cacheVersion = null;
+    setOfflineBadgeFor(layaBadgeOffline, false);
+    setOfflineBadge(false);
+    setLayaProgress("Local browser model cache cleared.", 100, "Cleared");
+    layaProgressTimer = setTimeout(hideLayaProgress, 1500);
+  } catch (err) {
+    setLayaProgress(`Cache clear failed: ${err?.message || err}`, 0, "Error");
+  } finally {
+    setLayaBusy(null);
+  }
+});
+layaForm.addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  executeLayaDecision();
+});
+
 btnClearCache.addEventListener("click", async () => {
-  if (state.busy) return;
+  if (state.busy || layaState.busy) return;
   setBusy("clearing");
   try {
     await clearModelCache();
     if (state.source) state.source.cacheVersion = null;
+    if (layaState.source) layaState.source.cacheVersion = null;
     setOfflineBadge(false);
+    setOfflineBadgeFor(layaBadgeOffline, false);
     setProgress("Local browser model cache cleared.", 100, "Cleared");
     progressTimer = setTimeout(hideProgress, 1500);
   } catch (err) {
@@ -689,20 +1178,43 @@ document.querySelectorAll(".chip").forEach((chip) => {
 
 btnSelfTest.addEventListener("click", runBrowserSelfTest);
 
-// Initialize URL input from `?model=...` query parameter or default
+// Initialize URL inputs & active demo tab from query parameters
 async function init() {
+  initLayaPresets();
   await detectEnvironment();
   const params = new URLSearchParams(window.location.search);
+  const queryDemo = params.get("demo");
   const queryModel = params.get("model");
   const queryBackend = params.get("backend");
+
+  urlInput.value = DEFAULT_MODEL_URL;
+  layaUrlInput.value = LAYA_DEFAULT_URL;
+
+  const isLaya = queryDemo === "laya";
+  switchDemo(isLaya ? "laya" : "qwen");
+
   if (queryBackend && ["auto", "webgpu", "wasm"].includes(queryBackend)) {
-    backendSelect.value = queryBackend;
+    if (isLaya) {
+      layaBackendSelect.value = queryBackend;
+    } else {
+      backendSelect.value = queryBackend;
+    }
   }
 
-  urlInput.value = queryModel || DEFAULT_MODEL_URL;
+  if (queryModel) {
+    if (isLaya) {
+      layaUrlInput.value = queryModel;
+    } else {
+      urlInput.value = queryModel;
+    }
+  }
 
-  if (queryModel && params.get("autoload") === "1") {
-    await loadFromUrl(queryModel);
+  if (params.get("autoload") === "1") {
+    if (isLaya) {
+      await loadLayaFromUrl(layaUrlInput.value);
+    } else if (queryModel) {
+      await loadFromUrl(queryModel);
+    }
   }
 }
 

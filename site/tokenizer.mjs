@@ -40,24 +40,40 @@ const QWEN_PRETOKEN_RE = new RegExp(
   "giu"
 );
 
+// GPT-2 / ModernBERT ByteLevel regex (HF `ByteLevel(use_regex=true)`).
+const GPT2_BYTELEVEL_RE = new RegExp(
+  String.raw`'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\p{White_Space}\p{L}\p{N}]+|\p{White_Space}+(?!\P{White_Space})|\p{White_Space}+`,
+  "gu"
+);
+
 function validateTokenizer({ model, normalizer, decoder, pre_tokenizer: pre }) {
   if ((model.type ?? "BPE") !== "BPE" || model.dropout || model.byte_fallback ||
       model.continuing_subword_prefix || model.end_of_word_suffix || model.ignore_merges ||
       (decoder && decoder.type !== "ByteLevel")) {
-    throw new Error("Expected a Qwen ByteLevel BPE tokenizer");
+    throw new Error("Expected a ByteLevel BPE tokenizer");
   }
   if (normalizer && normalizer.type !== "NFC") {
     throw new Error("Only NFC or no normalization is supported");
   }
-  if (pre === undefined) return; // Vocab-only fixtures default to the Qwen split.
+  if (pre === undefined) {
+    // Vocab-only fixtures default to the Qwen split.
+    return { preTokenRe: QWEN_PRETOKEN_RE, addPrefixSpace: false };
+  }
+  if (pre?.type === "ByteLevel" && pre.use_regex === true) {
+    return {
+      preTokenRe: GPT2_BYTELEVEL_RE,
+      addPrefixSpace: Boolean(pre.add_prefix_space),
+    };
+  }
   const [split, byte] = pre?.pretokenizers ?? [];
   const pattern = (split?.pattern?.Regex ?? "").replaceAll("?+", "?").replaceAll("++", "+")
     .replace("\\s*[\\r\\n]|", "\\s*[\\r\\n]+|");
   if (pre?.type !== "Sequence" || pre.pretokenizers?.length !== 2 ||
       split?.type !== "Split" || split.behavior !== "Isolated" || split.invert || pattern !== QWEN_SPLIT ||
       byte?.type !== "ByteLevel" || byte.add_prefix_space !== false || byte.use_regex !== false) {
-    throw new Error("Unsupported Qwen pre_tokenizer settings");
+    throw new Error("Unsupported ByteLevel BPE pre_tokenizer settings");
   }
+  return { preTokenRe: QWEN_PRETOKEN_RE, addPrefixSpace: false };
 }
 
 function escapeRegex(str) {
@@ -70,7 +86,9 @@ export class ByteLevelBPETokenizer {
       throw new Error("Invalid Hugging Face tokenizer.json format");
     }
 
-    validateTokenizer(json);
+    const { preTokenRe, addPrefixSpace } = validateTokenizer(json);
+    this._preTokenRe = preTokenRe;
+    this._addPrefixSpace = addPrefixSpace;
     this._nfc = Boolean(json.normalizer);
     this._encoder = new Map();
     this._decoder = new Map();
@@ -81,27 +99,38 @@ export class ByteLevelBPETokenizer {
     }
 
     this._specialTokenSet = new Set();
-    this._specialStrings = [];
+    this._addedTokenEntries = [];
     if (Array.isArray(json.added_tokens)) {
       for (const entry of json.added_tokens) {
-        if (typeof entry?.content !== "string" || !entry.content || entry.lstrip || entry.rstrip || entry.single_word) {
+        if (typeof entry?.content !== "string" || !entry.content || entry.single_word) {
           throw new Error("Unsupported added token");
         }
         const numId = Number(entry.id);
         this._encoder.set(entry.content, numId);
         this._decoder.set(numId, entry.content);
-        this._specialStrings.push(entry.content);
+        this._addedTokenEntries.push({
+          content: entry.content,
+          id: numId,
+          lstrip: Boolean(entry.lstrip),
+          rstrip: Boolean(entry.rstrip),
+        });
         if (entry.special) {
           this._specialTokenSet.add(numId);
         }
       }
     }
 
-    // Match longest special tokens first
-    this._specialStrings.sort((a, b) => b.length - a.length);
+    // Match longest added tokens first (honoring lstrip/rstrip whitespace consumption).
+    this._addedTokenEntries.sort((a, b) => b.content.length - a.content.length);
+    this._addedTokenByContent = new Map(this._addedTokenEntries.map((e) => [e.content, e.id]));
     this._specialRe =
-      this._specialStrings.length > 0
-        ? new RegExp(`(${this._specialStrings.map(escapeRegex).join("|")})`, "g")
+      this._addedTokenEntries.length > 0
+        ? new RegExp(
+            this._addedTokenEntries
+              .map((e) => `${e.lstrip ? "\\s*" : ""}(${escapeRegex(e.content)})${e.rstrip ? "\\s*" : ""}`)
+              .join("|"),
+            "g"
+          )
         : null;
 
     this._bpeRanks = new Map();
@@ -178,7 +207,11 @@ export class ByteLevelBPETokenizer {
 
   _encodePlainChunk(chunk, outIds) {
     if (!chunk) return;
-    const matches = (this._nfc ? chunk.normalize("NFC") : chunk).match(QWEN_PRETOKEN_RE);
+    let text = this._nfc ? chunk.normalize("NFC") : chunk;
+    if (this._addPrefixSpace && !text.startsWith(" ")) {
+      text = ` ${text}`;
+    }
+    const matches = text.match(this._preTokenRe);
     if (!matches) return;
 
     for (const piece of matches) {
@@ -197,7 +230,7 @@ export class ByteLevelBPETokenizer {
   }
 
   encode(text) {
-    const str = String(text ?? "");
+    const str = this._nfc ? String(text ?? "").normalize("NFC") : String(text ?? "");
     const ids = [];
     if (!str) return ids;
 
@@ -213,7 +246,14 @@ export class ByteLevelBPETokenizer {
       if (match.index > lastIdx) {
         this._encodePlainChunk(str.slice(lastIdx, match.index), ids);
       }
-      const spId = this._encoder.get(match[0]);
+      let matchedContent = match[0];
+      for (let g = 1; g < match.length; g += 1) {
+        if (match[g] !== undefined) {
+          matchedContent = match[g];
+          break;
+        }
+      }
+      const spId = this._addedTokenByContent.get(matchedContent);
       if (spId !== undefined) {
         ids.push(spId);
       }
