@@ -7,7 +7,7 @@
  *   - Single 64-byte aligned scratch & weight-conversion chunk buffer allocated at load time
  *   - Pre-compiled flat op table with pre-resolved weight pointers & strides
  *   - Symbolic dynamic dimensions (e.g. sequence length `T`) with zero-realloc shape propagation
- *   - ZERO heap allocations during `kiri_session_run()` (`run_alloc_count == 0`)
+ *   - No run allocations by default. Opt-in paged KV grows at page boundaries.
  *   - BLAS-3 acceleration (Apple Accelerate / OpenBLAS CBLAS) + ThreadPool parallelism
  *   - 57 universal ops: linear, e8_linear, w4_linear, w8_linear, shared_fwht,
  *     shared_basis_linear, affine_bypass_ffn, licm_linear, matmul, sdpa,
@@ -345,8 +345,7 @@ inline float max_row_wasm(const float* x, size_t n) {
 
 // The FP64 sum stays in ascending index order. SDPA handles fully masked
 // rows separately, so its remaining -infinity entries exponentiate to zero.
-template <bool Attention>
-inline void softmax_row_wasm(const float* x, float* y, size_t n, float mx) {
+inline double exp_sum_wasm(const float* x, float* y, size_t n, float mx) {
     double sum = 0.0;
     size_t i = 0;
     const v128_t shift = wasm_f32x4_splat(mx);
@@ -362,8 +361,14 @@ inline void softmax_row_wasm(const float* x, float* y, size_t n, float mx) {
         y[i] = math::exp(x[i] - mx);
         sum += y[i];
     }
+    return sum;
+}
+
+template <bool Attention>
+inline void softmax_row_wasm(const float* x, float* y, size_t n, float mx) {
+    const double sum = exp_sum_wasm(x, y, n, mx);
     const float inv = Attention && !(sum > 0.0) ? 0.0f : static_cast<float>(1.0 / sum);
-    for (i = 0; i < n; ++i) y[i] *= inv;
+    for (size_t i = 0; i < n; ++i) y[i] *= inv;
 }
 
 inline v128_t normalized4_wasm(v128_t x, v128_t inv, int i, const TensorView* scale, const TensorView* bias) {
@@ -1585,6 +1590,8 @@ static inline void irfft32_unscaled(const float re[17], const float im[15], floa
 
 static constexpr int kSpecK7OutBlock = 26;
 static constexpr int kSpecK7MaxBatch = 128;
+// Four blocks amortize the per-lane FFT and small GEMM launches.
+static constexpr int64_t kSpecK7MinLane = 4 * kSpecK7OutBlock;
 
 static bool build_spectral_conv1d_k7(const CompiledOp& op, SpectralConv1dWeight& out, Str& err) {
     const int groups = op.groups;
@@ -2783,6 +2790,11 @@ inline void init_default_options(KiriSessionOptions& opts) noexcept {
     opts.enable_l2_pin = 1;
 }
 
+inline bool uses_paged_kv(const KiriSessionOptions& opts) noexcept {
+    const int mode = opts.kv_cache_dtype;
+    return mode == KIRI_DTYPE_I8 || mode == KIRI_KV_CACHE_I4 || mode == KIRI_KV_CACHE_PAGED;
+}
+
 inline KiriSessionOptions resolve_options(const KiriSessionOptions* opts) noexcept {
     KiriSessionOptions out{};
     init_default_options(out);
@@ -3937,6 +3949,423 @@ static bool is_temporal_chunk_op(const CompiledOp& op, int& halo_l, int& halo_r)
     }
 }
 
+static bool replan_cpu_arena(KiriSession& sess, const Vec<size_t>& size_override, Str& err) {
+    const size_t nt = sess.graph.tensors.size();
+    Vec<size_t> alias_parent(nt);
+    for (size_t t = 0; t < nt; ++t) alias_parent[t] = t;
+    for (const auto& op : sess.ops) {
+        if (op.kind == OpKind::Reshape && op.is_zero_copy_reshape && op.num_inputs >= 1) {
+            const size_t r_in = detail::uf_find(alias_parent, op.in_tensor_idx[0]);
+            const size_t r_out = detail::uf_find(alias_parent, op.out_tensor_idx);
+            if (r_in != r_out) alias_parent[r_out] = r_in;
+        }
+    }
+    Vec<detail::PinnedRange> pinned;
+    pinned.reserve(sess.temporal_chunks.size() * 2);
+    for (const auto& tc : sess.temporal_chunks) {
+        const int64_t b = static_cast<int64_t>(tc.start_op);
+        const int64_t d = static_cast<int64_t>(tc.end_op);
+        pinned.push_back({tc.in_tensor_idx, b, d});
+        pinned.push_back({tc.out_tensor_idx, b, d});
+    }
+    return detail::replan_arena_for_compiled_ops(sess, alias_parent, err, &pinned, &size_override);
+}
+
+// INT8 uses one FP32 scale per head row. Each 16-component INT4 group
+// stores a BF16 scale and its signed largest component in one header word.
+// Code -8 selects that component. The remaining values use -7 through 7,
+// so one outlier cannot set the quantization step for the entire head.
+static constexpr uint64_t kv_scale_words(uint64_t width, int bits) {
+    return bits == 4 ? (width + 15) / 16 : 1;
+}
+
+static constexpr uint64_t kv_quantized_bytes(uint64_t width, int bits) {
+    return 4 * (kv_scale_words(width, bits) + (width * bits + 31) / 32);
+}
+
+static bool quantize_kv_row(const uint8_t* src, KiriDType dtype, int width, uint8_t* row, int bits) {
+    const int groups = static_cast<int>(kv_scale_words(width, bits));
+    uint8_t* dst = row + groups * sizeof(float);
+    const int limit = bits == 4 ? 7 : 127;
+    for (int g = 0; g < groups; ++g) {
+        const int start = g * 16;
+        const int end = bits == 4 ? start + min_val(16, width - start) : width;
+        int special = -1;
+        float peak = 0.f, outlier = 0.f;
+        for (int j = start; j < end; ++j) {
+            const float x = read_act_f32(src, dtype, j);
+            const float mag = x < 0 ? -x : x;
+            if (!(mag < inf_f32())) return false;
+            const float largest = outlier < 0 ? -outlier : outlier;
+            if (bits == 4 && mag > largest) {
+                peak = largest;
+                outlier = x;
+                special = j;
+            } else {
+                peak = max_val(peak, mag);
+            }
+        }
+        const float scale = peak / static_cast<float>(limit);
+        if (bits == 4) {
+            uint16_t saved = f32_to_bf16(outlier);
+            if ((saved & 0x7fff) == 0x7f80) --saved; // Round finite extremes inward.
+            const uint32_t pair = f32_to_bf16(scale) | (uint32_t(saved) << 16);
+            mem_copy(row + g * sizeof(pair), &pair, sizeof(pair));
+        } else {
+            mem_copy(row, &scale, sizeof(scale));
+        }
+        auto code = [&](int j) -> int {
+            if (j == special) return -8;
+            if (!scale) return 0;
+            const float x = read_act_f32(src, dtype, j);
+            if (dtype == KIRI_DTYPE_F16) {
+                // Exact half products resolve ties independently of reciprocal rounding.
+                const float mag = x < 0 ? -x : x;
+                const int lo = static_cast<int>(mag / scale);
+                const int q = lo + (mag * limit >= (lo + 0.5f) * peak);
+                return x < 0 ? -q : q;
+            }
+            return max_val(-limit, min_val(limit, static_cast<int>(math::round(x / scale))));
+        };
+        if (bits == 8) {
+            for (int j = 0; j < end; ++j) dst[j] = static_cast<uint8_t>(code(j));
+        } else {
+            for (int j = start; j < end; j += 2) {
+                const int hi = j + 1 < end ? code(j + 1) : 0;
+                dst[j / 2] = static_cast<uint8_t>((code(j) & 15) | ((hi & 15) << 4));
+            }
+        }
+    }
+    return true;
+}
+
+static int grow_kv_pages(KiriSession& sess, KvCacheSlot& slot, int64_t length) {
+    auto& p = slot.pages;
+    const uint32_t need = static_cast<uint32_t>((length + KvPages::tokens - 1) / KvPages::tokens);
+    if (need > p.count) return KIRI_ERR_SHAPE;
+    const uint32_t saved = p.live;
+    // Reserve the complete append before overwriting any live ring row.
+    while (p.live < need) {
+        auto* page = static_cast<uint8_t*>(alloc_aligned64(p.page_bytes));
+        if (!page) {
+            p.trim(saved);
+            return KIRI_ERR_OOM;
+        }
+        p.table[p.live++] = page;
+        ++sess.run_alloc_count;
+    }
+    p.trim(need);
+    return KIRI_OK;
+}
+
+static bool append_kv_pages(KvCacheSlot& slot, size_t pos, size_t count,
+                            const uint8_t* input, size_t input_stride) {
+    auto& p = slot.pages;
+    const size_t width = slot.layout.inner;
+    const size_t step = width * dtype_nbytes(slot.dtype);
+    p.row_bytes = p.bits ? static_cast<size_t>(kv_quantized_bytes(width, p.bits)) : step;
+    for (size_t o = 0; o < slot.layout.outer; ++o) {
+        const uint8_t* src = input + o * input_stride;
+        size_t t = pos, left = count;
+        while (left) {
+            const size_t n = min_val(left, min_val(static_cast<size_t>(slot.max_len) - t,
+                                                    KvPages::tokens - t % KvPages::tokens));
+            uint8_t* dst = p.row(o, t);
+            if (!p.bits) {
+                mem_copy(dst, src, n * step);
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    if (!quantize_kv_row(src + i * step, slot.dtype, static_cast<int>(width),
+                                         dst + i * p.row_bytes, p.bits)) return false;
+                }
+            }
+            t += n;
+            if (t == static_cast<size_t>(slot.max_len)) t = 0;
+            left -= n;
+            src += n * step;
+        }
+    }
+    return true;
+}
+
+// Decode a single page into the shared panel. Native F32 pages are read by
+// GEMM directly. The same panel is reused for K and V and all query rows.
+static const float* kv_panel(const KvCacheSlot& slot, size_t head, size_t pos,
+                             int n, int width, float* panel) {
+    const auto& p = slot.pages;
+    const uint8_t* src = p.row(head, pos);
+    if (!p.bits) {
+        if (slot.dtype == KIRI_DTYPE_F32) return reinterpret_cast<const float*>(src);
+        unpack_float16(slot.dtype, reinterpret_cast<const uint16_t*>(src), panel, size_t(n) * width);
+        return panel;
+    }
+    const int groups = static_cast<int>(kv_scale_words(width, p.bits));
+    for (int i = 0; i < n; ++i, src += p.row_bytes) {
+        const uint8_t* codes = src + groups * sizeof(float);
+        float* y = panel + size_t(i) * width;
+        for (int g = 0; g < groups; ++g) {
+            int j = g * 16;
+            int end = width;
+            float scale, outlier = 0.f;
+            if (p.bits == 4) {
+                uint32_t pair;
+                mem_copy(&pair, src + g * sizeof(pair), sizeof(pair));
+                scale = bf16_to_f32(static_cast<uint16_t>(pair));
+                outlier = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
+                end = j + min_val(16, width - j);
+            } else {
+                mem_copy(&scale, src, sizeof(scale));
+            }
+#if KIRI_EXEC_WASM_SIMD128
+            const v128_t factor = wasm_f32x4_splat(scale);
+            for (; j + 16 <= end; j += 16) {
+                v128_t bytes;
+                if (p.bits == 4) {
+                    const v128_t xy = wasm_v128_load64_zero(codes + j / 2);
+                    const v128_t lo = wasm_i8x16_shr(wasm_i8x16_shl(xy, 4), 4);
+                    const v128_t hi = wasm_i8x16_shr(xy, 4);
+                    bytes = wasm_i8x16_shuffle(lo, hi, 0,16,1,17,2,18,3,19,4,20,5,21,6,22,7,23);
+                } else bytes = wasm_v128_load(codes + j);
+                auto store8 = [&](float* dst, v128_t v) {
+                    wasm_v128_store(dst, wasm_f32x4_mul(factor, wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(v))));
+                    wasm_v128_store(dst + 4, wasm_f32x4_mul(factor, wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(v))));
+                };
+                store8(y + j, wasm_i16x8_extend_low_i8x16(bytes));
+                store8(y + j + 8, wasm_i16x8_extend_high_i8x16(bytes));
+                if (p.bits == 4) {
+                    const int mask = wasm_i8x16_bitmask(wasm_i8x16_eq(bytes, wasm_i8x16_splat(-8)));
+                    if (mask) y[j + __builtin_ctz(mask)] = outlier;
+                }
+            }
+#endif
+            if (p.bits == 8) {
+                for (; j < end; ++j) y[j] = static_cast<int8_t>(codes[j]) * scale;
+            } else {
+                for (; j < end; ++j) {
+                    const int nibble = (codes[j / 2] >> (4 * (j & 1))) & 15;
+                    y[j] = nibble == 8 ? outlier : ((nibble ^ 8) - 8) * scale;
+                }
+            }
+        }
+    }
+    return panel;
+}
+
+// Online softmax stores (maximum, exp sum, unnormalized output) only.
+// Changing the maximum rescales all preceding pages before the next GEMM.
+static void paged_softmax(float* scores, int n, int valid, const uint8_t* mask,
+                          KiriDType mask_dt, size_t offset, size_t stride,
+                          float* output, int dv, float& maximum, float& sum) {
+    float mx = -inf_f32();
+#if KIRI_EXEC_WASM_SIMD128
+    if (mask && valid) valid = mask_row_wasm(scores, valid, mask, mask_dt, offset, !stride);
+    mx = max_row_wasm(scores, valid);
+#else
+    for (int j = 0; j < valid; ++j) {
+        if (mask) {
+            if (is_float_dtype(mask_dt)) scores[j] += read_act_f32(mask, mask_dt, offset + j * stride);
+            else if (!read_index_i64(mask, mask_dt, offset + j * stride)) scores[j] = -inf_f32();
+        }
+        mx = max_val(mx, scores[j]);
+    }
+#endif
+    if (mx == -inf_f32()) valid = 0;
+    if (valid < n) mem_set(scores + valid, 0, size_t(n - valid) * sizeof(float));
+    if (!valid) return;
+    if (mx > maximum) {
+        if (sum != 0.f) {
+            const float correction = math::exp(maximum - mx);
+            for (int j = 0; j < dv; ++j) output[j] *= correction;
+            sum *= correction;
+        }
+        maximum = mx;
+    }
+#if KIRI_EXEC_WASM_SIMD128
+    sum += static_cast<float>(exp_sum_wasm(scores, scores, valid, maximum));
+#else
+    double partial = 0.0;
+    for (int j = 0; j < valid; ++j) {
+        scores[j] = math::exp(scores[j] - maximum);
+        partial += scores[j];
+    }
+    sum += static_cast<float>(partial);
+#endif
+}
+
+static void paged_sdpa(KiriSession& sess, const CompiledOp& op) {
+    const auto& keys = sess.kv_cache_slots[sess.kv_by_tensor[op.in_tensor_idx[1]]];
+    const auto& values = sess.kv_cache_slots[sess.kv_by_tensor[op.in_tensor_idx[2]]];
+    const auto* mask = op.w0 ? op.w0->ptr : (op.sdpa_has_mask ? op.in_ptrs[3] : nullptr);
+    const KiriDType mask_dt = op.w0 ? op.w0->dtype : (mask ? op.in_dtypes[3] : KIRI_DTYPE_F32);
+    const int d = op.D, dv = op.D_v, nq = op.T_q, nk = op.T_kv;
+    const int gqa = op.H / op.H_kv;
+    const int rows = nq * gqa, block = op.sdpa_block_q;
+    const int tiles = 1 + (rows - 1) / block;
+    const int tasks = op.B * op.H_kv * tiles;
+    const size_t stride = op.sdpa_head_stride;
+    // Split long contexts when there are fewer independent head/query
+    // tiles than workers. Each partial stays in a distinct scratch slice.
+#if defined(__wasm__)
+    constexpr int splits = 1;
+#else
+    const int splits = max_val(1, min_val(min_val(8, nk / 512), op.sdpa_workers / tasks));
+#endif
+    const int workers = min_val(op.sdpa_workers, tasks * splits);
+    const int pages = 1 + (nk - 1) / KvPages::tokens;
+
+    auto finish = [&](int job, float* state) {
+        const int q0 = (job % tiles) * block;
+        const int m = min_val(block, rows - q0);
+        const size_t row0 = size_t(job / tiles) * rows + q0;
+        float* sums = state + block;
+        float* output = sums + block;
+        for (int r = 0; r < m; ++r) {
+            float* out = output + size_t(r) * dv;
+            float denom = sums[r];
+            float mx = state[r];
+            for (int part = 1; part < splits; ++part) {
+                const float* p = state + stride * part;
+                const float z = p[block + r];
+                if (!z) continue;
+                const float m2 = max_val(mx, p[r]);
+                const float a = denom ? math::exp(mx - m2) : 0.f;
+                const float b = math::exp(p[r] - m2);
+                const float* other = out + stride * part;
+                for (int j = 0; j < dv; ++j) out[j] = a * out[j] + b * other[j];
+                denom = a * denom + b * z;
+                mx = m2;
+            }
+            const float inv = denom > 0 ? 1.f / denom : 0.f;
+            if (op.out_dtype == KIRI_DTYPE_F32) {
+                float* dst = reinterpret_cast<float*>(op.out_ptr) + (row0 + r) * dv;
+                for (int j = 0; j < dv; ++j) dst[j] = out[j] * inv;
+            } else {
+                for (int j = 0; j < dv; ++j) out[j] *= inv;
+                pack_float16(op.out_dtype, out, reinterpret_cast<uint16_t*>(op.out_ptr) + (row0 + r) * dv, dv);
+            }
+        }
+    };
+
+    auto work = [&](int first, int last) {
+        for (int w = first; w < last; ++w) {
+            float* maxima = sess.scratch + w * stride;
+            float* sums = maxima + block;
+            float* output = sums + block;
+            float* scores = output + size_t(block) * dv;
+            float* q = scores + block * KvPages::tokens;
+            float* panel = op.in_dtypes[0] == KIRI_DTYPE_F32 ? q : q + size_t(block) * d;
+            for (int i = w; i < tasks * splits; i += workers) {
+                const int job = i / splits, part = i % splits;
+                const int head = job / tiles, q0 = (job % tiles) * block;
+                const int m = min_val(block, rows - q0);
+                const size_t row0 = size_t(head) * rows + q0;
+                const float* queries;
+                if (op.in_dtypes[0] == KIRI_DTYPE_F32) {
+                    queries = reinterpret_cast<const float*>(op.in_ptrs[0]) + row0 * d;
+                } else {
+                    unpack_float16(op.in_dtypes[0], reinterpret_cast<const uint16_t*>(op.in_ptrs[0]) + row0 * d,
+                                   q, size_t(m) * d);
+                    queries = q;
+                }
+                for (int r = 0; r < m; ++r) { maxima[r] = -inf_f32(); sums[r] = 0.f; }
+                mem_set(output, 0, size_t(m) * dv * sizeof(float));
+                const int causal_base = op.sdpa_upper_left ? 0 : nk - nq;
+                const int max_q = min_val(nq, q0 % nq + m);
+                const int limit = op.flag0 ? min_val(nk, causal_base + max_q) : nk;
+                const int end = static_cast<int>(min_val<int64_t>(limit,
+                    int64_t(pages) * (part + 1) / splits * KvPages::tokens));
+                int t = static_cast<int>(int64_t(pages) * part / splits * KvPages::tokens);
+                while (t < end) {
+                    int n = min_val(KvPages::tokens, end - t);
+                    auto position = [&](const KvCacheSlot& slot) -> size_t {
+                        int64_t pos = slot.layout.start + t;
+                        if (pos >= slot.max_len) pos -= slot.max_len;
+                        n = min_val(n, min_val(KvPages::tokens - int(pos % KvPages::tokens),
+                                               static_cast<int>(slot.max_len - pos)));
+                        return static_cast<size_t>(pos);
+                    };
+                    const auto pk = position(keys);
+                    const auto pv = position(values);
+                    const float* k = kv_panel(keys, head, pk, n, d, panel);
+                    sgemm_rowmajor(false, true, m, n, d, op.f0, queries, d, k, d, 0.f, scores, n);
+                    for (int r = 0; r < m; ++r) {
+                        const int qi = (q0 + r) % nq;
+                        const int valid = op.flag0 ? max_val(0, min_val(n, causal_base + qi + 1 - t)) : n;
+                        const int h = (head % op.H_kv) * gqa + (q0 + r) / nq;
+                        const auto& s = op.mask_strides;
+                        const size_t offset = (head / op.H_kv) * s[0] + h * s[1] + qi * s[2] + t * s[3];
+                        paged_softmax(scores + r * n, n, valid, mask, mask_dt, offset, s[3],
+                                      output + size_t(r) * dv, dv, maxima[r], sums[r]);
+                    }
+                    const float* v = kv_panel(values, head, pv, n, dv, panel);
+                    sgemm_rowmajor(false, false, m, dv, n, 1.f, scores, n, v, dv, 1.f, output, dv);
+                    t += n;
+                }
+                if (splits == 1) finish(job, maxima);
+            }
+        }
+    };
+    if (workers > 1) kiri_parallel_for(workers, 1, work);
+    else work(0, 1);
+    if (splits > 1) {
+        for (int job = 0; job < tasks; ++job) finish(job, sess.scratch + stride * job * splits);
+    }
+}
+
+// KV outputs with no observable contiguous consumers live in the page
+// tables alone. Keep their logical tensor sizes intact for shape checks.
+static bool plan_paged_kv(KiriSession& sess, Str& err) {
+    const GraphIR& g = sess.graph;
+    if (sess.kv_cache_slots.empty()) {
+        err = "Paged KV requires kv_cache_update feeding SDPA";
+        return false;
+    }
+    Vec<size_t> sizes(g.tensors.size());
+    for (size_t t = 0; t < sizes.size(); ++t) sizes[t] = g.tensors[t].bytes;
+    for (const auto& op : sess.ops) {
+        if (op.kind == OpKind::Nop) continue;
+        if (op.kind == OpKind::Sdpa && op.sdpa_workers) {
+            sizes[op.in_tensor_idx[1]] = sizes[op.in_tensor_idx[2]] = 0;
+        }
+        if (op.kind != OpKind::KvCacheUpdate && sess.kv_by_tensor[op.out_tensor_idx] >= 0) {
+            err = "Paged KV requires a unique cache producer";
+            return false;
+        }
+    }
+    uint64_t page_count = 0;
+    for (const auto& op : sess.ops) {
+        if (op.kind != OpKind::KvCacheUpdate) continue;
+        auto& slot = sess.kv_cache_slots[static_cast<size_t>(op.kv_slot_idx)];
+        const size_t t = op.out_tensor_idx;
+        if (slot.layout.materialize || sizes[t] || detail::is_graph_input(g, t) ||
+            detail::is_graph_output(g, t) || sess.kv_by_tensor[t] != op.kv_slot_idx) {
+            err = "Paged KV requires private K/V tensors used only as direct SDPA inputs";
+            return false;
+        }
+        const auto& shape = g.tensors[t].max_shape;
+        const uint64_t heads = shape[shape.size() - 3] * (shape.size() == 4 ? shape[0] : 1);
+        const uint64_t width = shape.back();
+        auto& p = slot.pages;
+        const int mode = sess.options.kv_cache_dtype;
+        p.bits = mode == KIRI_DTYPE_I8 ? 8 : (mode == KIRI_KV_CACHE_I4 ? 4 : 0);
+        const uint64_t row = p.bits ? kv_quantized_bytes(width, p.bits) : width * dtype_nbytes(slot.dtype);
+        const uint64_t count = (slot.max_len + KvPages::tokens - 1) / KvPages::tokens;
+        if (row > max_buffer_bytes() / KvPages::tokens / heads / count ||
+            count > 0xffffffffu - page_count) {
+            err = "Paged KV capacity exceeds address space";
+            return false;
+        }
+        p.count = static_cast<uint32_t>(count);
+        p.row_bytes = static_cast<size_t>(row);
+        p.page_bytes = p.row_bytes * KvPages::tokens * heads;
+        slot.capacity_bytes = p.page_bytes * p.count;
+        page_count += count;
+        p.table = static_cast<uint8_t**>(alloc_aligned64(p.count * sizeof(uint8_t*)));
+        if (!p.table) { err = "Out of memory allocating KV page table"; return false; }
+    }
+    return replan_cpu_arena(sess, sizes, err);
+}
+
 static bool plan_cpu_temporal_chunks(KiriSession& sess, Str& err) {
     GraphIR& g = sess.graph;
     const size_t n_ops = sess.ops.size();
@@ -4191,32 +4620,78 @@ static bool plan_cpu_temporal_chunks(KiriSession& sess, Str& err) {
         s = best_e + 1;
     }
 
-    if (any_plan) {
-        Vec<size_t> alias_parent(nt);
-        for (size_t t = 0; t < nt; ++t) alias_parent[t] = t;
-        for (const auto& op : sess.ops) {
-            if (op.kind == OpKind::Reshape && op.is_zero_copy_reshape && op.num_inputs >= 1) {
-                const size_t r_in = detail::uf_find(alias_parent, op.in_tensor_idx[0]);
-                const size_t r_out = detail::uf_find(alias_parent, op.out_tensor_idx);
-                if (r_in != r_out) alias_parent[r_out] = r_in;
-            }
-        }
-        Vec<detail::PinnedRange> pinned;
-        pinned.reserve(sess.temporal_chunks.size() * 2);
-        for (const auto& tc : sess.temporal_chunks) {
-            const int64_t b = static_cast<int64_t>(tc.start_op);
-            const int64_t d = static_cast<int64_t>(tc.end_op);
-            pinned.push_back({tc.in_tensor_idx, b, d});
-            pinned.push_back({tc.out_tensor_idx, b, d});
-        }
-        if (!detail::replan_arena_for_compiled_ops(sess, alias_parent, err, &pinned, &size_override)) {
-            return false;
-        }
+    return !any_plan || replan_cpu_arena(sess, size_override, err);
+}
+
+// Match the linear and YaRN schedules in Transformers. Resolve them once
+// before building the shared inverse-frequency table for all backends.
+bool parse_rope_scaling(const OpDesc& op, int dim, double theta, RopeScaling& scale) {
+    const auto* cfg = op.attrs.find("rope_scaling");
+    if (!cfg || cfg->is_null()) return true;
+    if (!cfg->is_object()) return false;
+    const Str type = cfg->get_string("rope_type", cfg->get_string("type"));
+    if ((cfg->find("rope_type") && cfg->get_string("rope_type") != type) ||
+        (cfg->find("type") && cfg->get_string("type") != type)) return false;
+    if (type == "default") return true;
+    if (op.weights.find("cos") != op.weights.end() || op.weights.find("sin") != op.weights.end())
+        return false;
+
+    auto number = [&](StrView key, double fallback = 0.0) {
+        const auto* v = cfg->find(key);
+        return !v || v->is_null() ? fallback : v->as_double(0.0);
+    };
+    scale.factor = number("factor");
+    if (!(scale.factor >= 1.0 && scale.factor <= max_index)) return false;
+    if (type == "linear") return true;
+    if (type != "yarn" || theta <= 1.0) return false;
+
+    const double length = number("original_max_position_embeddings");
+    const double fast = number("beta_fast", 32.0), slow = number("beta_slow", 1.0);
+    const auto* truncate = cfg->find("truncate");
+    scale.attention = number("attention_factor", 1.0 + 0.1 * math::log(scale.factor));
+    if (!(length >= 1.0 && length <= max_index && length == math::floor(length) &&
+          fast >= slow && slow > 0.0 && fast <= max_index &&
+          scale.attention > 0.0 && scale.attention <= max_index) ||
+        (truncate && !truncate->is_bool())) return false;
+    auto correction = [&](double rotations) {
+        return dim * math::log(length / (rotations * 6.283185307179586)) / (2.0 * math::log(theta));
+    };
+    double low = correction(fast), high = correction(slow);
+    if (cfg->get_bool("truncate", true)) {
+        low = math::floor(low);
+        high = -math::floor(-high);
     }
+    scale.low = max_val(0.0, low);
+    scale.high = min_val(dim - 1.0, high);
+    if (scale.low == scale.high) scale.high += 0.001;
     return true;
 }
 
+void fill_rope_table(RopeTable& tab, int64_t offset, int rows) {
+    const int start = tab.valid && tab.cached_offset == offset ? tab.cached_t : 0;
+    if (start >= rows) return;
+    for (int t = start; t < rows; ++t) {
+        const size_t row = static_cast<size_t>(t) * tab.half;
+        for (int i = 0; i < tab.half; ++i) {
+            const double angle = static_cast<double>(offset + t) * tab.inv_freq[i];
+            tab.cos_tab[row + i] = static_cast<float>(math::cos(angle) * tab.scaling.attention);
+            tab.sin_tab[row + i] = static_cast<float>(math::sin(angle) * tab.scaling.attention);
+        }
+    }
+    tab.valid = true;
+    tab.cached_offset = offset;
+    tab.cached_t = rows;
+}
+
 bool compile_session(KiriSession& sess, kiri::Str& err) {
+    const bool paged = uses_paged_kv(sess.options);
+    if (paged) {
+        if (sess.options.backend != KIRI_BACKEND_AUTO && sess.options.backend != KIRI_BACKEND_CPU) {
+            err = "Paged KV requires the CPU or WASM backend";
+            return false;
+        }
+        sess.active_backend = KIRI_BACKEND_CPU;
+    }
 #if defined(KIRI_WITH_CUDA_EXECUTOR) || defined(KIRI_WITH_METAL_EXECUTOR)
     // An imported arena may have only scalar alignment. GPU vector loads
     // need aligned base addresses even when the row stride is a multiple
@@ -4764,36 +5239,64 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 err = "sdpa requires one broadcastable mask at most"; return false;
             }
 
-            // Native workers split query heads. Single-threaded WASM can
-            // stream one KV head at a time and reuse a single score tile.
-            constexpr bool stream = KIRI_EXEC_WASM_SIMD128;
-            const uint64_t heads = stream ? 1 : static_cast<uint64_t>(nd == 4 ? q[0] : 1) * q[nd - 3];
-            uint64_t rows = q[nd - 2];
-            if constexpr (stream) {
-                const uint64_t kv_heads = max_val<uint64_t>(1, k[nd - 3]);
-                rows *= max_val<uint64_t>(1, uint64_t(q[nd - 3]) / kv_heads);
+            const bool cached_k = sess.kv_by_tensor[cop.in_tensor_idx[1]] >= 0;
+            const bool cached_v = sess.kv_by_tensor[cop.in_tensor_idx[2]] >= 0;
+            if (paged && (cached_k || cached_v)) {
+                if (!cached_k || !cached_v) {
+                    err = "Paged SDPA requires both K and V from cache updates";
+                    return false;
+                }
+                // One query tile, one shared conversion panel and a page
+                // of scores per worker, independent of context length.
+                const uint64_t gqa = max_val<int64_t>(1, q[nd - 3] / k[nd - 3]);
+                const uint64_t rows = min_val<uint64_t>(16, q[nd - 2] * gqa);
+                const uint64_t dv = v.back();
+                const uint64_t q_conv = cop.in_dtypes[0] == KIRI_DTYPE_F32 ? 0 : q.back();
+                const bool quant = sess.options.kv_cache_dtype != KIRI_KV_CACHE_PAGED;
+                const uint64_t k_conv = quant || cop.in_dtypes[1] != KIRI_DTYPE_F32 ? k.back() : 0;
+                const uint64_t v_conv = quant || cop.in_dtypes[2] != KIRI_DTYPE_F32 ? dv : 0;
+                const uint64_t panel = KvPages::tokens * max_val(k_conv, v_conv);
+                const uint64_t stride = (panel + rows * (KvPages::tokens + q_conv + dv + 2) + 15) & ~uint64_t(15);
+                cop.sdpa_workers = max_val(1, min_val(32, kiri_cpu_num_threads()));
+                if (stride > max_buffer_bytes() / sizeof(float) / cop.sdpa_workers) {
+                    err = "Paged SDPA scratch size overflow";
+                    return false;
+                }
+                cop.sdpa_block_q = rows;
+                cop.sdpa_head_stride = static_cast<size_t>(stride);
+                max_scratch_bytes = max_val(max_scratch_bytes, stride * cop.sdpa_workers * sizeof(float));
+            } else {
+                // Native workers split query heads. Single-threaded WASM can
+                // stream one KV head at a time and reuse a single score tile.
+                constexpr bool stream = KIRI_EXEC_WASM_SIMD128;
+                const uint64_t heads = stream ? 1 : static_cast<uint64_t>(nd == 4 ? q[0] : 1) * q[nd - 3];
+                uint64_t rows = q[nd - 2];
+                if constexpr (stream) {
+                    const uint64_t kv_heads = max_val<uint64_t>(1, k[nd - 3]);
+                    rows *= max_val<uint64_t>(1, uint64_t(q[nd - 3]) / kv_heads);
+                }
+                const uint64_t max_kv = k[nd - 2];
+                const uint64_t scores_per_row = heads * max_kv;
+                const uint64_t max_scores = 4u * 1024u * 1024u;
+                const int blk_q = static_cast<int>(min_val(min_val<uint64_t>(rows, 32),
+                    max_val<uint64_t>(1, max_scores / scores_per_row)));
+                cop.sdpa_block_q = blk_q;
+                uint64_t per_head = static_cast<uint64_t>(blk_q) * max_kv;
+                // Q is fully consumed before P @ V writes the output tile.
+                const uint64_t q_width = cop.in_dtypes[0] == KIRI_DTYPE_F32 ? 0 : q[nd - 1];
+                const uint64_t v_width = cop.out_dtype == KIRI_DTYPE_F32 ? 0 : v[nd - 1];
+                per_head += uint64_t(blk_q) * max_val(q_width, v_width);
+                const uint64_t k_conv = cop.in_dtypes[1] == KIRI_DTYPE_F32 ? 0 : k[nd - 1];
+                const uint64_t v_conv = cop.in_dtypes[2] == KIRI_DTYPE_F32 ? 0 : v[nd - 1];
+                per_head += min_val<uint64_t>(max_kv, kSdpaKvBlock) * max_val(k_conv, v_conv);
+                per_head = (per_head + 15) & ~uint64_t(15);
+                const uint64_t capacity = max_buffer_bytes() / sizeof(float);
+                if (per_head > capacity / heads) {
+                    err = "sdpa scratch size overflow"; return false;
+                }
+                cop.sdpa_head_stride = static_cast<size_t>(per_head);
+                max_scratch_bytes = max_val(max_scratch_bytes, uint64_t(heads * per_head) * sizeof(float));
             }
-            const uint64_t max_kv = k[nd - 2];
-            const uint64_t scores_per_row = heads * max_kv;
-            const uint64_t max_scores = 4u * 1024u * 1024u;
-            const int blk_q = static_cast<int>(min_val(min_val<uint64_t>(rows, 32),
-                max_val<uint64_t>(1, max_scores / scores_per_row)));
-            cop.sdpa_block_q = blk_q;
-            uint64_t per_head = static_cast<uint64_t>(blk_q) * max_kv;
-            // Q is fully consumed before P @ V writes the output tile.
-            const uint64_t q_width = cop.in_dtypes[0] == KIRI_DTYPE_F32 ? 0 : q[nd - 1];
-            const uint64_t v_width = cop.out_dtype == KIRI_DTYPE_F32 ? 0 : v[nd - 1];
-            per_head += uint64_t(blk_q) * max_val(q_width, v_width);
-            const uint64_t k_conv = cop.in_dtypes[1] == KIRI_DTYPE_F32 ? 0 : k[nd - 1];
-            const uint64_t v_conv = cop.in_dtypes[2] == KIRI_DTYPE_F32 ? 0 : v[nd - 1];
-            per_head += min_val<uint64_t>(max_kv, kSdpaKvBlock) * max_val(k_conv, v_conv);
-            per_head = (per_head + 15) & ~uint64_t(15);
-            const uint64_t capacity = max_buffer_bytes() / sizeof(float);
-            if (per_head > capacity / heads) {
-                err = "sdpa scratch size overflow"; return false;
-            }
-            cop.sdpa_head_stride = static_cast<size_t>(per_head);
-            max_scratch_bytes = max_val(max_scratch_bytes, uint64_t(heads * per_head) * sizeof(float));
         }
         else if (name == "conv1d") {
             cop.kind = OpKind::Conv1d;
@@ -4833,22 +5336,6 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             const uint64_t width = conv1d_panel_width(cop);
             const uint64_t need = width * (cop.C_in / cop.groups) * cop.K_w * sizeof(float);
             max_scratch_bytes = max_val(max_scratch_bytes, need);
-            const int spec_ci = cop.C_in / cop.groups;
-            const int spec_co = cop.C_out / cop.groups;
-            if (cop.K_w == 7 && cop.stride_w == 1 && cop.pad_mode == PadMode::Zero &&
-                cop.in_dtypes[0] == KIRI_DTYPE_F32 && cop.out_dtype == KIRI_DTYPE_F32 &&
-                cop.w0->dtype == KIRI_DTYPE_F32 && (!cop.w1 || cop.w1->dtype == KIRI_DTYPE_F32) &&
-                spec_ci >= 16 && spec_co >= 16) {
-                SpectralConv1dWeight sw{};
-                if (!build_spectral_conv1d_k7(cop, sw, err)) return false;
-                cop.spectral_idx = static_cast<int>(sess.spectral_conv_weights.size());
-                sess.spectral_conv_weights.push_back(sw);
-                const int lane_out = (cop.L_out + cop.dil_w - 1) / cop.dil_w;
-                const int max_nb = max_val(1, min_val(kSpecK7MaxBatch, (lane_out + kSpecK7OutBlock - 1) / kSpecK7OutBlock));
-                const uint64_t spec_need = 32ull * static_cast<uint64_t>(spec_ci + spec_co) *
-                                           static_cast<uint64_t>(max_nb) * sizeof(float);
-                max_scratch_bytes = max_val(max_scratch_bytes, spec_need);
-            }
 #endif
         }
         else if (name == "conv2d") {
@@ -4929,6 +5416,10 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (cop.rotary_dim <= 0 || cop.rotary_dim > cop.D || (cop.rotary_dim & 1) != 0) {
                 err = "rope rotary_dim must be positive even integer <= D"; return false;
             }
+            RopeScaling scaling;
+            if (!parse_rope_scaling(od, cop.rotary_dim, theta, scaling)) {
+                err = "Invalid rope_scaling or incompatible precomputed RoPE tables"; return false;
+            }
             // Q/K and different layers often use the same frequencies. A table
             // is session-local and may share its mutable position cache only with
             // the same offset source. During compilation cached_offset is still
@@ -4936,7 +5427,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             const size_t position_tensor = cop.flag2 ? cop.in_tensor_idx[1] : SIZE_MAX;
             for (size_t ti = 0; ti < sess.rope_tables.size(); ++ti) {
                 const RopeTable& tab = sess.rope_tables[ti];
-                if (tab.theta == theta && tab.half == cop.rotary_dim / 2 && tab.max_t == cop.T_q &&
+                if (tab.theta == theta && tab.scaling == scaling && tab.half == cop.rotary_dim / 2 && tab.max_t == cop.T_q &&
                     tab.cached_offset == cop.rope_offset && tab.position_tensor == position_tensor) {
                     cop.rope_table_idx = static_cast<int>(ti);
                     break;
@@ -4945,6 +5436,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             if (cop.rope_table_idx < 0) {
                 RopeTable tab;
                 tab.theta = theta;
+                tab.scaling = scaling;
                 tab.position_tensor = position_tensor;
                 tab.max_t = cop.T_q;
                 tab.half = cop.rotary_dim / 2;
@@ -4957,17 +5449,16 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                 tab.sin_tab.resize(static_cast<size_t>(tab.max_t) * static_cast<size_t>(tab.half));
                 for (int i = 0; i < tab.half; ++i) {
                     double inv_f = 1.0 / kiri::math::pow(theta, (2.0 * static_cast<double>(i)) / static_cast<double>(cop.rotary_dim));
-                    tab.inv_freq[static_cast<size_t>(i)] = inv_f;
-                    for (int t = 0; t < tab.max_t; ++t) {
-                        double angle = static_cast<double>(cop.rope_offset + t) * inv_f;
-                        size_t idx = static_cast<size_t>(t) * tab.half + static_cast<size_t>(i);
-                        tab.cos_tab[idx] = static_cast<float>(kiri::math::cos(angle));
-                        tab.sin_tab[idx] = static_cast<float>(kiri::math::sin(angle));
+                    // Linear scales every pair. YaRN keeps high frequencies
+                    // unchanged and blends into interpolation for the rest.
+                    if (scaling.factor != 1.0) {
+                        const double ramp = scaling.low == scaling.high ? 1.0 :
+                            min_val(1.0, max_val(0.0, (i - scaling.low) / (scaling.high - scaling.low)));
+                        inv_f = inv_f * (1.0 - ramp) + inv_f / scaling.factor * ramp;
                     }
+                    tab.inv_freq[static_cast<size_t>(i)] = inv_f;
                 }
-                tab.valid = true;
-                tab.cached_offset = cop.rope_offset;
-                tab.cached_t = tab.max_t;
+                fill_rope_table(tab, cop.rope_offset, tab.max_t);
                 cop.rope_table_idx = static_cast<int>(sess.rope_tables.size());
                 sess.rope_tables.push_back(kiri::move_val(tab));
             }
@@ -5371,15 +5862,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
             const int ct_co = cop.C_out / cop.groups;
             if (cop.in_dtypes[0] == KIRI_DTYPE_F32 && cop.out_dtype == KIRI_DTYPE_F32 &&
                 cop.w0->dtype == KIRI_DTYPE_F32 && (!cop.w1 || cop.w1->dtype == KIRI_DTYPE_F32)) {
-                if (cop.K_w == 2 * cop.stride_w && cop.stride_w >= 2 && cop.dil_w == 1) {
-                    WinogradCt1dWeight ww{};
-                    if (!build_winograd_ct1d(cop, ww, err)) return false;
-                    cop.winograd_ct_idx = static_cast<int>(sess.winograd_ct_weights.size());
-                    sess.winograd_ct_weights.push_back(ww);
-                    const uint64_t wino_need = 4ull * static_cast<uint64_t>(ct_ci + ct_co * cop.stride_w) *
-                                               static_cast<uint64_t>(kWinogradCtBatch) * sizeof(float);
-                    max_scratch_bytes = max_val(max_scratch_bytes, wino_need);
-                } else if (static_cast<uint64_t>(ct_ci) * ct_co * cop.K_w >= 64) {
+                if (static_cast<uint64_t>(ct_ci) * ct_co * cop.K_w >= 64) {
                     const uint64_t rows = static_cast<uint64_t>(ct_co) * cop.K_w;
                     constexpr uint64_t kCapFloats = 512u * 1024u / sizeof(float);
                     const uint64_t tile_l = max_val<uint64_t>(1, min_val<uint64_t>(cop.L_in, kCapFloats / max_val<uint64_t>(1, rows)));
@@ -5880,6 +6363,8 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
         }
     }
 
+    if (paged && !plan_paged_kv(sess, err)) return false;
+
 #if !defined(__wasm__) || KIRI_EXEC_WASM_SIMD128
     if (!sess.kv_cache_slots.empty() && g.output_ids.size() == 1 && g.input_ids.size() <= 2) {
         for (auto id : g.input_ids) {
@@ -5942,6 +6427,40 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
     }
 #endif
 
+#if KIRI_EXEC_CBLAS
+    // Only transform validated CPU convolutions. The generic panels above
+    // are still needed for short dynamic shapes and the final temporal tile.
+    if (!sess.backend && sess.options.enable_repack) {
+        for (auto& op : sess.ops) {
+            if ((op.kind != OpKind::Conv1d && op.kind != OpKind::ConvTranspose1d) ||
+                op.in_dtypes[0] != KIRI_DTYPE_F32 || op.out_dtype != KIRI_DTYPE_F32 ||
+                op.w0->dtype != KIRI_DTYPE_F32 || (op.w1 && op.w1->dtype != KIRI_DTYPE_F32)) continue;
+            const uint64_t ci = op.C_in / op.groups, co = op.C_out / op.groups;
+            if (op.kind == OpKind::Conv1d && op.K_w == 7 && op.stride_w == 1 &&
+                op.pad_mode == PadMode::Zero && ci >= 16 && co >= 16 && op.L_out >= kSpecK7MinLane * op.dil_w) {
+                op.spectral_idx = static_cast<int>(sess.spectral_conv_weights.size());
+                sess.spectral_conv_weights.push_back(SpectralConv1dWeight{});
+                if (!build_spectral_conv1d_k7(op, sess.spectral_conv_weights.back(), err)) return false;
+                sess.fusion_stats.repacked_bytes += 32 * ci * op.C_out * sizeof(float);
+                const int lanes = (op.L_out - 1) / op.dil_w;
+                const int blocks = min_val(kSpecK7MaxBatch, lanes / kSpecK7OutBlock + 1);
+                max_scratch_bytes = max_val<uint64_t>(max_scratch_bytes, 32 * (ci + co) * blocks * sizeof(float));
+            } else if (op.kind == OpKind::ConvTranspose1d && op.K_w == 2LL * op.stride_w &&
+                       op.stride_w >= 2 && op.dil_w == 1 && op.L_in >= 6 && op.output_pad_w <= op.pad_w &&
+                       co * op.stride_w <= static_cast<uint64_t>(max_index)) {
+                op.winograd_ct_idx = static_cast<int>(sess.winograd_ct_weights.size());
+                sess.winograd_ct_weights.push_back(WinogradCt1dWeight{});
+                if (!build_winograd_ct1d(op, sess.winograd_ct_weights.back(), err)) return false;
+                sess.fusion_stats.repacked_bytes += 4 * ci * op.C_out * op.stride_w * sizeof(float);
+                const uint64_t rows = ci + co * op.stride_w;
+                max_scratch_bytes = max_val<uint64_t>(max_scratch_bytes, 4 * rows * kWinogradCtBatch * sizeof(float));
+            }
+        }
+        if (max_scratch_bytes > max_buffer_bytes() - KIRI_ARENA_ALIGN) {
+            err = "Convolution scratch exceeds target address space"; return false;
+        }
+    }
+#endif
     if (!sess.backend && sess.options.enable_fusion != 0 && !sess.has_runtime_shape_ops) {
         if (!plan_cpu_temporal_chunks(sess, err)) return false;
     }
@@ -5952,7 +6471,7 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
     }
     const bool device_only = sess.backend && !sess.backend->needs_cpu_workspace();
     for (auto& slot : sess.kv_cache_slots) {
-        if (!device_only && !slot.data) {
+        if (!device_only && !slot.data && !slot.pages.table) {
             slot.data = static_cast<uint8_t*>(alloc_large_aligned(slot.capacity_bytes, slot.mmap_bytes));
             if (!slot.data) { err = "Failed to allocate KV cache"; return false; }
         }
@@ -6113,6 +6632,22 @@ inline void apply_fused_epilogue(const CompiledOp& op) {
     }
 }
 
+// E8 row-quantized scales must be expanded for both ordinary execution and
+// the SIMD prompt kernel. The scale matrix and row vector are validated at load.
+static const void* linear_scales(KiriSession& sess, const CompiledOp& op, int& dtype) {
+    dtype = static_cast<int>(op.w1->dtype);
+    if (op.w1->dtype != KIRI_DTYPE_U8 || !op.w_scale_row) return op.w1->ptr;
+    const size_t groups = static_cast<size_t>(op.w1->shape[1]);
+    for (int r = 0; r < op.N; ++r) {
+        const float scale = read_weight_f32(op.w_scale_row->ptr, op.w_scale_row->dtype, r) * (1.0f / 255.0f);
+        const size_t base = static_cast<size_t>(r) * groups;
+        for (size_t g = 0; g < groups; ++g)
+            sess.e8_u8_scale_scratch[base + g] = scale * static_cast<float>(op.w1->ptr[base + g]);
+    }
+    dtype = KIRI_DTYPE_F32;
+    return sess.e8_u8_scale_scratch;
+}
+
 int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt = false) {
     // Empty slices and zero-duration expansions have no elements to write.
     // Only these two operations determine their output length during execution.
@@ -6127,8 +6662,10 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
         if (e8 && op.w2 && !op.flag0) params.signs = reinterpret_cast<const int8_t*>(op.w2->ptr);
         auto run = [&](const CompiledOp& part, int n, uint8_t* dst, bool reuse) {
             const auto* bias = e8 ? part.w7 : part.w3;
+            int scale_dtype;
+            const void* scales = linear_scales(sess, part, scale_dtype);
             return kiri_cpu::wasm_prefill_linear(w4, op.M, n, op.K, op.in_ptrs[0], op.in_dtypes[0],
-                part.w0->ptr, part.w1->ptr, part.w1->dtype, bias ? bias->ptr : nullptr,
+                part.w0->ptr, scales, scale_dtype, bias ? bias->ptr : nullptr,
                 bias ? int(bias->dtype) : KIRI_DT_NONE, dst, g, reuse, e8 ? &params : nullptr);
         };
         if (op.horiz_count) {
@@ -6193,28 +6730,8 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 exec_dt = KIRI_DTYPE_F32;
             }
 
-            const void* sc_ptr = op.w1->ptr;
-            int sc_dtype = static_cast<int>(op.w1->dtype);
-            if (op.w1->dtype == KIRI_DTYPE_U8 && op.w_scale_row) {
-                const int B_blk = (op.K + 7) / 8;
-                const int g_blk = (op.group_blocks <= 0) ? B_blk : kiri::min_val(B_blk, op.group_blocks);
-                const int n_g = (B_blk + g_blk - 1) / g_blk;
-                float* dst_sc = sess.e8_u8_scale_scratch;
-                const uint8_t* sq = op.w1->ptr;
-                const uint8_t* sr_ptr = op.w_scale_row->ptr;
-                const KiriDType sr_dt = op.w_scale_row->dtype;
-                for (int r = 0; r < op.N; ++r) {
-                    const float rmax = read_weight_f32(sr_ptr, sr_dt, static_cast<size_t>(r));
-                    const uint8_t* srow = sq + static_cast<size_t>(r) * static_cast<size_t>(n_g);
-                    float* drow = dst_sc + static_cast<size_t>(r) * static_cast<size_t>(n_g);
-                    const float scale_fac = rmax * (1.0f / 255.0f);
-                    for (int g = 0; g < n_g; ++g) {
-                        drow[g] = scale_fac * static_cast<float>(srow[g]);
-                    }
-                }
-                sc_ptr = dst_sc;
-                sc_dtype = KIRI_DTYPE_F32;
-            }
+            int sc_dtype;
+            const void* sc_ptr = linear_scales(sess, op, sc_dtype);
 
             int rc = 0;
             if (op.w2 != nullptr && !op.flag0) {
@@ -6654,6 +7171,10 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
         }
 
         case OpKind::Sdpa: {
+            if (op.sdpa_workers) {
+                paged_sdpa(sess, op);
+                return KIRI_OK;
+            }
             const int B = op.B;
             const int H = op.H;
             const int H_kv = op.H_kv;
@@ -6898,7 +7419,7 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 return KIRI_OK;
             }
 #if KIRI_EXEC_CBLAS
-            if (op.spectral_idx >= 0 && op.L_out >= 52 * op.dil_w) {
+            if (op.spectral_idx >= 0 && op.L_out >= kSpecK7MinLane * op.dil_w) {
                 conv1d_spectral_k7(op, sess.spectral_conv_weights[static_cast<size_t>(op.spectral_idx)], sess.scratch);
                 return KIRI_OK;
             }
@@ -7200,32 +7721,7 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 }
                 const int64_t position = read_index_i64(op.in_ptrs[1], op.in_dtypes[1], 0);
                 if (position < -max_index || position > max_index) return KIRI_ERR_SHAPE;
-                const int64_t eff_offset = op.rope_offset + position;
-                if (!tab.valid || tab.cached_offset != eff_offset) {
-                    for (int t = 0; t < T; ++t) {
-                        const double pos_d = static_cast<double>(eff_offset + t);
-                        const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(half);
-                        for (int i = 0; i < half; ++i) {
-                            double angle = pos_d * tab.inv_freq[static_cast<size_t>(i)];
-                            tab.cos_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::cos(angle));
-                            tab.sin_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::sin(angle));
-                        }
-                    }
-                    tab.valid = true;
-                    tab.cached_offset = eff_offset;
-                    tab.cached_t = T;
-                } else if (T > tab.cached_t) {
-                    for (int t = tab.cached_t; t < T; ++t) {
-                        const double pos_d = static_cast<double>(eff_offset + t);
-                        const size_t row_off = static_cast<size_t>(t) * static_cast<size_t>(half);
-                        for (int i = 0; i < half; ++i) {
-                            double angle = pos_d * tab.inv_freq[static_cast<size_t>(i)];
-                            tab.cos_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::cos(angle));
-                            tab.sin_tab[row_off + static_cast<size_t>(i)] = static_cast<float>(kiri::math::sin(angle));
-                        }
-                    }
-                    tab.cached_t = T;
-                }
+                fill_rope_table(tab, op.rope_offset + position, T);
             }
 
             auto run_vecs = [&](int v0, int v1) {
@@ -9220,8 +9716,13 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
             }
             const int64_t previous = same_shape ? slot.cur_len : 0;
             if (!slot.ring && previous + t_new > max_len) return KIRI_ERR_SHAPE;
-            if (outer <= 0 || inner <= 0 || t_new < 0 ||
-                static_cast<size_t>(outer) > slot.capacity_bytes / slot_outer_bytes) return KIRI_ERR_SHAPE;
+            if (outer <= 0 || inner <= 0 || t_new < 0) return KIRI_ERR_SHAPE;
+            if (slot.pages.table) {
+                const int rc = grow_kv_pages(sess, slot, min_val(max_len, previous + t_new));
+                if (rc != KIRI_OK) return rc;
+            } else if (static_cast<size_t>(outer) > slot.capacity_bytes / slot_outer_bytes) {
+                return KIRI_ERR_SHAPE;
+            }
 
             // Mark the session invalid only at the first commit. A failed later
             // operator requires reset, an overflow before any writes does not.
@@ -9235,15 +9736,21 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
             const size_t skip = static_cast<size_t>(t_new - count) * inner_bytes;
             const size_t bytes = static_cast<size_t>(count) * inner_bytes;
             const size_t first = min_val(bytes, static_cast<size_t>(max_len - pos) * inner_bytes);
-            for (size_t o = 0; o < layout.outer; ++o) {
-                uint8_t* dst = slot.data + o * slot_outer_bytes;
-                const uint8_t* src = op.in_ptrs[0] + o * in_outer_bytes + skip;
-                mem_copy(dst + static_cast<size_t>(pos) * inner_bytes, src, first);
-                if (bytes > first) mem_copy(dst, src + first, bytes - first);
+            if (slot.pages.table) {
+                if (!append_kv_pages(slot, static_cast<size_t>(pos), static_cast<size_t>(count),
+                                     op.in_ptrs[0] + skip, in_outer_bytes)) return KIRI_ERR_INVALID_ARG;
+            } else {
+                for (size_t o = 0; o < layout.outer; ++o) {
+                    uint8_t* dst = slot.data + o * slot_outer_bytes;
+                    const uint8_t* src = op.in_ptrs[0] + o * in_outer_bytes + skip;
+                    mem_copy(dst + static_cast<size_t>(pos) * inner_bytes, src, first);
+                    if (bytes > first) mem_copy(dst, src + first, bytes - first);
+                }
             }
+            layout.position = (same_shape ? layout.position : 0) + t_new;
             slot.cur_len = min_val(max_len, previous + t_new);
             if (slot.cur_len == max_len) layout.start = (pos + count) % max_len;
-            layout.pending_readback = !layout.materialize;
+            layout.pending_readback = !slot.pages.table && !layout.materialize;
             if (layout.materialize) slot.copy_to(op.out_ptr);
 
             // Update runtime output shape & symbolic bindings in-place (ZERO alloc!)
@@ -9663,6 +10170,35 @@ KIRI_RT_API int kiri_session_stats(
     return KIRI_OK;
 }
 
+#if defined(__wasm__)
+// Keep the size_t field in the stable C ABI. Its logical sum may exceed
+// 4 GiB even though the live activation arena fits in WASM32.
+KIRI_RT_API uint64_t kiri_wasm_session_naive_bytes(const KiriSession* sess) {
+    return sess ? sess->graph.naive_bytes : 0;
+}
+#endif
+
+KIRI_RT_API int kiri_session_kv_cache_stats(const KiriSession* sess, KiriKvCacheStats* out) {
+    if (!sess || !out) return KIRI_ERR_INVALID_ARG;
+    *out = {};
+    out->kv_cache_dtype = sess->options.kv_cache_dtype;
+    if (!sess->kv_cache_slots.empty()) out->position = sess->kv_cache_slots[0].layout.position;
+    for (const auto& slot : sess->kv_cache_slots) {
+        out->capacity_bytes += slot.capacity_bytes;
+        const auto& p = slot.pages;
+        if (p.table) {
+            out->page_tokens = kiri::KvPages::tokens;
+            out->capacity_pages += p.count;
+            out->live_pages += p.live;
+            out->live_bytes += p.live * p.page_bytes;
+            out->table_bytes += p.count * sizeof(uint8_t*);
+        } else {
+            out->live_bytes += slot.capacity_bytes;
+        }
+    }
+    return KIRI_OK;
+}
+
 KIRI_RT_API int kiri_session_num_inputs(const KiriSession* sess) {
     if (!sess) return 0;
     return static_cast<int>(sess->graph.input_ids.size());
@@ -9822,8 +10358,9 @@ KIRI_RT_API int kiri_session_reset_state(KiriSession* sess) {
     sess->exception_error = nullptr;
     sess->last_error.clear();
     for (auto& slot : sess->kv_cache_slots) {
+        slot.pages.trim(0);
         slot.cur_len = 0;
-        slot.layout.start = 0;
+        slot.layout.start = slot.layout.position = 0;
     }
     for (auto& slot : sess->licm_slots) {
         slot.valid = false;
@@ -9997,6 +10534,7 @@ KIRI_RT_API int kiri_session_generate(
     }
 
     int rc = KIRI_OK;
+    const int64_t start = sess->kv_cache_slots.empty() ? 0 : sess->kv_cache_slots[0].layout.position;
     int first_step = 0;
 #if !defined(__wasm__) || KIRI_EXEC_WASM_SIMD128
     // Keep the final prompt token on the normal step path. This restores
@@ -10004,25 +10542,31 @@ KIRI_RT_API int kiri_session_generate(
     // an unnecessary vocabulary projection for the causal prefix.
     if (!sess->backend && sess->prefill_input == tit->second && prompt_len > (KIRI_EXEC_WASM_SIMD128 ? 3 : 16) &&
         sess->graph.input_ids.size() == (pos_input ? 2u : 1u) &&
-        (!pos_input || sess->input_name_to_idx.find(pos_input)->second != tit->second) &&
-        prompt_len - 1 <= sess->graph.tensors[tit->second].max_shape.back()) {
+        (!pos_input || sess->input_name_to_idx.find(pos_input)->second != tit->second)) {
         bool contiguous = true;
         for (const auto& slot : sess->kv_cache_slots) {
             if (slot.layout.materialize || slot.layout.start || prompt_len > slot.max_len - slot.cur_len)
                 contiguous = false;
         }
-        if (contiguous) {
-            first_step = prompt_len - 1;
-            tok_shape[tok_ndim - 1] = first_step;
-            rc = kiri_session_set_input(sess, token_input, prompt_ids, KIRI_DTYPE_I64, tok_shape, int(tok_ndim));
-            if (rc != KIRI_OK) return rc;
-            if (pos_input) {
-                const int64_t zero = 0;
-                rc = kiri_session_set_input(sess, pos_input, &zero, KIRI_DTYPE_I64, pos_shape, pos_ndim);
+        // The exported input bound is the working-set limit, independent
+        // of the KV capacity. Keep absolute RoPE positions across chunks.
+        const int chunk = static_cast<int>(sess->graph.tensors[tit->second].max_shape.back());
+        if (contiguous && chunk > 1) {
+            while (first_step < prompt_len - 1) {
+                const int n = kiri::min_val(chunk, prompt_len - 1 - first_step);
+                tok_shape[tok_ndim - 1] = n;
+                rc = kiri_session_set_input(sess, token_input, prompt_ids + first_step, KIRI_DTYPE_I64,
+                                            tok_shape, int(tok_ndim));
                 if (rc != KIRI_OK) return rc;
+                if (pos_input) {
+                    const int64_t offset = start + first_step;
+                    rc = kiri_session_set_input(sess, pos_input, &offset, KIRI_DTYPE_I64, pos_shape, pos_ndim);
+                    if (rc != KIRI_OK) return rc;
+                }
+                rc = run_session_impl(sess, skip_logits, n > 1);
+                if (rc != KIRI_OK) return rc;
+                first_step += n;
             }
-            rc = run_session_impl(sess, skip_logits, true);
-            if (rc != KIRI_OK) return rc;
             tok_shape[tok_ndim - 1] = 1;
         }
     }
@@ -10032,7 +10576,7 @@ KIRI_RT_API int kiri_session_generate(
         rc = kiri_session_set_input(sess, token_input, &tid, KIRI_DTYPE_I64, tok_shape, static_cast<int>(tok_ndim));
         if (rc != KIRI_OK) return rc;
         if (pos_input) {
-            int64_t pval = static_cast<int64_t>(i);
+            int64_t pval = start + i;
             rc = kiri_session_set_input(sess, pos_input, &pval, KIRI_DTYPE_I64, pos_shape, pos_ndim);
             if (rc != KIRI_OK) return rc;
         }
@@ -10041,7 +10585,7 @@ KIRI_RT_API int kiri_session_generate(
     }
 
     int produced = 0;
-    int64_t cur_pos = static_cast<int64_t>(prompt_len);
+    int64_t cur_pos = start + prompt_len;
     for (int32_t step = 0; step < c.max_new_tokens; ++step) {
         int64_t next_tok = pick_next();
         out_tokens[produced++] = next_tok;

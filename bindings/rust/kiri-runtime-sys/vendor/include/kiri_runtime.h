@@ -188,6 +188,12 @@ KIRI_RT_API int kiri_cpu_fwht_e8_linear(
 
 typedef struct KiriSession KiriSession;
 
+/* KV storage modes, not tensor dtypes. KIRI_DTYPE_I8, KIRI_KV_CACHE_I4 and
+ * KIRI_KV_CACHE_PAGED use demand-allocated pages on CPU/WASM. The last
+ * preserves the graph's K/V element type. */
+#define KIRI_KV_CACHE_I4 7
+#define KIRI_KV_CACHE_PAGED 8
+
 typedef struct KiriSessionOptions {
     uint32_t        struct_size;
     KiriBackendKind backend;
@@ -196,7 +202,7 @@ typedef struct KiriSessionOptions {
     int32_t         enable_fusion;        /* 1 = enable load-time graph fusion */
     int32_t         enable_repack;        /* 1 = enable backend weight repacking */
     int32_t         enable_graph_capture; /* 1 = CUDA Graph / single Metal cmdbuf */
-    int32_t         kv_cache_dtype;       /* -1 = preserve graph dtype */
+    int32_t         kv_cache_dtype;       /* -1 = default, or a KV storage mode above */
     int32_t         enable_l2_pin;        /* 1 = hint L2 residency on GPU */
 } KiriSessionOptions;
 
@@ -227,6 +233,20 @@ typedef struct KiriSessionStats {
     uint32_t        cpu_fallback_ops;
     uint64_t        run_alloc_count;
 } KiriSessionStats;
+
+/* Aggregate K and V storage. For paged slots, byte counts include scales
+ * and the last page's unused rows. Table storage is reported separately.
+ * Byte counters can represent a logical capacity larger than SIZE_MAX. */
+typedef struct KiriKvCacheStats {
+    uint64_t capacity_bytes;
+    uint64_t live_bytes;
+    uint64_t table_bytes;
+    uint32_t page_tokens;
+    uint32_t capacity_pages;
+    uint32_t live_pages;
+    int32_t  kv_cache_dtype;
+    int64_t  position; /* Tokens consumed by the first slot, including evicted rows. */
+} KiriKvCacheStats;
 
 typedef struct KiriGenerateConfig {
     uint32_t       struct_size;
@@ -264,6 +284,7 @@ KIRI_RT_API KiriSession* kiri_session_load_memory(
 KIRI_RT_API void            kiri_session_free(KiriSession* sess);
 KIRI_RT_API KiriBackendKind kiri_session_backend(const KiriSession* sess);
 KIRI_RT_API int             kiri_session_stats(const KiriSession* sess, KiriSessionStats* out_stats);
+KIRI_RT_API int             kiri_session_kv_cache_stats(const KiriSession* sess, KiriKvCacheStats* out_stats);
 
 KIRI_RT_API int kiri_session_num_inputs(const KiriSession* sess);
 KIRI_RT_API int kiri_session_num_outputs(const KiriSession* sess);

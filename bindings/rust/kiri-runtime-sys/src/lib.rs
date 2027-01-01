@@ -13,6 +13,12 @@ pub const KIRI_CPU_AVX2_FMA: u32 = 1 << 2;
 pub const KIRI_CPU_NEON: u32 = 1 << 3;
 pub const KIRI_CPU_WASM_SIMD128: u32 = 1 << 4;
 pub const KIRI_CPU_RUNTIME_AVX2: u32 = 1 << 5;
+pub const KIRI_CPU_ARM_SME: u32 = 1 << 6;
+pub const KIRI_CPU_ARM_DOTPROD: u32 = 1 << 7;
+
+// Options for KiriSessionOptions::kv_cache_dtype, never tensor dtypes.
+pub const KIRI_KV_CACHE_I4: i32 = 7;
+pub const KIRI_KV_CACHE_PAGED: i32 = 8;
 
 /// Scalar data types matching `enum KiriDType` in `kiri_runtime.h`.
 #[repr(i32)]
@@ -112,6 +118,20 @@ impl Default for KiriTensorInfo {
             max_shape: [0; KIRI_MAX_RANK],
         }
     }
+}
+
+/// KV storage across all slots, including row scales and final-page padding.
+#[repr(C)]
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub struct KiriKvCacheStats {
+    pub capacity_bytes: u64,
+    pub live_bytes: u64,
+    pub table_bytes: u64,
+    pub page_tokens: u32,
+    pub capacity_pages: u32,
+    pub live_pages: u32,
+    pub kv_cache_dtype: i32,
+    pub position: i64,
 }
 
 /// Unified session statistics matching `struct KiriSessionStats`.
@@ -381,6 +401,10 @@ extern "C" {
     pub fn kiri_session_free(sess: *mut KiriSession);
     pub fn kiri_session_backend(sess: *const KiriSession) -> KiriBackendKind;
     pub fn kiri_session_stats(sess: *const KiriSession, out_stats: *mut KiriSessionStats) -> c_int;
+    pub fn kiri_session_kv_cache_stats(
+        sess: *const KiriSession,
+        out_stats: *mut KiriKvCacheStats,
+    ) -> c_int;
 
     pub fn kiri_session_num_inputs(sess: *const KiriSession) -> c_int;
     pub fn kiri_session_num_outputs(sess: *const KiriSession) -> c_int;

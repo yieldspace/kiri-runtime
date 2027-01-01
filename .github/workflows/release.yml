@@ -90,8 +90,9 @@ jobs:
       - run: |
           mkdir -p dist-npm
           cd bindings/web
-          TGZ=$(npm pack --silent)
-          mv "${TGZ}" ../../dist-npm/
+          npm ci --ignore-scripts
+          npm run build:package
+          npm pack ./dist/package --pack-destination ../../dist-npm
       - uses: actions/upload-artifact@v4
         with:
           name: npm-tarball

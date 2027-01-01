@@ -7,6 +7,8 @@ on:
       - "site/**"
       - "bindings/web/src/**"
       - "bindings/web/dist/kiri_runtime.wasm"
+      - "bindings/web/scripts/build_package.mjs"
+      - "bindings/web/package*.json"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -26,13 +28,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build the browser package
+        working-directory: bindings/web
+        run: |
+          npm ci --ignore-scripts
+          npm run build:package
+
       - name: Assemble static site bundle
         run: |
           rm -rf _site
           mkdir -p _site/runtime
           cp -r site/. _site/
-          cp bindings/web/src/*.mjs bindings/web/src/kernels.wgsl _site/runtime/
-          cp bindings/web/dist/kiri_runtime.wasm _site/runtime/kiri_runtime.wasm
+          package=bindings/web/dist/package
+          cp "$package"/src/*.mjs "$package/src/kernels.wgsl" "$package/dist/kiri_runtime.wasm" _site/runtime/
           ls -la _site _site/runtime
 
       - name: Setup Pages

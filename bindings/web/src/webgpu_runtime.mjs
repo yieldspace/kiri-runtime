@@ -15,6 +15,15 @@ export const KIRI_U_MODE = Object.freeze({
   LINEAR: 2,
 });
 
+// 16 queries by 16 keys. A 128-wide tile uses 32 vec4 columns for Q,
+// transposed K (one padding row) and V, plus two 16x16 score arrays.
+const WIDE_ATTENTION_BYTES = (16 + 17 + 16) * 32 * 16 + 2 * 256 * 4;
+
+export function useCachedTile(limits, queries, keys, d, dv) {
+  return queries >= 16 && keys >= 128 && d === dv &&
+    (d === 64 || (d === 128 && limits.maxComputeWorkgroupStorageSize >= WIDE_ATTENTION_BYTES));
+}
+
 // Keep at most one readback page and one set of TypedArray buffers.
 // The two independent budgets avoid retaining a large one-off transfer.
 const MAX_IDLE_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -73,6 +82,7 @@ const PIPELINE_NAMES = Object.freeze([
   "e8_build_lut",
   "e8_linear_lut",
   "e8_linear_lut_tiled",
+  "e8_vectors",
   "fwht_block",
   "fwht_e8_linear",
   "lrq_u_add",
@@ -103,13 +113,21 @@ function gemvPlan(kernel, nr) {
 // 8, 16, 32 or 64 along K. Short reductions can cover more columns and
 // skip a barrier. Long reductions on small grids need more groups in flight.
 function matrixPlan(kernel) {
-  const tile = lanes => ({ ...packedPlan(kernel, 4 * (128 / lanes), 4), lanes });
+  const tile = (lanes, wide = false) => ({
+    ...packedPlan(kernel, (wide ? 12 : 4) * (128 / lanes), 4), lanes, wide,
+  });
   const small = tile(8), medium = tile(16), normal = tile(32), large = tile(64);
-  return (M, N, K) => {
+  const wide32 = tile(32, true), wide64 = tile(64, true);
+  return (M, N, K, wide = false) => {
     const outputs = M * N;
     if (N >= 32 && outputs >= 8192) {
       if (N >= 64 && (K <= 64 || (K <= 192 && outputs >= 131072))) return small;
       if (K <= 128 || (K <= 512 && outputs >= 131072)) return medium;
+    }
+    // Three adjacent column groups share each activation load. Keep
+    // narrow tiles on small grids so enough groups can run in parallel.
+    if (wide && K >= 768 && N >= 384 && outputs >= (M < 32 ? 262144 : 65536)) {
+      return kernel === "e8_gemm" && K >= 1024 ? wide64 : wide32;
     }
     if (kernel === "e8_gemm" && (K >= 1024 || (K > 256 && outputs < 16384))) return large;
     if (kernel === "dense_gemm" && K >= 512 && outputs < 16384) return large;
@@ -138,22 +156,22 @@ function unalignedPlans(tailMode) {
 
 const E8_TAIL = unalignedPlans(0);
 const DENSE_TAIL = unalignedPlans(1);
-const W4_TAIL = unalignedPlans(4);
-const W8_TAIL = unalignedPlans(8);
-const W4_GENERIC = packedPlan("w4_linear", 1, 4);
-const W8_GENERIC = packedPlan("w8_linear", 1, 4);
-const W4_GEMV = gemvPlan("w4_gemv", 4);
-const W8_GEMV = gemvPlan("w8_gemv", 4);
-const W4_GEMV_WIDE = gemvPlan("w4_gemv_wide", 16);
-const W8_GEMV_WIDE = gemvPlan("w8_gemv_wide", 16);
-const W4_ROW = packedPlan("w4_row", 1, 1);
-const W8_ROW = packedPlan("w8_row", 1, 1);
-const W4_ROW_PACKED = { ...W4_ROW, nr: 4 };
-const W8_ROW_PACKED = { ...W8_ROW, nr: 4 };
-const W4_SHORT_K = shortPlan("w4_short_k");
-const W8_SHORT_K = shortPlan("w8_short_k");
-const W4_GEMM = matrixPlan("w4_gemm");
-const W8_GEMM = matrixPlan("w8_gemm");
+
+function quantPlans(bits) {
+  const prefix = `w${bits}_`;
+  const row = packedPlan(prefix + "row", 1, 1);
+  return {
+    row, rows: { ...row, nr: 4 },
+    tail: unalignedPlans(bits),
+    generic: packedPlan(prefix + "linear", 1, 4),
+    gemv: gemvPlan(prefix + "gemv", 4),
+    wide: gemvPlan(prefix + "gemv_wide", 16),
+    short: shortPlan(prefix + "short_k"),
+    gemm: matrixPlan(prefix + "gemm"),
+  };
+}
+
+const W4 = quantPlans(4), W8 = quantPlans(8);
 const LRQ_GENERIC = packedPlan("lrq_u_add", 64, 1);
 const DENSE_SINGLE = packedPlan("dense_single", 64, 1);
 const DENSE_ROW = packedPlan("dense_row", 1, 1);
@@ -166,14 +184,15 @@ const E8_GEMM = matrixPlan("e8_gemm");
 const E8_GEMM_PAIR = { ...packedPlan("e8_gemm", 8, 4), lanes: 64, e8Pair: true };
 const E8_GENERIC = packedPlan("e8_linear", 1, 4);
 const E8_LUT = packedPlan("e8_linear_lut", 1, 4);
+const E8_VECTORS = packedPlan("e8_vectors", 64, 32);
 const E8_TILED = packedPlan("e8_linear_lut_tiled", 64, 32);
 const E8_FWHT = packedPlan("fwht_e8_linear", 1, 1);
 
 // External uniforms may change dtype, group boundaries or packed row
 // stride without supplying these values again to the JS launcher.
 function dynamicQuantPlan(bits, M, N, K) {
-  if (K < 256 && M * N < 8192) return bits === 4 ? W4_GENERIC : W8_GENERIC;
-  return bits === 4 ? W4_TAIL(M) : W8_TAIL(M);
+  const plan = bits === 4 ? W4 : W8;
+  return K < 256 && M * N < 8192 ? plan.generic : plan.tail(M);
 }
 
 // Packed activation rows use 16-byte storage vectors. I8 shares one
@@ -408,18 +427,16 @@ export class KiriWebGPURuntime {
       ? wgslSource.replace(/\/\/ #region full-only[\s\S]*?\/\/ #endregion full-only/g, "")
       : null;
     this._quantModule = null;
+    this._packCodes = wgslSource.includes("// #prepack-e8");
+    this._wideMatrix = wgslSource.includes("MATRIX_WIDE");
+    this._vectorTile = wgslSource.includes("fn e8_vectors");
+    this._batchedRows = wgslSource.includes("FORMAT_BATCHED");
 
     this._bindGroupLayout = this.device.createBindGroupLayout({
       label: "kiri_bgl_shared",
-      entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
-      ],
+      entries: ["uniform", "storage", "read-only-storage", "read-only-storage",
+        "read-only-storage", "read-only-storage", "storage"].map((type, binding) =>
+        ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } })),
     });
 
     this._pipelineLayout = this.device.createPipelineLayout({
@@ -431,6 +448,8 @@ export class KiriWebGPURuntime {
       label: "kiri_bgl_lut_build",
       entries: [
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
       ],
     });
@@ -459,7 +478,6 @@ export class KiriWebGPURuntime {
       size: 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    this.device.queue.writeBuffer(this._dummyBuf, 0, new Uint32Array(1));
   }
 
   _pipeline(name) {
@@ -474,18 +492,18 @@ export class KiriWebGPURuntime {
   // layout. Bits 8..11 specify the projection, bits 12..15 the E8 decoder,
   // bits 16..19 the activation, and bits 20..24 the FWHT, LRQ, in-place
   // multiply, partial tile and mixed projection paths. Bits 25..29 hold
-  // log2(groupSize) for aligned W4/W8 and paired E8 K3. Uniform flags use bits 8..15 for
-  // optional tensors, so only copy the two input dtypes.
+  // log2(groupSize) for aligned W4/W8 and packed E8. Bit 30 batches
+  // independent GEMVs. Uniform bits 8..15 describe optional tensors.
   _linearFormat(flags, {
     horizontal, accumulate, decoder = 0, activation, fromFwht, multiply,
     groupSize = 0, groupBlocks = 0,
   } = {}) {
-    const mode = horizontal?.swiGLU ? 0x400 : horizontal?.accumParts ? 0x300
+    const mode = horizontal?.batched ? 0x40000000 : horizontal?.swiGLU ? 0x400 : horizontal?.accumParts ? 0x300
       : horizontal ? 0x100 : accumulate ? 0x200 : 0;
     const asym = (flags & (1 << 17)) ? 0x800 : 0;
     // The group exponent lets WGSL fold both scale-index divisions into
     // shifts. Leave arbitrary sizes and caller-provided uniforms dynamic.
-    if (decoder === 3) groupSize = 8 * groupBlocks;
+    if (decoder === 3 || decoder === 5 || decoder === 6) groupSize = 8 * groupBlocks;
     const group = groupSize >= 8 && groupSize < 2 ** 31 && !(groupSize & (groupSize - 1))
       ? (31 - Math.clz32(groupSize)) << 25 : 0;
     const act = activation == null ? 0 : activation + 1;
@@ -498,13 +516,17 @@ export class KiriWebGPURuntime {
     // module. Packed E8 lookup paths share the W4/W8 matrix primitives.
     const lookup = !(format & 0x8000) &&
       (kernel === "e8_gemm" || kernel === "e8_gemv" || kernel === "e8_row");
-    if (!this._quantSource || !(lookup || kernel.startsWith("w4_") || kernel.startsWith("w8_"))) return this._module;
-    return this._quantModule ??= this.device.createShaderModule({
-      label: "kiri_webgpu_projections", code: this._quantSource,
-    });
+    if (!(lookup || kernel.startsWith("w4_") || kernel.startsWith("w8_"))) return this._module;
+    if (this._quantSource) {
+      this._quantModule = this.device.createShaderModule({
+        label: "kiri_webgpu_projections", code: this._quantSource,
+      });
+      this._quantSource = null;
+    }
+    return this._quantModule ?? this._module;
   }
 
-  _linearPipeline(plan, format, preRmsEps = null, batch = null) {
+  _linearPipeline(plan, format, preRmsEps = null, batch = null, part = null) {
     if (format == null) {
       if (plan.tailMode == null && !plan.lanes) return this._pipeline(plan.kernel);
       format = 255;
@@ -512,28 +534,25 @@ export class KiriWebGPURuntime {
     // The paired K3 loop indexes two scale groups in each iteration.
     // Keep the other K3 pipelines shared across group sizes.
     if (!plan.e8Pair && ((format >> 12) & 15) === 3) format &= 0x1ffffff;
-    if (plan.partial) format |= 0x800000;
-    let key = plan.keys[format];
-    if (!key) {
-      const decoder = (format >> 12) & 15;
-      const act = (format >> 16) & 15;
-      key = plan.keys[format] =
-        `${plan.kernel}_x${format & 15}_s${(format >> 4) & 15}` +
-        (format & 0x400 ? "_swiglu" : format & 0x100 ? "_horizontal" : "") +
-        (format & 0x200 ? "_accum" : "") +
-        (format & 0x800 ? "_asym" : "") + (decoder ? `_k${decoder & 7}` : "") +
-        (decoder & 8 ? "_procedural" : "") + (act ? `_act${act}` : "") +
-        (format & 0x100000 ? "_fwht" : "") + (format & 0x200000 ? "_lrq" : "") +
-        (format & 0x400000 ? "_multiply" : "") + (plan.partial ? "_partial" : "") +
-        (format & 0x1000000 ? "_mixed" : "") + (format >>> 25 ? "_g" + (1 << (format >>> 25)) : "") +
-        (plan.lanes ? "_lanes" + plan.lanes : "") +
-        (plan.e8Pair ? "_pair" : "") + (plan.rank ? "_rank" + plan.rank : "") +
-        (plan.tailMode == null ? "" : "_mode" + plan.tailMode);
+    // Share one wide W4/W8 pipeline across group sizes and ordinary
+    // or joined outputs. packed_output checks p1 for the layout. Keep
+    // LRQ, residual and SwiGLU epilogues specialized.
+    if (plan.wide && plan.kernel.startsWith("w") && !(format & 0x200600)) {
+      format = (format & 0x1ffffff) | 0x100;
     }
+    if (plan.partial) format |= 0x800000;
+    // The format encodes every input and output specialization. Keep
+    // the complete value in the key, including future format bits.
+    let key = plan.keys[format] ??= `${plan.kernel}_f${format.toString(16)}` +
+      (plan.lanes ? "_lanes" + plan.lanes : "") + (plan.e8Pair ? "_pair" : "") + (plan.wide ? "_wide" : "") +
+      (plan.rank ? "_rank" + plan.rank : "") + (plan.tailMode == null ? "" : "_mode" + plan.tailMode);
     if (preRmsEps != null) key += `_rms${preRmsEps}`;
+    if (part) key += `_out${part.rows}`;
     if (this._pipelines[key]) return this._pipelines[key];
     const constants = { PACKED_FORMAT: format };
+    if (part) constants.OUTPUT_PITCH = part.rows;
     if (plan.lanes) constants.MATRIX_LANES = plan.lanes;
+    if (plan.wide) constants.MATRIX_WIDE = 1;
     if (plan.e8Pair) constants.E8_PAIRED = 1;
     if (plan.rank) constants.SHORT_K = plan.rank;
     if (plan.tailMode != null) constants.TAIL_MODE = plan.tailMode;
@@ -567,7 +586,7 @@ export class KiriWebGPURuntime {
   }
 
   getPipelineNames() {
-    return [...PIPELINE_NAMES];
+    return this._vectorTile ? [...PIPELINE_NAMES] : PIPELINE_NAMES.filter(name => name !== "e8_vectors");
   }
 
   adapterInfo() {
@@ -692,24 +711,37 @@ export class KiriWebGPURuntime {
     if (gz !== 1) throw new RangeError("WebGPU Z is reserved for dispatch tiles");
     [gx, gy, gz] = kernelGrid(gx, gy, this._dispatchLimit);
     if (typeof pipeline === "string") pipeline = this._pipeline(pipeline);
-    const pass = encoder.beginComputePass();
+    const enc = encoder || this.device.createCommandEncoder();
+    const pass = enc.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindGroup);
     pass.dispatchWorkgroups(gx, gy, gz);
     pass.end();
-  }
-
-  _withEncoder(externalEncoder, fn) {
-    if (externalEncoder) return fn(externalEncoder);
-    const enc = this.device.createCommandEncoder();
-    const res = fn(enc);
-    this.device.queue.submit([enc.finish()]);
-    return res;
+    if (!encoder) this.device.queue.submit([enc.finish()]);
   }
 
   ensureE8Lut(kLevel) {
     // Preserve the public byte layout (eight signed bytes per code).
     return this._e8Lut(kLevel, 0);
+  }
+
+  // Decode immutable K5/K6 projections once. Store only the coordinates
+  // present in the model, without allocating a 1M/16M-entry codebook.
+  _prepareE8(source, level, blocks, rows) {
+    if (!this._packCodes || (level !== 5 && level !== 6)) return null;
+    const stride = ceilDiv(blocks * level, 2);
+    const count = blocks * rows;
+    const size = level === 5 ? ceilDiv(count, 4) * 12 : count * 4;
+    const limits = this.device.limits;
+    if (source.byteLength !== rows * stride || !size ||
+        size > limits.maxStorageBufferBindingSize || size > limits.maxBufferSize) return null;
+    const input = this.uploadBuffer(source);
+    try {
+      return this._buildE8(count, level, level, size, input, blocks, stride);
+    } finally {
+      // Queue order guarantees the source survives until the dispatch.
+      input.destroy();
+    }
   }
 
   // Zero uses the full byte LUT or the generic procedural fallback.
@@ -728,29 +760,38 @@ export class KiriWebGPURuntime {
     const key = compact ? -kLevel : kLevel;
     const existing = this._e8Luts.get(key);
     if (existing) return existing;
-    const nCodes = kLevel === 2 ? 256 : (kLevel === 3 ? 4096 : 65536);
+    const nCodes = 1 << (4 * kLevel);
     const byteSize = compact === 4 ? nCodes / 2 : compact === 3 ? nCodes * 4 : nCodes * 8;
-    const lutBuf = this.device.createBuffer({
-      label: `kiri_e8_lut_k${kLevel}${compact ? "_compact" : ""}`,
-      size: byteSize,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
-    });
-    const uBuf = this.createUniformBuffer([nCodes, 0, kLevel, compact, 0, 0, 0, 0]);
-    const bg = this.device.createBindGroup({
-      layout: this._lutBuildBindGroupLayout,
-      entries: [
-        { binding: 0, resource: { buffer: uBuf } },
-        { binding: 7, resource: { buffer: lutBuf } },
-      ],
-    });
-    // Submit immediately so queue FIFO ordering guarantees the LUT is populated
-    // before any subsequent caller encoder reads it, and uBuf can be destroyed safely.
-    const enc = this.device.createCommandEncoder();
-    this._dispatch(enc, "e8_build_lut", bg, ceilDiv(nCodes, 64), 1, 1);
-    this.device.queue.submit([enc.finish()]);
-    uBuf.destroy();
+    const lutBuf = this._buildE8(nCodes, kLevel, compact, byteSize);
     this._e8Luts.set(key, lutBuf);
     return lutBuf;
+  }
+
+  _buildE8(count, level, mode, size, input = this._dummyBuf, blocks = 0, stride = 0) {
+    const output = this.device.createBuffer({
+      label: `kiri_e8_${blocks ? "packed" : "lut"}_k${level}`,
+      size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+    let uBuf;
+    try {
+      uBuf = this.createUniformBuffer([count, blocks, level, mode, stride, 0, 0, 0]);
+      const bg = this.device.createBindGroup({
+        layout: this._lutBuildBindGroupLayout,
+        entries: [
+          { binding: 0, resource: { buffer: uBuf } },
+          { binding: 2, resource: { buffer: input } },
+          { binding: 3, resource: { buffer: this._dummyBuf } },
+          { binding: 7, resource: { buffer: output } },
+        ],
+      });
+      this._dispatch(null, "e8_build_lut", bg, ceilDiv(count, 64));
+      return output;
+    } catch (error) {
+      output.destroy();
+      throw error;
+    } finally {
+      uBuf?.destroy();
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -758,27 +799,28 @@ export class KiriWebGPURuntime {
   // -------------------------------------------------------------------------
 
   _quantPlan(bits, M, N, K, groupSize, xDt, swiGLU = false) {
+    const plan = bits === 4 ? W4 : W8;
     const g = groupSize || K;
     const outputs = M * N;
     const packed = packedRows(K, xDt) && (g >= K || !(g % 8));
     if (!swiGLU && (K <= 32 || (!packed && K <= 64 && outputs >= 8192))) {
-      return bits === 4 ? W4_SHORT_K(K, g) : W8_SHORT_K(K, g);
+      return plan.short(K, g);
     }
     // A packed word must not straddle a scale boundary. The final group
     // can be partial as long as the row contains whole eight-value units.
     if (!packed) {
-      if (g < 4) return bits === 4 ? W4_GENERIC : W8_GENERIC;
+      if (g < 4) return plan.generic;
       return dynamicQuantPlan(bits, M, N, K);
     }
-    if (M >= 4 && N >= 16 && outputs >= 8192) return (bits === 4 ? W4_GEMM : W8_GEMM)(M, N, K);
+    if (M >= 4 && N >= 16 && outputs >= 8192) return plan.gemm(M, N, K, this._wideMatrix);
     // For narrow projections share a single pipeline across row counts.
     // w4_row and w8_row use four columns once the grid reaches 2048 outputs.
     if (!swiGLU && N < 2048) {
-      if (outputs < 2048) return bits === 4 ? W4_ROW : W8_ROW;
-      if (N % 4 === 0) return bits === 4 ? W4_ROW_PACKED : W8_ROW_PACKED;
+      if (outputs < 2048) return plan.row;
+      if (N % 4 === 0) return plan.rows;
     }
-    if (N >= 16384) return bits === 4 ? W4_GEMV_WIDE(N) : W8_GEMV_WIDE(N);
-    return bits === 4 ? W4_GEMV(N) : W8_GEMV(N);
+    if (N >= 16384) return plan.wide(N);
+    return plan.gemv(N);
   }
 
   _fusePreRms(plan, M, N, K) {
@@ -797,22 +839,33 @@ export class KiriWebGPURuntime {
     // The shared 32x64 kernel trades K parallelism for decoding each
     // weight only once per 32 rows. Use it when there are enough tiles.
     const threshold = packed ? 512 * 1024 : 128 * 1024;
-    if (M >= 32 && N >= 64 && M * N >= threshold * (K >= 2048 ? 2 : 1)) return E8_TILED;
+    if (M >= 32 && N >= 64 && M * N >= threshold * (K >= 2048 ? 2 : 1)) {
+      return packed && this._vectorTile ? E8_VECTORS : E8_TILED;
+    }
     if (packed) {
       if (M * N <= 256) return E8_ROW;
       if (M >= 4 && N >= 8) {
         // Pair only compact codebooks. Full byte lookups and procedural
         // decoders use more registers and favor the single-step loop.
         const pair = (decoder === 3 || decoder === 4) && K % (2 * 64 * 8) === 0;
-        return pair && (K >= 2048 || M <= 8 || M * N >= 32768)
-          ? E8_GEMM_PAIR : E8_GEMM(M, N, K);
+        const plan = E8_GEMM(M, N, K, this._wideMatrix && decoder < 8);
+        return !plan.wide && pair && (K >= 2048 || M <= 8 || M * N >= 32768)
+          ? E8_GEMM_PAIR : plan;
       }
       return M * N < 2048 ? E8_ROW : E8_GEMV(N);
     }
     return M * N >= 8192 ? E8_TAIL(M) : E8_LUT;
   }
 
-  w4LinearGpu({
+  w4LinearGpu(options) {
+    return this._quantLinearGpu(4, options);
+  }
+
+  w8LinearGpu(options) {
+    return this._quantLinearGpu(8, options);
+  }
+
+  _quantLinearGpu(bits, {
     M, N, K,
     xBuf, qwBuf, scalesBuf, zerosBuf = null, biasBuf = null,
     outBuf = null, uniformBuf = null, encoder = null,
@@ -822,90 +875,23 @@ export class KiriWebGPURuntime {
     [TEMPORARY_BUFFERS]: allocate = null,
   }) {
     const hasZeros = zerosBuf != null && !symmetric;
-    const hasBias = biasBuf != null;
-    const sym = symmetric || !hasZeros;
     const flags =
       (xDtype & 0xf) |
       ((sDtype & 0xf) << 4) |
       ((zDtype & 0xf) << 8) |
       ((bDtype & 0xf) << 12) |
-      (hasBias ? 1 << 16 : 0) |
+      (biasBuf != null ? 1 << 16 : 0) |
       (hasZeros ? 1 << 17 : 0);
-    const kPacked = (K + 1) >> 1;
-    const uBuf = uniformBuf || this._uniform([M, N, K, groupSize, sym ? 1 : 0, flags, kPacked, 0], allocate);
+    const kPacked = bits === 4 ? (K + 1) >> 1 : 0;
+    const uBuf = uniformBuf || this._uniform([M, N, K, groupSize, hasZeros ? 0 : 1, flags, kPacked, 0], allocate);
     const yBuf = outBuf || this.createStorageBuffer(M * N * 4);
     const bg = this._makeBindGroup(
       uBuf, xBuf, qwBuf, scalesBuf, zerosBuf, biasBuf, yBuf,
       (uniformBuf || allocate) && outBuf && this._bindings,
     );
-    const plan = uniformBuf ? dynamicQuantPlan(4, M, N, K) : this._quantPlan(4, M, N, K, groupSize, xDtype);
+    const plan = uniformBuf ? dynamicQuantPlan(bits, M, N, K) : this._quantPlan(bits, M, N, K, groupSize, xDtype);
     const pipeline = this._linearPipeline(plan, uniformBuf ? null : this._linearFormat(flags, { groupSize }));
-    this._withEncoder(encoder, (enc) => this._dispatch(enc, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr)));
-    if (!uniformBuf && !encoder) uBuf.destroy();
-    return { outBuf: yBuf, uniformBuf: uBuf };
-  }
-
-  w8LinearGpu({
-    M, N, K,
-    xBuf, qwBuf, scalesBuf, zerosBuf = null, biasBuf = null,
-    outBuf = null, uniformBuf = null, encoder = null,
-    groupSize = 0, symmetric = true,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32,
-    zDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
-    [TEMPORARY_BUFFERS]: allocate = null,
-  }) {
-    const hasZeros = zerosBuf != null && !symmetric;
-    const hasBias = biasBuf != null;
-    const sym = symmetric || !hasZeros;
-    const flags =
-      (xDtype & 0xf) |
-      ((sDtype & 0xf) << 4) |
-      ((zDtype & 0xf) << 8) |
-      ((bDtype & 0xf) << 12) |
-      (hasBias ? 1 << 16 : 0) |
-      (hasZeros ? 1 << 17 : 0);
-    const uBuf = uniformBuf || this._uniform([M, N, K, groupSize, sym ? 1 : 0, flags, 0, 0], allocate);
-    const yBuf = outBuf || this.createStorageBuffer(M * N * 4);
-    const bg = this._makeBindGroup(
-      uBuf, xBuf, qwBuf, scalesBuf, zerosBuf, biasBuf, yBuf,
-      (uniformBuf || allocate) && outBuf && this._bindings,
-    );
-    const plan = uniformBuf ? dynamicQuantPlan(8, M, N, K) : this._quantPlan(8, M, N, K, groupSize, xDtype);
-    const pipeline = this._linearPipeline(plan, uniformBuf ? null : this._linearFormat(flags, { groupSize }));
-    this._withEncoder(encoder, (enc) => this._dispatch(enc, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr)));
-    if (!uniformBuf && !encoder) uBuf.destroy();
-    return { outBuf: yBuf, uniformBuf: uBuf };
-  }
-
-  e8LinearGpu({
-    M, N, K,
-    xBuf, codesBuf, scalesBuf, biasBuf = null,
-    outBuf = null, uniformBuf = null, encoder = null,
-    kLevel = 4, groupBlocks = 0, useLut = undefined,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
-    [TEMPORARY_BUFFERS]: allocate = null,
-  }) {
-    const B = (K + 7) >> 3;
-    const rowBytes = (B * 4 * kLevel + 7) >> 3;
-    const hasBias = biasBuf != null;
-    const flags =
-      (xDtype & 0xf) |
-      ((sDtype & 0xf) << 4) |
-      ((bDtype & 0xf) << 12) |
-      (hasBias ? 1 << 16 : 0);
-    const uBuf = uniformBuf || this._uniform([M, N, K, kLevel, groupBlocks, flags, rowBytes, 0], allocate);
-    const yBuf = outBuf || this.createStorageBuffer(M * N * 4);
-    // A caller-provided uniform can change the E8 level between dispatches.
-    const useGpuLut = !uniformBuf && (kLevel === 2 || kLevel === 3 || kLevel === 4) && (useLut !== false);
-    const decoder = uniformBuf ? 0 : this._e8Decoder(kLevel, K, xDtype, useGpuLut);
-    const lutBuf = useGpuLut ? this._e8Lut(kLevel, decoder) : null;
-    const plan = this._e8Plan(M, N, K, decoder || useGpuLut, xDtype);
-    const bg = this._makeBindGroup(
-      uBuf, xBuf, codesBuf, scalesBuf, lutBuf, biasBuf, yBuf,
-      (uniformBuf || allocate) && outBuf && this._bindings,
-    );
-    const pipeline = this._linearPipeline(plan, uniformBuf ? null : this._linearFormat(flags, { decoder, groupBlocks }));
-    this._withEncoder(encoder, (enc) => this._dispatch(enc, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr)));
+    this._dispatch(encoder, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr));
     if (!uniformBuf && !encoder) uBuf.destroy();
     return { outBuf: yBuf, uniformBuf: uBuf };
   }
@@ -953,71 +939,78 @@ export class KiriWebGPURuntime {
       (uniformBuf || allocate) && outBuf && this._bindings,
       allocate ? yBuf : uBuf,
     );
-    this._withEncoder(encoder, (enc) => this._dispatch(enc, pipeline, bg, gx, M, 1));
+    this._dispatch(encoder, pipeline, bg, gx, M, 1);
     if (!uniformBuf && !encoder) uBuf.destroy();
     return { outBuf: yBuf, uniformBuf: uBuf };
   }
 
-  fwhtE8LinearGpu({
+  e8LinearGpu(options) {
+    return this._e8LinearGpu(false, options);
+  }
+
+  fwhtE8LinearGpu(options) {
+    return this._e8LinearGpu(true, options);
+  }
+
+  _e8LinearGpu(rotate, {
     M, N, K,
     xBuf, signsBuf, codesBuf, scalesBuf, biasBuf = null,
     outBuf = null, uniformBuf = null, encoder = null,
-    kLevel = 4, groupBlocks = 0, blockSize = 128,
+    kLevel = 4, groupBlocks = 0, blockSize = 128, useLut,
     xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
     [TEMPORARY_BUFFERS]: allocate = null,
   }) {
-    // Raw uniforms also supply the block size. Cover the smallest tile
-    // and let the shader discard unused groups for larger blocks.
-    const groups = uniformBuf ? ceilDiv(K, 256) : this._fwhtGroups(K, blockSize);
     const bytes = M * K * 4;
-    const limit = Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize);
-    const split = bytes <= limit && (N >= 16 || K > 4096);
-    if (!split && K > 4096) throw new RangeError("FWHT workspace exceeds WebGPU device limits");
-    const B = (K + 7) >> 3;
-    const rowBytes = (B * 4 * kLevel + 7) >> 3;
-    const hasBias = biasBuf != null;
-    const flags =
-      (xDtype & 0xf) |
-      ((sDtype & 0xf) << 4) |
-      ((bDtype & 0xf) << 12) |
-      (hasBias ? 1 << 16 : 0);
-    const uBuf = uniformBuf || this._uniform([M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes], allocate);
-    const yBuf = outBuf || this.createStorageBuffer(M * N * 4);
-    if (split) {
-      // Rotate each row once. Both commands are consecutive on one
-      // encoder, so queue order permits reusing a single workspace.
-      // Keep smaller allocations alive for unsubmitted external encoders.
-      let tmp = this._fwhtTemps.at(-1);
-      if (!tmp || tmp.size < bytes) {
-        tmp = this.createStorageBuffer(Math.min(limit, 2 ** Math.ceil(Math.log2(bytes))), GPUBufferUsage.STORAGE);
-        this._fwhtTemps.push(tmp);
-      }
-      const rotate = this._fwhtPipeline(uniformBuf ? 0 : blockSize, uniformBuf ? 255 : xDtype, true);
-      const pre = this._makeBindGroup(
-        uBuf, xBuf, signsBuf, null, null, null, tmp,
-        (uniformBuf || allocate) && this._fwhtBindings,
-      );
-      const useLut = !uniformBuf && kLevel >= 2 && kLevel <= 4;
-      const decoder = uniformBuf ? 0 : this._e8Decoder(kLevel, K, KIRI_DT.F32, useLut);
-      const lut = useLut ? this._e8Lut(kLevel, decoder) : null;
-      const plan = this._e8Plan(M, N, K, decoder || useLut, KIRI_DT.F32);
-      const format = this._linearFormat(uniformBuf ? 255 : flags & ~15, { decoder, fromFwht: true, groupBlocks });
-      const linear = this._linearPipeline(plan, format);
-      const post = this._makeBindGroup(
-        uBuf, tmp, codesBuf, scalesBuf, lut, biasBuf, yBuf,
-        (uniformBuf || allocate) && outBuf && this._bindings,
-      );
-      this._withEncoder(encoder, (enc) => {
-        this._dispatch(enc, rotate, pre, groups, M);
-        this._dispatch(enc, linear, post, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr));
-      });
-    } else {
-      const bg = this._makeBindGroup(
-        uBuf, xBuf, signsBuf, codesBuf, scalesBuf, biasBuf, yBuf,
-        (uniformBuf || allocate) && outBuf && this._bindings,
-      );
-      this._withEncoder(encoder, (enc) => this._dispatch(enc, "fwht_e8_linear", bg, N, M, 1));
+    let groups, limit, split;
+    if (rotate) {
+      // External uniforms also supply the block size. Cover the smallest
+      // tile and let the shader discard unused groups for larger blocks.
+      groups = uniformBuf ? ceilDiv(K, 256) : this._fwhtGroups(K, blockSize);
+      limit = Math.min(this.device.limits.maxStorageBufferBindingSize, this.device.limits.maxBufferSize);
+      split = bytes <= limit && (N >= 16 || K > 4096);
+      if (!split && K > 4096) throw new RangeError("FWHT workspace exceeds WebGPU device limits");
     }
+    const rowBytes = ceilDiv(ceilDiv(K, 8) * kLevel, 2);
+    const flags = (xDtype & 15) | ((sDtype & 15) << 4) | ((bDtype & 15) << 12) |
+      (biasBuf != null ? 1 << 16 : 0);
+    const uBuf = uniformBuf || this._uniform(rotate
+      ? [M, N, K, kLevel, groupBlocks, blockSize, flags, rowBytes]
+      : [M, N, K, kLevel, groupBlocks, flags, rowBytes, 0], allocate);
+    const yBuf = outBuf || this.createStorageBuffer(M * N * 4);
+    const cache = (uniformBuf || allocate) && outBuf && this._bindings;
+    const enc = encoder || this.device.createCommandEncoder();
+    if (rotate && !split) {
+      const bg = this._makeBindGroup(uBuf, xBuf, signsBuf, codesBuf, scalesBuf, biasBuf, yBuf, cache);
+      this._dispatch(enc, "fwht_e8_linear", bg, N, M);
+    } else {
+      if (split) {
+        // Rotate once per row. Queue order lets consecutive passes reuse
+        // scratch. Keep older allocations alive for unsubmitted encoders.
+        let tmp = this._fwhtTemps.at(-1);
+        if (!tmp || tmp.size < bytes) {
+          tmp = this.createStorageBuffer(Math.min(limit, 2 ** Math.ceil(Math.log2(bytes))), GPUBufferUsage.STORAGE);
+          this._fwhtTemps.push(tmp);
+        }
+        const pre = this._fwhtPipeline(uniformBuf ? 0 : blockSize, uniformBuf ? 255 : xDtype, true);
+        const bg = this._makeBindGroup(uBuf, xBuf, signsBuf, null, null, null, tmp,
+          (uniformBuf || allocate) && this._fwhtBindings);
+        this._dispatch(enc, pre, bg, groups, M);
+        xBuf = tmp;
+        xDtype = KIRI_DT.F32;
+      }
+      // A caller-provided uniform can change the E8 level between dispatches.
+      const lookup = !uniformBuf && (rotate || useLut !== false) &&
+        (kLevel === 2 || kLevel === 3 || kLevel === 4);
+      const decoder = uniformBuf ? 0 : this._e8Decoder(kLevel, K, xDtype, lookup);
+      const lut = lookup ? this._e8Lut(kLevel, decoder) : null;
+      const plan = this._e8Plan(M, N, K, decoder || lookup, xDtype);
+      const format = uniformBuf && !rotate ? null : this._linearFormat(
+        uniformBuf ? 255 : (flags & ~15) | (xDtype & 15), { decoder, fromFwht: rotate, groupBlocks });
+      const pipeline = this._linearPipeline(plan, format);
+      const bg = this._makeBindGroup(uBuf, xBuf, codesBuf, scalesBuf, lut, biasBuf, yBuf, cache);
+      this._dispatch(enc, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr));
+    }
+    if (!encoder) this.device.queue.submit([enc.finish()]);
     if (!uniformBuf && !encoder) uBuf.destroy();
     return { outBuf: yBuf, uniformBuf: uBuf };
   }
@@ -1063,8 +1056,6 @@ export class KiriWebGPURuntime {
     [TEMPORARY_BUFFERS]: allocate = null,
   }) {
     const hasZeros = uZerosBuf != null && !uSymmetric;
-    const hasBias = biasBuf != null;
-    const sym = uSymmetric || !hasZeros;
     const uRowBytes = uMode === KIRI_U_MODE.W4 ? (R + 1) >> 1 : R;
     const flags =
       (hDtype & 0xf) |
@@ -1072,16 +1063,16 @@ export class KiriWebGPURuntime {
       ((uSDtype & 0xf) << 8) |
       ((uZDtype & 0xf) << 12) |
       ((bDtype & 0xf) << 16) |
-      (hasBias ? 1 << 20 : 0) |
+      (biasBuf != null ? 1 << 20 : 0) |
       (hasZeros ? 1 << 21 : 0);
-    const uBuf = uniformBuf || this._uniform([M, N, R, uMode, uGroupSize, sym ? 1 : 0, flags, uRowBytes], allocate);
+    const uBuf = uniformBuf || this._uniform([M, N, R, uMode, uGroupSize, hasZeros ? 0 : 1, flags, uRowBytes], allocate);
     const bg = this._makeBindGroup(
       uBuf, hBuf, uWeightBuf, uScalesBuf, uZerosBuf, biasBuf, yBuf,
       (uniformBuf || allocate) && this._bindings,
     );
     const plan = uniformBuf ? LRQ_GENERIC : this._lrqPlan(uMode, M, N, R, uGroupSize, hDtype, uWDtype);
     const pipeline = this._linearPipeline(plan, uniformBuf ? null : this._lrqFormat(uMode, flags, uGroupSize));
-    this._withEncoder(encoder, (enc) => this._dispatch(enc, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr)));
+    this._dispatch(encoder, pipeline, bg, ceilDiv(N, plan.nr), ceilDiv(M, plan.mr));
     if (!uniformBuf && !encoder) uBuf.destroy();
     return { outBuf: yBuf, uniformBuf: uBuf };
   }
@@ -1151,65 +1142,49 @@ export class KiriWebGPURuntime {
     }
   }
 
-  async w4Linear({
-    M, N, K, x, qweightPacked, scales, zeros = null, bias = null,
-    groupSize = 0, symmetric = true,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32,
-    zDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
+  async w4Linear(options) {
+    return this._quantLinear(4, options);
+  }
+
+  async w8Linear(options) {
+    return this._quantLinear(8, options);
+  }
+
+  _quantLinear(bits, {
+    M, N, K, x, qweightPacked, qweight, scales, zeros, bias,
+    groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
   }) {
-    return this._withBuffers("w4Linear", (upload, output, encoder, allocate) => {
-      const xBuf = upload(x);
-      const qwBuf = upload(qweightPacked);
-      const sBuf = upload(scales);
-      const zBuf = zeros != null ? upload(zeros) : null;
-      const bBuf = bias != null ? upload(bias) : null;
+    return this._withBuffers(bits === 4 ? "w4Linear" : "w8Linear", (upload, output, encoder, allocate) => {
       const outBuf = output(M * N * 4);
-      this.w4LinearGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        outBuf, M, N, K, xBuf, qwBuf, scalesBuf: sBuf, zerosBuf: zBuf, biasBuf: bBuf,
+      this._quantLinearGpu(bits, {
+        encoder, [TEMPORARY_BUFFERS]: allocate, outBuf, M, N, K,
+        xBuf: upload(x), qwBuf: upload(bits === 4 ? qweightPacked : qweight), scalesBuf: upload(scales),
+        zerosBuf: zeros != null ? upload(zeros) : null, biasBuf: bias != null ? upload(bias) : null,
         groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
       });
       return this._readFloat32(outBuf, M * N, encoder);
     });
   }
 
-  async w8Linear({
-    M, N, K, x, qweight, scales, zeros = null, bias = null,
-    groupSize = 0, symmetric = true,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32,
-    zDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
-  }) {
-    return this._withBuffers("w8Linear", (upload, output, encoder, allocate) => {
-      const xBuf = upload(x);
-      const qwBuf = upload(qweight);
-      const sBuf = upload(scales);
-      const zBuf = zeros != null ? upload(zeros) : null;
-      const bBuf = bias != null ? upload(bias) : null;
-      const outBuf = output(M * N * 4);
-      this.w8LinearGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        outBuf, M, N, K, xBuf, qwBuf, scalesBuf: sBuf, zerosBuf: zBuf, biasBuf: bBuf,
-        groupSize, symmetric, xDtype, sDtype, zDtype, bDtype,
-      });
-      return this._readFloat32(outBuf, M * N, encoder);
-    });
+  async e8Linear(options) {
+    return this._e8Linear(false, options);
   }
 
-  async e8Linear({
-    M, N, K, x, codes, scales, bias = null,
-    kLevel = 4, groupBlocks = 0, useLut = undefined,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
+  async fwhtE8Linear(options) {
+    return this._e8Linear(true, options);
+  }
+
+  _e8Linear(rotate, {
+    M, N, K, x, signs, codes, scales, bias,
+    kLevel, groupBlocks, blockSize, useLut, xDtype, sDtype, bDtype,
   }) {
-    return this._withBuffers("e8Linear", (upload, output, encoder, allocate) => {
-      const xBuf = upload(x);
-      const cBuf = upload(codes);
-      const sBuf = upload(scales);
-      const bBuf = bias != null ? upload(bias) : null;
+    return this._withBuffers(rotate ? "fwhtE8Linear" : "e8Linear", (upload, output, encoder, allocate) => {
       const outBuf = output(M * N * 4);
-      this.e8LinearGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        outBuf, M, N, K, xBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: bBuf,
-        kLevel, groupBlocks, useLut, xDtype, sDtype, bDtype,
+      this._e8LinearGpu(rotate, {
+        encoder, [TEMPORARY_BUFFERS]: allocate, outBuf, M, N, K,
+        xBuf: upload(x), signsBuf: rotate ? upload(signs) : null,
+        codesBuf: upload(codes), scalesBuf: upload(scales), biasBuf: bias != null ? upload(bias) : null,
+        kLevel, groupBlocks, blockSize, useLut, xDtype, sDtype, bDtype,
       });
       return this._readFloat32(outBuf, M * N, encoder);
     });
@@ -1269,83 +1244,36 @@ export class KiriWebGPURuntime {
     }
   }
 
-  async fwhtE8Linear({
-    M, N, K, x, signs, codes, scales, bias = null,
-    kLevel = 4, groupBlocks = 0, blockSize = 128,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
-  }) {
-    return this._withBuffers("fwhtE8Linear", (upload, output, encoder, allocate) => {
-      const xBuf = upload(x);
-      const sgBuf = upload(signs);
-      const cBuf = upload(codes);
-      const sBuf = upload(scales);
-      const bBuf = bias != null ? upload(bias) : null;
-      const outBuf = output(M * N * 4);
-      this.fwhtE8LinearGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        outBuf, M, N, K, xBuf, signsBuf: sgBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: bBuf,
-        kLevel, groupBlocks, blockSize, xDtype, sDtype, bDtype,
-      });
-      return this._readFloat32(outBuf, M * N, encoder);
-    });
+  async lrqUAdd(options) {
+    return this._lrq(false, options);
   }
 
-  async lrqUAdd({
-    M, N, R, h, uWeight, uScales = null, uZeros = null, bias = null, y,
-    uMode = KIRI_U_MODE.W8, uGroupSize = 0, uSymmetric = true,
-    hDtype = KIRI_DT.F32, uWDtype = KIRI_DT.F32,
-    uSDtype = KIRI_DT.F32, uZDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
-  }) {
-    return this._withBuffers("lrqUAdd", (upload, output, encoder, allocate) => {
-      const hBuf = upload(h);
-      const uwBuf = upload(uWeight);
-      const usBuf = uScales != null ? upload(uScales) : null;
-      const uzBuf = uZeros != null ? upload(uZeros) : null;
-      const bBuf = bias != null ? upload(bias) : null;
-      const yBuf = upload(y, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
-      this.lrqUAddGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        M, N, R, hBuf, uWeightBuf: uwBuf, uScalesBuf: usBuf, uZerosBuf: uzBuf, biasBuf: bBuf, yBuf,
-        uMode, uGroupSize, uSymmetric, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
-      });
-      return this._readFloat32(yBuf, M * N, encoder);
-    });
+  async e8LrqLinear(options) {
+    return this._lrq(true, options);
   }
 
-  async e8LrqLinear({
-    M, N, K, R, x, h, codes, scales, bias = null,
-    uWeight, uScales = null, uZeros = null,
-    kLevel = 4, groupBlocks = 0,
-    uMode = KIRI_U_MODE.W8, uGroupSize = 0, uSymmetric = true,
-    xDtype = KIRI_DT.F32, sDtype = KIRI_DT.F32,
-    hDtype = KIRI_DT.F32, uWDtype = KIRI_DT.F32,
-    uSDtype = KIRI_DT.F32, uZDtype = KIRI_DT.F32, bDtype = KIRI_DT.F32,
+  _lrq(project, {
+    M, N, K, R, x, h, codes, scales, bias, y,
+    uWeight, uScales, uZeros, kLevel, groupBlocks, uMode, uGroupSize, uSymmetric,
+    xDtype, sDtype, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
   }) {
-    return this._withBuffers("e8LrqLinear", (upload, output, encoder, allocate) => {
-      const xBuf = upload(x);
-      const hBuf = upload(h);
-      const cBuf = upload(codes);
-      const sBuf = upload(scales);
-      const uwBuf = upload(uWeight);
-      const usBuf = uScales != null ? upload(uScales) : null;
-      const uzBuf = uZeros != null ? upload(uZeros) : null;
-      const bBuf = bias != null ? upload(bias) : null;
-      const yBuf = output(M * N * 4);
-
-      // Encode E8 + LRQ-U(+bias) into a single command submission
-      this.e8LinearGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        M, N, K, xBuf, codesBuf: cBuf, scalesBuf: sBuf, biasBuf: null,
-        outBuf: yBuf,
-        kLevel, groupBlocks, xDtype, sDtype, bDtype,
-      });
+    return this._withBuffers(project ? "e8LrqLinear" : "lrqUAdd", (upload, output, encoder, allocate) => {
+      const yBuf = project ? output(M * N * 4)
+        : upload(y, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST);
+      // Encode the optional base projection and the update together.
+      if (project) {
+        this.e8LinearGpu({
+          encoder, [TEMPORARY_BUFFERS]: allocate, outBuf: yBuf, M, N, K,
+          xBuf: upload(x), codesBuf: upload(codes), scalesBuf: upload(scales),
+          kLevel, groupBlocks, xDtype, sDtype, bDtype,
+        });
+      }
       this.lrqUAddGpu({
-        encoder, [TEMPORARY_BUFFERS]: allocate,
-        M, N, R, hBuf, uWeightBuf: uwBuf, uScalesBuf: usBuf, uZerosBuf: uzBuf, biasBuf: bBuf,
-        yBuf,
+        encoder, [TEMPORARY_BUFFERS]: allocate, M, N, R, yBuf,
+        hBuf: upload(h), uWeightBuf: upload(uWeight), uScalesBuf: uScales != null ? upload(uScales) : null,
+        uZerosBuf: uZeros != null ? upload(uZeros) : null, biasBuf: bias != null ? upload(bias) : null,
         uMode, uGroupSize, uSymmetric, hDtype, uWDtype, uSDtype, uZDtype, bDtype,
       });
-
       return this._readFloat32(yBuf, M * N, encoder);
     });
   }
@@ -1364,6 +1292,8 @@ export class KiriWebGPURuntime {
     this._e8Luts.clear();
     for (const buf of this._fwhtTemps) buf.destroy();
     this._fwhtTemps.length = 0;
+    this._module = this._quantModule = this._quantSource = null;
+    this._pipelines = Object.create(null);
     this._bindings = null;
     this._fwhtBindings = null;
     for (const batch of this._typedBuffers.values()) {
@@ -1387,14 +1317,6 @@ export class KiriWebGPURuntime {
 }
 
 async function resolveWgslSource(options = {}) {
-  if (typeof options === "string" || (typeof URL !== "undefined" && options instanceof URL)) {
-    const url = new URL(options, import.meta.url);
-    const resp = await fetch(url);
-    if (!resp.ok) {
-      throw new Error(`Failed to fetch WGSL shader from ${url}: HTTP ${resp.status}`);
-    }
-    return await resp.text();
-  }
   if (typeof options.wgslSource === "string") {
     return options.wgslSource;
   }
@@ -1413,17 +1335,21 @@ export async function loadKiriWebGPU(options = {}) {
     typeof options === "string" || (typeof URL !== "undefined" && options instanceof URL)
       ? { wgslUrl: options }
       : options || {};
-  const adapter = opts.adapter || (!opts.device && await globalThis.navigator?.gpu?.requestAdapter({
+  const request = opts.adapter || (!opts.device && globalThis.navigator?.gpu?.requestAdapter({
     powerPreference: opts.powerPreference,
   }));
+  if (!request && !opts.device) throw new Error("WebGPU adapter unavailable");
+  const [adapter, wgslSource] = await Promise.all([request, resolveWgslSource(opts)]);
   if (!adapter && !opts.device) throw new Error("WebGPU adapter unavailable");
-  const wgslSource = await resolveWgslSource(opts);
   // Larger workgroups reduce the number of attention passes. Request
   // the wider limit only when supported, leaving supplied devices alone.
   const limits = opts.device ? null : adapter.limits;
   const requiredLimits = limits?.maxComputeInvocationsPerWorkgroup >= 512 && limits.maxComputeWorkgroupSizeX >= 512
     ? { maxComputeInvocationsPerWorkgroup: 512, maxComputeWorkgroupSizeX: 512 }
     : {};
+  if (limits?.maxComputeWorkgroupStorageSize >= WIDE_ATTENTION_BYTES) {
+    requiredLimits.maxComputeWorkgroupStorageSize = WIDE_ATTENTION_BYTES;
+  }
   if (limits?.maxBufferSize > 268435456) {
     requiredLimits.maxBufferSize = Math.min(limits.maxBufferSize, 2147483648);
   }

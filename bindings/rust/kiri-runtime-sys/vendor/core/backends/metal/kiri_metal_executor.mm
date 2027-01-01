@@ -154,6 +154,7 @@ struct RopeParams {
     int64_t rope_offset;
     uint32_t is_bthd, interleaved, has_dyn_pos;
     uint32_t x_dt, pos_dt, y_dt;
+    float attention_factor;
 };
 
 struct KvUpdateParams {
@@ -1290,6 +1291,7 @@ private:
                 p.interleaved = op.flag1 ? 1u : 0u;
                 p.has_dyn_pos = (op.flag2 && op.num_inputs >= 2) ? 1u : 0u;
                 p.x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
+                p.attention_factor = static_cast<float>(tab.scaling.attention);
                 p.pos_dt = p.has_dyn_pos ? static_cast<uint32_t>(op.in_dtypes[1]) : 0u;
                 p.y_dt = static_cast<uint32_t>(op.out_dtype);
 
@@ -1352,6 +1354,7 @@ private:
                     dispatch_1d(enc, ctx.pso_kv_update, p.outer * p.count * p.inner, 256);
                 }
 
+                layout.position = (same_shape ? layout.position : 0) + t_new;
                 slot.cur_len = min_val(max_len, previous + t_new);
                 if (slot.cur_len == max_len) layout.start = (pos + count) % max_len;
                 layout.pending_readback = !layout.materialize;

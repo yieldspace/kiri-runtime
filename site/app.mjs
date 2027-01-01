@@ -10,22 +10,21 @@ import {
 
 const DEFAULT_MODEL_URL = "https://huggingface.co/yieldspace/qwen3-0.6b-kiri/resolve/main";
 
-// Dynamically resolve runtime ES Module & WASM paths for both:
-//   - Deployed GitHub Pages (`./runtime/index.mjs`, `./runtime/kiri_runtime.wasm`)
-//   - Local repo dev server (`../bindings/web/src/index.mjs`, `../bindings/web/dist/kiri_runtime.wasm`)
-let _runtimePromise = null;
-async function loadRuntimeModule() {
-  if (_runtimePromise) return _runtimePromise;
-  _runtimePromise = (async () => {
-    try {
-      const mod = await import("./runtime/index.mjs");
-      return { mod, wasmUrl: new URL("./runtime/kiri_runtime.wasm", import.meta.url).href };
-    } catch (_) {
-      const mod = await import("../bindings/web/src/index.mjs");
-      return { mod, wasmUrl: new URL("../bindings/web/dist/kiri_runtime.wasm", import.meta.url).href };
-    }
-  })();
-  return _runtimePromise;
+// The browser shares ES modules by URL. Load only the requested session
+// and let it import the WebGPU backend when needed.
+async function loadRuntimeModule(entry) {
+  try {
+    const mod = entry === "bundle"
+      ? await import("./runtime/bundle_session.mjs")
+      : await import("./runtime/graph_session.mjs");
+    return { mod, wasmUrl: new URL("./runtime/kiri_runtime.wasm", import.meta.url).href };
+  } catch {
+    // The local development server serves the source checkout directly.
+    const mod = entry === "bundle"
+      ? await import("../bindings/web/src/bundle_session.mjs")
+      : await import("../bindings/web/src/graph_session.mjs");
+    return { mod, wasmUrl: new URL("../bindings/web/dist/kiri_runtime.wasm", import.meta.url).href };
+  }
 }
 
 // DOM References
@@ -275,7 +274,7 @@ async function loadModel(source) {
   try {
     const data = await readModel(source);
     const tokenizer = ByteLevelBPETokenizer.fromJSON(data.tokenizer);
-    const { mod, wasmUrl } = await loadRuntimeModule();
+    const { mod, wasmUrl } = await loadRuntimeModule("bundle");
     setProgress(`Initializing ${requested.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
     destroyOtherBundle("qwen");
     const t0 = performance.now();
@@ -599,7 +598,7 @@ async function runBrowserSelfTest() {
   selfTestLog.hidden = false;
   selfTestLog.textContent = "Loading KIRI Runtime ES module…\n";
   try {
-    const { mod, wasmUrl } = await loadRuntimeModule();
+    const { mod, wasmUrl } = await loadRuntimeModule("graph");
     const { KiriWebSession } = mod;
 
     const M = 4, K = 64, N = 64;
@@ -866,7 +865,7 @@ async function loadLayaModel(source) {
   try {
     const data = await readLayaModel(source);
     const tokenizer = ByteLevelBPETokenizer.fromJSON(data.tokenizer);
-    const { mod, wasmUrl } = await loadRuntimeModule();
+    const { mod, wasmUrl } = await loadRuntimeModule("bundle");
     setLayaProgress(`Initializing ${requested.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
     destroyOtherBundle("laya");
     const graphForWeb = normalizeLayaGraphForWeb(data.graph, requested);

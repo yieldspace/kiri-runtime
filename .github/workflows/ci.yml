@@ -198,28 +198,12 @@ jobs:
             exit 1
           fi
 
-      - name: Compare shipped and rebuilt WASM in the existing Chromium WebGPU suite
-        working-directory: bindings/web
-        run: |
-          sudo apt-get update && sudo apt-get install -y clang-19 lld-19
-          PATH=/usr/lib/llvm-19/bin:$PATH python3 scripts/build_wasm.py -o dist/ci.wasm
-          npm install --no-save --package-lock=false playwright
-          npx playwright install --with-deps chromium
-          python3 -m http.server 8080 --bind 127.0.0.1 &
-          node --input-type=module -e '
-            import { chromium } from "playwright";
-            const browser = await chromium.launch({args:["--enable-unsafe-webgpu","--use-angle=swiftshader","--enable-unsafe-swiftshader"]});
-            const page = await browser.newPage();
-            page.on("console", msg => console.log(msg.text()));
-            await page.goto("http://127.0.0.1:8080/tests/browser_test.html?compare");
-            await page.waitForFunction(() => window.__KIRI_BROWSER_RESULT, null, {timeout: 1500000});
-            if (!await page.evaluate(() => window.__KIRI_BROWSER_RESULT.ok)) process.exitCode = 1;
-            await browser.close();'
-
       - name: Verify npm pack tarball & ESM exports
         run: |
           cd bindings/web
-          TGZ=$(npm pack --silent)
+          npm ci --ignore-scripts
+          npm run build:package
+          TGZ=$(npm pack ./dist/package --silent)
           rm -rf /tmp/test_npm_pkg
           mkdir -p /tmp/test_npm_pkg
           tar -xzf "${TGZ}" -C /tmp/test_npm_pkg --strip-components=1
@@ -236,6 +220,25 @@ jobs:
             if (typeof bundle.KiriBundleSession !== "function") throw new Error("Missing KiriBundleSession on ./bundle");
             console.log("NPM ESM exports verified:", Object.keys(root).join(", "));
           '
+
+      - name: Compare shipped and rebuilt WASM in Chromium using the npm tarball
+        working-directory: bindings/web
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang-19 lld-19
+          cp -r tests /tmp/test_npm_pkg/
+          PATH=/usr/lib/llvm-19/bin:$PATH python3 scripts/build_wasm.py -o /tmp/test_npm_pkg/dist/ci.wasm
+          npm install --ignore-scripts --no-save --package-lock=false playwright
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory /tmp/test_npm_pkg &
+          node --input-type=module -e '
+            import { chromium } from "playwright";
+            const browser = await chromium.launch({args:["--enable-unsafe-webgpu","--use-angle=swiftshader","--enable-unsafe-swiftshader"]});
+            const page = await browser.newPage();
+            page.on("console", msg => console.log(msg.text()));
+            await page.goto("http://127.0.0.1:8080/tests/browser_test.html?compare");
+            await page.waitForFunction(() => window.__KIRI_BROWSER_RESULT, null, {timeout: 1500000});
+            if (!await page.evaluate(() => window.__KIRI_BROWSER_RESULT.ok)) process.exitCode = 1;
+            await browser.close();'
 
   examples:
     name: Cross-Language Examples (Python, C11, Rust)

@@ -5175,6 +5175,29 @@ static void e8_k2_gemv_rows4(
     out[n0 + 3] = tot3;
 }
 
+// Quantized GEMM uses four output columns per tile. On SIMD128 keep
+// the input rows and the strided output stores in a bounded cache window.
+template <typename F>
+KIRI_INLINE void for_each_quant_tile(int M, int N, F tile) {
+    const int cols = 1 + (N - 1) / 4;
+#if KIRI_WASM_SIMD128
+    // Keep the final band large enough to amortize another weight decode.
+    constexpr int rows = 256;
+    const int bands = kiri_max(1, M / rows);
+    for (int t = 0; t < cols * bands; ++t) {
+        const int band = t / cols;
+        const int m = band * rows;
+        const int n = t % cols * 4;
+        tile(static_cast<size_t>(m), band + 1 == bands ? M - m : rows, n, kiri_min(4, N - n));
+    }
+#else
+    get_pool().parallel_for(cols, 8, [&](int begin, int end) {
+        for (int t = begin; t < end; ++t)
+            tile(0, M, t * 4, kiri_min(4, N - t * 4));
+    });
+#endif
+}
+
 static void dispatch_e8_k2(
     int M, int N, int K, int B, int row_bytes, int g_blk, int n_g,
     const uint8_t* codes, const float* sc, const float* bias,
@@ -5192,13 +5215,9 @@ static void dispatch_e8_k2(
             e8_k2_gemv_row1(n, K, B, row_bytes, g_blk, n_g, codes, sc, bias, lut_f32, x_f32, out_f32);
         }
     } else {
-        int n_tiles = (N + 3) / 4;
-        pool.parallel_for(n_tiles, 8, [&](int t0, int t1) {
-            for (int ti = t0; ti < t1; ++ti) {
-                int n0 = ti * 4;
-                int nb = kiri_min(4, N - n0);
-                e8_gemm_tile_n4<2>(M, n0, nb, K, B, row_bytes, g_blk, n_g, codes, sc, bias, lut_f32, x_f32, out_f32, N);
-            }
+        for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+            e8_gemm_tile_n4<2>(rows, n0, nb, K, B, row_bytes, g_blk, n_g, codes, sc, bias,
+                               lut_f32, x_f32 + start * K, out_f32 + start * N, N);
         });
     }
 }
@@ -5235,13 +5254,9 @@ static void dispatch_e8(
             e8_gemv_row1<K_LVL>(n, K, B, row_bytes, g_blk, n_g, codes, sc, bias, lut, x_f32, out_f32);
         }
     } else {
-        int n_tiles = (N + 3) / 4;
-        pool.parallel_for(n_tiles, 8, [&](int t0, int t1) {
-            for (int ti = t0; ti < t1; ++ti) {
-                int n0 = ti * 4;
-                int nb = kiri_min(4, N - n0);
-                e8_gemm_tile_n4<K_LVL>(M, n0, nb, K, B, row_bytes, g_blk, n_g, codes, sc, bias, lut, x_f32, out_f32, N);
-            }
+        for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+            e8_gemm_tile_n4<K_LVL>(rows, n0, nb, K, B, row_bytes, g_blk, n_g, codes, sc, bias,
+                                   lut, x_f32 + start * K, out_f32 + start * N, N);
         });
     }
 }
@@ -6036,26 +6051,17 @@ static int kiri_cpu_w4_linear_impl(
         });
 #endif
     } else {
-        int n_tiles = (N + 3) / 4;
         if (sym) {
-            pool.parallel_for(n_tiles, 8, [&](int t0, int t1) {
-                for (int ti = t0; ti < t1; ++ti) {
-                    int n0 = ti * 4;
-                    int nb = kiri_min(4, N - n0);
-                    w4_gemm_tile_n4<true>(M, n0, nb, K, K_packed, g, n_g,
-                                          qweight_packed, sc_f32, nullptr, b_f32,
-                                          x_f32_ptr, nullptr, out_f32, N);
-                }
+            for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+                w4_gemm_tile_n4<true>(rows, n0, nb, K, K_packed, g, n_g,
+                    qweight_packed, sc_f32, nullptr, b_f32,
+                    x_f32_ptr + start * K, nullptr, out_f32 + start * N, N);
             });
         } else {
-            pool.parallel_for(n_tiles, 8, [&](int t0, int t1) {
-                for (int ti = t0; ti < t1; ++ti) {
-                    int n0 = ti * 4;
-                    int nb = kiri_min(4, N - n0);
-                    w4_gemm_tile_n4<false>(M, n0, nb, K, K_packed, g, n_g,
-                                           qweight_packed, sc_f32, zp_f32, b_f32,
-                                           x_f32_ptr, x_gsum, out_f32, N);
-                }
+            for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+                w4_gemm_tile_n4<false>(rows, n0, nb, K, K_packed, g, n_g,
+                    qweight_packed, sc_f32, zp_f32, b_f32,
+                    x_f32_ptr + start * K, x_gsum + start * n_g, out_f32 + start * N, N);
             });
         }
     }
@@ -6353,26 +6359,17 @@ static int kiri_cpu_w8_linear_impl(
         });
 #endif
     } else {
-        int n_tiles = (N + 3) / 4;
         if (sym) {
-            pool.parallel_for(n_tiles, 8, [&](int t0, int t1) {
-                for (int ti = t0; ti < t1; ++ti) {
-                    int n0 = ti * 4;
-                    int nb = kiri_min(4, N - n0);
-                    w8_gemm_tile_n4<true>(M, n0, nb, K, g, n_g,
-                                          qweight, sc_f32, nullptr, b_f32,
-                                          x_f32_ptr, nullptr, out_f32, N);
-                }
+            for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+                w8_gemm_tile_n4<true>(rows, n0, nb, K, g, n_g,
+                    qweight, sc_f32, nullptr, b_f32,
+                    x_f32_ptr + start * K, nullptr, out_f32 + start * N, N);
             });
         } else {
-            pool.parallel_for(n_tiles, 8, [&](int t0, int t1) {
-                for (int ti = t0; ti < t1; ++ti) {
-                    int n0 = ti * 4;
-                    int nb = kiri_min(4, N - n0);
-                    w8_gemm_tile_n4<false>(M, n0, nb, K, g, n_g,
-                                           qweight, sc_f32, zp_f32, b_f32,
-                                           x_f32_ptr, x_gsum, out_f32, N);
-                }
+            for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+                w8_gemm_tile_n4<false>(rows, n0, nb, K, g, n_g,
+                    qweight, sc_f32, zp_f32, b_f32,
+                    x_f32_ptr + start * K, x_gsum + start * n_g, out_f32 + start * N, N);
             });
         }
     }

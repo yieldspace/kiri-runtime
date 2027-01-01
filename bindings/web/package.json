@@ -53,21 +53,17 @@
   "files": [
     "LICENSE",
     "README.md",
-    "src/index.mjs",
-    "src/index.d.ts",
-    "src/graph_session.mjs",
-    "src/graph_session.d.ts",
-    "src/bundle_session.mjs",
-    "src/bundle_session.d.ts",
-    "src/wasm_runtime.mjs",
-    "src/wasm_runtime.d.ts",
-    "src/webgpu_runtime.mjs",
-    "src/webgpu_runtime.d.ts",
-    "src/web_runtime.mjs",
+    "src/*.mjs",
+    "src/*.d.ts",
     "src/kernels.wgsl",
     "dist/kiri_runtime.wasm"
   ],
   "scripts": {
-    "build:wasm": "python3 scripts/build_wasm.py"
+    "build:wasm": "python3 scripts/build_wasm.py",
+    "build:package": "node scripts/build_package.mjs"
+  },
+  "devDependencies": {
+    "acorn": "8.19.2",
+    "terser": "5.51.4"
   }
 }

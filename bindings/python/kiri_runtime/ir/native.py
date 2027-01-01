@@ -18,6 +18,7 @@ KIRI_OK = 0
 _BACKEND_NAME_TO_ID = {"auto": 0, "cpu": 1, "cuda": 2, "metal": 3, "webgpu": 4}
 _BACKEND_ID_TO_NAME = {v: k for k, v in _BACKEND_NAME_TO_ID.items()}
 _DTYPE_IDS = {"f32": 0, "f16": 1, "bf16": 2, "i8": 3, "u8": 4, "i32": 5, "i64": 6}
+_KV_DTYPES = {**_DTYPE_IDS, "int8": 3, "int4": 7, "i4": 7, "paged": 8}
 _ID_TO_DTYPE = {v: k for k, v in _DTYPE_IDS.items()}
 _ABI_TYPES = {
     "f32": ctypes.c_float, "f16": ctypes.c_uint16, "bf16": ctypes.c_uint16,
@@ -45,6 +46,19 @@ class _KiriTensorInfo(ctypes.Structure):
         ("dtype", ctypes.c_int),
         ("ndim", ctypes.c_int32),
         ("max_shape", ctypes.c_int64 * KIRI_MAX_RANK),
+    ]
+
+
+class _KiriKvCacheStats(ctypes.Structure):
+    _fields_ = [
+        ("capacity_bytes", ctypes.c_uint64),
+        ("live_bytes", ctypes.c_uint64),
+        ("table_bytes", ctypes.c_uint64),
+        ("page_tokens", ctypes.c_uint32),
+        ("capacity_pages", ctypes.c_uint32),
+        ("live_pages", ctypes.c_uint32),
+        ("kv_cache_dtype", ctypes.c_int32),
+        ("position", ctypes.c_int64),
     ]
 
 
@@ -135,6 +149,9 @@ def _load_native_lib(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL
 
     lib.kiri_session_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(_KiriSessionStats)]
     lib.kiri_session_stats.restype = ctypes.c_int
+    if hasattr(lib, "kiri_session_kv_cache_stats"):
+        lib.kiri_session_kv_cache_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(_KiriKvCacheStats)]
+        lib.kiri_session_kv_cache_stats.restype = ctypes.c_int
 
     lib.kiri_session_num_inputs.argtypes = [ctypes.c_void_p]
     lib.kiri_session_num_inputs.restype = ctypes.c_int
@@ -215,11 +232,13 @@ def _build_session_options(
         opts.kv_cache_dtype = -1
     elif isinstance(kv_cache_dtype, str):
         dt_key = kv_cache_dtype.lower()
-        if dt_key not in _DTYPE_IDS:
-            raise ValueError(f"Unsupported kv_cache_dtype={kv_cache_dtype!r}; expected one of {tuple(_DTYPE_IDS)}")
-        opts.kv_cache_dtype = _DTYPE_IDS[dt_key]
+        if dt_key not in _KV_DTYPES:
+            raise ValueError(f"Unsupported kv_cache_dtype={kv_cache_dtype!r}; expected one of {tuple(_KV_DTYPES)}")
+        opts.kv_cache_dtype = _KV_DTYPES[dt_key]
     else:
         opts.kv_cache_dtype = int(kv_cache_dtype)
+    if opts.kv_cache_dtype in (3, 7, 8) and not hasattr(lib, "kiri_session_kv_cache_stats"):
+        raise RuntimeError("Paged KV requires an updated KIRI runtime library")
     return opts
 
 
@@ -483,6 +502,16 @@ class NativeSession:
         bid = int(self._lib.kiri_session_backend(h))
         raw = self._lib.kiri_backend_device_name(bid)
         return raw.decode("utf-8", errors="replace") if raw else "unknown"
+
+    def kv_cache_stats(self) -> Dict[str, int]:
+        """Return committed KV payload and page counts separately from the activation arena."""
+        st = _KiriKvCacheStats()
+        if not hasattr(self._lib, "kiri_session_kv_cache_stats"):
+            raise RuntimeError("KV statistics require a newer native runtime")
+        rc = self._lib.kiri_session_kv_cache_stats(self._require_handle(), ctypes.byref(st))
+        if rc != KIRI_OK:
+            raise RuntimeError(f"kiri_session_kv_cache_stats failed (rc={rc}): {self._last_error()}")
+        return {name: int(getattr(st, name)) for name, _ in st._fields_}
 
     def stats(self) -> Dict[str, Any]:
         h = self._require_handle()

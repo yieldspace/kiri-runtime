@@ -114,6 +114,7 @@ export type {
   ParsedSafetensors,
   KiriWebArenaStats,
   KiriWebStats,
+  KiriKvCacheStats,
   KiriWebGenerateOptions,
   KiriWebSessionOptions,
   KiriWebRunOptions,

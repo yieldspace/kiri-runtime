@@ -254,7 +254,19 @@ struct LicmSlot {
     }
 };
 
+// The same base and dimension can be used with different scaling schedules.
+struct RopeScaling {
+    double factor = 1.0;
+    double low = 0.0, high = 0.0;
+    double attention = 1.0;
+
+    bool operator==(const RopeScaling& o) const {
+        return factor == o.factor && low == o.low && high == o.high && attention == o.attention;
+    }
+};
+
 struct RopeTable {
+    RopeScaling scaling;
     int max_t = 0;
     int half = 0;
     double theta = 0.0;
@@ -284,8 +296,32 @@ struct KvLayout {
     size_t outer = 0;
     size_t inner = 0;
     int64_t start = 0;
+    int64_t position = 0; // Absolute cursor, independent of the ring index.
     bool materialize = false;  // A consumer other than SDPA needs a contiguous tensor.
     mutable bool pending_readback = false;
+};
+
+// A table entry owns all batch/head rows for one token range. Pages are
+// allocated on append and stay in place when the logical ring wraps.
+struct KvPages {
+    static constexpr int tokens = 64;
+    uint8_t** table = nullptr;
+    uint32_t count = 0;
+    uint32_t live = 0;
+    size_t row_bytes = 0;
+    size_t page_bytes = 0;
+    int bits = 0; // 0 preserves the graph dtype
+
+    void trim(uint32_t keep) {
+        while (live > keep) free_aligned64(table[--live]);
+    }
+    void release() {
+        trim(0);
+        free_aligned64(table);
+    }
+    uint8_t* row(size_t head, size_t pos) const {
+        return table[pos / tokens] + (head * tokens + pos % tokens) * row_bytes;
+    }
 };
 
 struct KvCacheSlot {
@@ -301,6 +337,7 @@ struct KvCacheSlot {
     bool owned_by_backend = false;
 
     KvLayout layout;
+    KvPages pages;
 
     void copy_to(uint8_t* dst) const {
         if (cur_len == 0) return;
@@ -317,6 +354,7 @@ struct KvCacheSlot {
 
     KvCacheSlot() = default;
     ~KvCacheSlot() {
+        pages.release();
         if (!owned_by_backend) free_large_aligned(data, mmap_bytes);
     }
     KvCacheSlot(const KvCacheSlot&) = delete;
@@ -325,11 +363,15 @@ struct KvCacheSlot {
         : name(kiri::move_val(o.name)), data(o.data), capacity_bytes(o.capacity_bytes),
           mmap_bytes(o.mmap_bytes),
           dtype(o.dtype), axis(o.axis), max_len(o.max_len), cur_len(o.cur_len),
-          ring(o.ring), owned_by_backend(o.owned_by_backend), layout(o.layout) {
+          ring(o.ring), owned_by_backend(o.owned_by_backend), layout(o.layout), pages(o.pages) {
+        o.pages = {};
         o.data = nullptr; o.capacity_bytes = 0; o.mmap_bytes = 0; o.cur_len = 0; o.owned_by_backend = false;
     }
     KvCacheSlot& operator=(KvCacheSlot&& o) noexcept {
         if (this != &o) {
+            pages.release();
+            pages = o.pages;
+            o.pages = {};
             if (!owned_by_backend) free_large_aligned(data, mmap_bytes);
             name = kiri::move_val(o.name);
             data = o.data; capacity_bytes = o.capacity_bytes; mmap_bytes = o.mmap_bytes;
@@ -454,6 +496,7 @@ struct CompiledOp {
     int rope_table_idx = -1;
     int D_v = 0;
     int sdpa_block_q = 1;
+    int sdpa_workers = 0; // nonzero when reading paged KV
     bool sdpa_default_scale = true;
     bool sdpa_upper_left = false;
     size_t sdpa_head_stride = 0;
