@@ -663,7 +663,7 @@ function planArena(graph, alignBytes, views, retained, groups, candidates) {
     // A projection's rotated input lives only between two consecutive
     // dispatches. Find storage disjoint from its live inputs and outputs,
     // including any space that the arena only needs later in the graph.
-    if (views && op.op === "e8_linear" && (op.weights.fwht_signs || op.weights.signs) && !op.attrs.pre_rotated) {
+    if (views && (op.op === "e8_linear" || op.op === "trellis_linear") && (op.weights.fwht_signs || op.weights.signs) && !op.attrs.pre_rotated) {
       const size = tensors.get(op.inputs[0]).numel * 4;
       const gap = freeBlocks.find(b => b.end - b.start >= size || b.end === arenaBytes);
       rotations.set(op, { offset: gap?.start ?? arenaBytes, size });

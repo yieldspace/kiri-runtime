@@ -694,6 +694,35 @@ def fused_lrq_linear(
     return out if x.ndim == 2 else out.reshape(*orig_shape[:-1], out.shape[-1])
 
 
+def fused_trellis_linear(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    scale_row: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    in_features: int,
+    L: int = 12,
+    k_bits: int = 3,
+    tile_n: int = 256,
+    group_size: int = 64,
+    codebook_mode: str = "ih4",
+    seed: int = 0x5452454C,
+) -> Optional[torch.Tensor]:
+    if not _FUSED_KERNELS_ENABLED:
+        return None
+    backend = _get_available_backend(x.device.type)
+    if backend is None:
+        return None
+    fn = getattr(backend, "trellis_linear", None)
+    if not callable(fn):
+        return None
+    return fn(
+        x, codes, scales, scale_row, bias, in_features,
+        L=L, k_bits=k_bits, tile_n=tile_n, group_size=group_size,
+        codebook_mode=codebook_mode, seed=seed,
+    )
+
+
 __all__ = [
     "set_fused_kernels",
     "fused_kernels_enabled",
@@ -703,6 +732,7 @@ __all__ = [
     "fused_e8_linear",
     "fused_fwht_e8_linear",
     "fused_fwht_e8_lrq_linear",
+    "fused_trellis_linear",
     "fused_fwht_w4_linear",
     "fused_fwht_w8_linear",
     "fused_fwht_block",

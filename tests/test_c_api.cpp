@@ -3112,6 +3112,204 @@ static void test_cpu_algebraic_conv_snake_chunk_and_sme() {
     std::printf("  PASS Test M!\n");
 }
 
+static void test_trellis_v1_golden_cpu_and_metal() {
+    std::printf("[Test N] KIRI-Trellis v1 golden vectors, CPU GEMV/GEMM, and Metal Graph IR parity...\n");
+
+    // 1. Golden vector decode check from kiri/docs/KIRI_TRELLIS_V1_SPEC.md
+    const uint8_t g_codes[20] = {
+        0x02, 0x34, 0xfc, 0x55, 0x68, 0x6b, 0xbb, 0x52,
+        0xa0, 0x2f, 0x60, 0x61, 0xd0, 0x5f, 0x96, 0x26,
+        0x00, 0x00, 0x00, 0x00
+    };
+    const uint8_t g_scales[8] = {239, 255, 176, 255, 235, 255, 255, 250};
+    const uint16_t g_scale_row[4] = {15151, 15927, 15175, 15013};
+    const float g_row0[8] = {-0.821751f, 0.091306f, 0.913057f, 1.278280f, 0.097396f, -0.097396f, -1.753133f, 0.097396f};
+    const float g_row3[8] = {-0.540525f, 1.801751f, -0.360350f, -0.270263f, 0.706719f, 1.236758f, -0.795059f, -0.706719f};
+    std::vector<float> g_dec(4 * 8, 0.0f);
+    int rc = kiri_cpu_trellis_dequant_rows(
+        g_codes, g_scales, KIRI_DTYPE_U8, g_scale_row, KIRI_DTYPE_F16,
+        g_dec.data(), 0, 4, 4, 8, 12, 3, 4, 4, 1, 0x5452454Cu
+    );
+    CHECK(rc == KIRI_OK, "N.1 golden dequant failed");
+    float d0 = max_abs_diff(g_dec.data(), g_row0, 8);
+    float d3 = max_abs_diff(g_dec.data() + 24, g_row3, 8);
+    std::printf("  [N.1] Golden 4x8 decode err: row0=%.3e row3=%.3e\n", d0, d3);
+    CHECK(d0 < 2e-5f && d3 < 2e-5f, "N.1 golden vector mismatch");
+
+    // 2. Non-divisible N=300, K=130, M=1 (GEMV) and M=20 (BLAS-3 GEMM), f16 & uint8_row, ih4 & gauss_inv
+    Rng rng(20270505);
+    const int N = 300, K = 130, L = 12, k_bits = 3, tile_n = 256, gs = 64;
+    const int n_full = N / tile_n, rem = N % tile_n;
+    const int tb_full = ((L - k_bits) + ((tile_n + 1) / 2) * k_bits + 7) / 8;
+    const int tb_last = ((L - k_bits) + ((rem + 1) / 2) * k_bits + 7) / 8;
+    const size_t cbytes = static_cast<size_t>(n_full * tb_full + tb_last) * K + 4;
+    const int ng = (K + gs - 1) / gs;
+    std::vector<uint8_t> codes(cbytes, 0);
+    for (size_t i = 0; i + 4 < cbytes; ++i) codes[i] = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+    std::vector<uint8_t> sc_u8(static_cast<size_t>(N) * ng);
+    for (auto& v : sc_u8) v = static_cast<uint8_t>(1 + (rng.next_u32() % 255));
+    std::vector<uint16_t> sr_f16(N);
+    for (auto& v : sr_f16) v = host_f32_to_f16(rng.uniform(0.05f, 0.35f));
+    std::vector<float> bias(N);
+    for (auto& v : bias) v = rng.uniform(-0.2f, 0.2f);
+
+    for (int cb_mode : {1, 0}) {
+        std::vector<float> w_deq(static_cast<size_t>(N) * K, 0.0f);
+        rc = kiri_cpu_trellis_dequant_rows(
+            codes.data(), sc_u8.data(), KIRI_DTYPE_U8, sr_f16.data(), KIRI_DTYPE_F16,
+            w_deq.data(), 0, N, N, K, L, k_bits, tile_n, gs, cb_mode, 0x5452454Cu
+        );
+        CHECK(rc == KIRI_OK, "N.2 dequant N=300 K=130 failed");
+        for (int M : {1, 20}) {
+            std::vector<float> x(static_cast<size_t>(M) * K), y(static_cast<size_t>(M) * N), ref(static_cast<size_t>(M) * N);
+            for (auto& v : x) v = rng.uniform(-1.0f, 1.0f);
+            rc = kiri_cpu_trellis_linear(
+                M, N, K, x.data(), KIRI_DTYPE_F32, codes.data(),
+                sc_u8.data(), KIRI_DTYPE_U8, sr_f16.data(), KIRI_DTYPE_F16,
+                bias.data(), KIRI_DTYPE_F32, y.data(),
+                L, k_bits, tile_n, gs, cb_mode, 0x5452454Cu
+            );
+            CHECK(rc == KIRI_OK, "N.2 trellis_linear failed");
+            ref_matmul_f32(x.data(), w_deq.data(), bias.data(), ref.data(), M, N, K);
+            float diff = max_abs_diff(y.data(), ref.data(), static_cast<size_t>(M) * N);
+            std::printf("  [N.2] cb=%d M=%2d N=%d K=%d max_diff=%.3e\n", cb_mode, M, N, K, diff);
+            CHECK(diff < 1e-4f, "N.2 trellis_linear parity exceeded 1e-4");
+        }
+    }
+
+    // 3. Full KiriSession Graph IR (with FWHT + uint8_row + bias) on CPU, Metal, and CUDA
+    const uint32_t bmask = kiri_available_backends();
+    for (int M_g : {1, 4, 16}) {
+        const int N_g = 300, K_g = 128;
+        const int n_full_g = N_g / tile_n, rem_g = N_g % tile_n;
+        const int tb_last_g = ((L - k_bits) + ((rem_g + 1) / 2) * k_bits + 7) / 8;
+        const size_t cbytes_g = static_cast<size_t>(n_full_g * tb_full + tb_last_g) * K_g + 4;
+        const int ng_g = K_g / gs;
+        std::vector<uint8_t> codes_g(cbytes_g, 0);
+        for (size_t i = 0; i + 4 < cbytes_g; ++i) codes_g[i] = static_cast<uint8_t>(rng.next_u32() & 0xFFu);
+        std::vector<uint8_t> sc_g(static_cast<size_t>(N_g) * ng_g);
+        for (auto& v : sc_g) v = static_cast<uint8_t>(1 + (rng.next_u32() % 255));
+        std::vector<uint16_t> sr_g(N_g);
+        for (auto& v : sr_g) v = host_f32_to_f16(rng.uniform(0.05f, 0.25f));
+        std::vector<int8_t> signs_g(K_g);
+        for (auto& s : signs_g) s = (rng.next_u32() & 1u) ? 1 : -1;
+        std::vector<float> x_g(static_cast<size_t>(M_g) * K_g);
+        for (auto& v : x_g) v = rng.uniform(-1.0f, 1.0f);
+
+        std::vector<StTensorEntry> entries = {
+            make_st_entry("t.codes", "U8", {static_cast<int64_t>(cbytes_g)}, codes_g),
+            make_st_entry("t.scales", "U8", {N_g, ng_g}, sc_g),
+            make_st_entry("t.scale_row", "F16", {N_g}, sr_g),
+            make_st_entry("t.fwht_signs", "I8", {K_g}, signs_g),
+            make_st_entry("t.bias", "F32", {N_g}, bias),
+        };
+        auto blob = serialize_safetensors(entries);
+        const std::string m_str = std::to_string(M_g);
+        const std::string gjson = std::string(R"({
+          "format": "kiri_graph_ir",
+          "version": 1,
+          "name": "trellis_session_test",
+          "inputs": [0],
+          "outputs": [1],
+          "tensors": [
+            {"id": 0, "name": "x", "dtype": "f32", "shape": [)") + m_str + R"(, 128]},
+            {"id": 1, "name": "y", "dtype": "f32", "shape": [)" + m_str + R"(, 300]}
+          ],
+          "ops": [
+            {
+              "op": "trellis_linear",
+              "inputs": [0],
+              "outputs": [1],
+              "weights": {
+                "codes": "t.codes",
+                "scales": "t.scales",
+                "scale_row": "t.scale_row",
+                "fwht_signs": "t.fwht_signs",
+                "bias": "t.bias"
+              },
+              "attrs": {
+                "L": 12, "V": 2, "k_bits": 3, "tile_n": 256, "group_size": 64,
+                "codebook_mode": "ih4", "trellis_seed": 1414677836,
+                "fwht_block_size": 128, "pre_rotated": false
+              }
+            }
+          ]
+        })";
+
+        KiriSession* s_cpu = v2_load_mem(reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(), blob.data(), blob.size(), 1);
+        CHECK(s_cpu != nullptr, "N.3 CPU trellis session load failed");
+        int64_t xsh[2] = {M_g, K_g};
+        CHECK(v2_set_f32(s_cpu, "x", x_g.data(), xsh, 2) == KIRI_OK, "N.3 CPU set_input");
+        CHECK(kiri_session_run(s_cpu) == KIRI_OK, "N.3 CPU run failed");
+        const float* y_cpu = nullptr;
+        int64_t osh[KIRI_MAX_RANK] = {};
+        int ond = 0;
+        CHECK(v2_get_f32(s_cpu, "y", &y_cpu, osh, &ond) == KIRI_OK, "N.3 CPU get_output");
+
+        std::vector<float> y_direct(static_cast<size_t>(M_g) * N_g);
+        rc = kiri_cpu_fwht_trellis_linear(
+            M_g, N_g, K_g, x_g.data(), KIRI_DTYPE_F32, signs_g.data(), 128,
+            codes_g.data(), sc_g.data(), KIRI_DTYPE_U8, sr_g.data(), KIRI_DTYPE_F16,
+            bias.data(), KIRI_DTYPE_F32, y_direct.data(),
+            12, 3, 256, 64, 1, 0x5452454Cu
+        );
+        CHECK(rc == KIRI_OK, "N.3 fwht_trellis_linear failed");
+        float cdiff = max_abs_diff(y_cpu, y_direct.data(), y_direct.size());
+        std::printf("  [N.3] M=%2d CPU session vs direct max_diff=%.3e\n", M_g, cdiff);
+        CHECK(cdiff < 1e-5f, "N.3 CPU session != direct kernel");
+
+        if (bmask & (1u << KIRI_BACKEND_METAL)) {
+            KiriSessionOptions opts{};
+            opts.struct_size = sizeof(opts);
+            opts.backend = KIRI_BACKEND_METAL;
+            opts.enable_fusion = 1;
+            KiriSession* s_mtl = kiri_session_load_memory(
+                reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
+                blob.data(), blob.size(), 1, &opts
+            );
+            CHECK(s_mtl != nullptr, "N.3 Metal load failed");
+            if (s_mtl) {
+                CHECK(v2_set_f32(s_mtl, "x", x_g.data(), xsh, 2) == KIRI_OK, "N.3 Metal set_input");
+                CHECK(kiri_session_run(s_mtl) == KIRI_OK, "N.3 Metal run failed");
+                const float* y_mtl = nullptr;
+                CHECK(v2_get_f32(s_mtl, "y", &y_mtl, osh, &ond) == KIRI_OK, "N.3 Metal get_output");
+                float mdiff = max_abs_diff(y_cpu, y_mtl, static_cast<size_t>(M_g) * N_g);
+                std::printf("  [N.3] M=%2d Metal vs CPU Graph IR max_diff=%.3e\n", M_g, mdiff);
+                CHECK(mdiff < 1e-4f, "N.3 Metal vs CPU parity exceeded 1e-4");
+                kiri_session_free(s_mtl);
+            }
+        } else if (M_g == 1) {
+            std::printf("  [N.3] Metal unavailable; skipping Metal check\n");
+        }
+
+        if (bmask & (1u << KIRI_BACKEND_CUDA)) {
+            KiriSessionOptions opts{};
+            opts.struct_size = sizeof(opts);
+            opts.backend = KIRI_BACKEND_CUDA;
+            opts.enable_fusion = 1;
+            KiriSession* s_cuda = kiri_session_load_memory(
+                reinterpret_cast<const uint8_t*>(gjson.data()), gjson.size(),
+                blob.data(), blob.size(), 1, &opts
+            );
+            CHECK(s_cuda != nullptr, "N.3 CUDA load failed");
+            if (s_cuda) {
+                CHECK(v2_set_f32(s_cuda, "x", x_g.data(), xsh, 2) == KIRI_OK, "N.3 CUDA set_input");
+                CHECK(kiri_session_run(s_cuda) == KIRI_OK, "N.3 CUDA run failed");
+                const float* y_cuda = nullptr;
+                CHECK(v2_get_f32(s_cuda, "y", &y_cuda, osh, &ond) == KIRI_OK, "N.3 CUDA get_output");
+                float gdiff = max_abs_diff(y_cpu, y_cuda, static_cast<size_t>(M_g) * N_g);
+                std::printf("  [N.3] M=%2d CUDA vs CPU Graph IR max_diff=%.3e\n", M_g, gdiff);
+                CHECK(gdiff < 1e-4f, "N.3 CUDA vs CPU parity exceeded 1e-4");
+                kiri_session_free(s_cuda);
+            }
+        } else if (M_g == 1) {
+            std::printf("  [N.3] CUDA unavailable; skipping CUDA check\n");
+        }
+        kiri_session_free(s_cpu);
+    }
+    std::printf("  PASS Test N!\n");
+}
+
 int main() {
     test_direct_c_abi_kernels();
     test_safetensors_loader();
@@ -3125,6 +3323,7 @@ int main() {
     test_metal_gpu_backend_parity();
     test_cuda_gpu_backend_parity();
     test_cpu_algebraic_conv_snake_chunk_and_sme();
+    test_trellis_v1_golden_cpu_and_metal();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

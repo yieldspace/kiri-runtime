@@ -2136,3 +2136,136 @@ fn gemm_tail(@builtin(workgroup_id) id: vec3<u32>, @builtin(num_workgroups) grid
     unaligned_product(id, grid, tid, TAIL_MODE, true);
 }
 // #endregion full-only
+
+// ============================================================================
+// KIRI-Trellis v1 (Output-Axis Bitshift-Trellis, V=2, zero-LUT inline ih4)
+//   Bindings: buf_a=x, buf_b=codes, buf_c=scales, buf_d=scale_row, buf_e=bias, buf_out=out
+//   Uniforms: P.m=M, P.n=N, P.k=K,
+//             P.p0=L | (k_bits<<8) | (codebook_mode<<16) | (has_scale_row<<17) | (has_bias<<18),
+//             P.p1=tile_n, P.p2=group_size,
+//             P.p3=x_dt | (s_dt<<4) | (sr_dt<<8) | (b_dt<<12), P.p4=trellis_seed
+// ============================================================================
+
+fn trellis_hash32(x: u32, seed: u32) -> u32 {
+    var h = (x ^ (seed * 0x9E3779B9u)) * 0x9E3779B1u + 0x85EBCA6Bu;
+    h = (h ^ (h >> 16u)) * 0x7FEB352Du;
+    h = (h ^ (h >> 15u)) * 0x846CA68Bu;
+    return h ^ (h >> 16u);
+}
+
+fn trellis_decode_ih4(w: u32, seed: u32) -> vec2<f32> {
+    let h = trellis_hash32(w, seed);
+    let s0 = ((h >>  0u) & 0xFu) + ((h >>  4u) & 0xFu) + ((h >>  8u) & 0xFu) + ((h >> 12u) & 0xFu);
+    let s1 = ((h >> 16u) & 0xFu) + ((h >> 20u) & 0xFu) + ((h >> 24u) & 0xFu) + ((h >> 28u) & 0xFu);
+    let sc = 0.10846522890932808;
+    return vec2<f32>((f32(s0) - 30.0) * sc, (f32(s1) - 30.0) * sc);
+}
+
+fn trellis_load_u32_unaligned(byte_pos: u32) -> u32 {
+    let w_idx = byte_pos >> 2u;
+    let shift = (byte_pos & 3u) * 8u;
+    let lo = buf_b[w_idx];
+    if (shift == 0u) {
+        return lo;
+    }
+    let hi = buf_b[w_idx + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+fn trellis_round_f16(v: f32) -> f32 {
+    return unpack2x16float(pack2x16float(vec2<f32>(v, 0.0))).x;
+}
+
+fn trellis_load_scale(row: u32, grp: u32, n_groups: u32, s_dt: u32, sr_dt: u32, has_scale_row: u32) -> f32 {
+    let idx = row * n_groups + grp;
+    if (has_scale_row != 0u) {
+        let rs = scalar_from_word(buf_d[word_idx(row, sr_dt)], row, sr_dt);
+        let q = f32(u8_from_word(buf_c[idx >> 2u], idx));
+        return trellis_round_f16(rs * (q * (1.0 / 255.0)));
+    }
+    return scalar_from_word(buf_c[word_idx(idx, s_dt)], idx, s_dt);
+}
+
+@compute @workgroup_size(128)
+fn trellis_linear(
+    @builtin(workgroup_id) tgid: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32
+) {
+    let M = P.m;
+    let N = P.n;
+    let K = P.k;
+    let tile_p = tgid.x;
+    let m = tgid.y;
+    if (m >= M) { return; }
+
+    let L = P.p0 & 0xFFu;
+    let k_bits = (P.p0 >> 8u) & 0xFFu;
+    let has_scale_row = (P.p0 >> 17u) & 1u;
+    let has_bias = (P.p0 >> 18u) & 1u;
+    let tile_n = P.p1;
+    let group_size = P.p2;
+    let x_dt = P.p3 & 0xFu;
+    let s_dt = (P.p3 >> 4u) & 0xFu;
+    let sr_dt = (P.p3 >> 8u) & 0xFu;
+    let b_dt = (P.p3 >> 12u) & 0xFu;
+    let seed = P.p4;
+
+    let r0 = tile_p * tile_n;
+    if (r0 >= N) { return; }
+    let r1 = min(N, r0 + tile_n);
+    let tile_rows = r1 - r0;
+    let tile_steps = (tile_rows + 1u) >> 1u;
+    let n_full = N / tile_n;
+    let rem = N % tile_n;
+    let state_bits = L - k_bits;
+    let tb_full = (state_bits + ((tile_n + 1u) >> 1u) * k_bits + 7u) >> 3u;
+    let tb_last = select(0u, (state_bits + ((rem + 1u) >> 1u) * k_bits + 7u) >> 3u, rem > 0u);
+    let tb = select(tb_last, tb_full, tile_p < n_full);
+    let tile_base = select(n_full * K * tb_full, tile_p * K * tb_full, tile_p < n_full);
+    let n_groups = (K + group_size - 1u) / group_size;
+    let w_mask = (1u << L) - 1u;
+    let x_row = m * K;
+    let y_row = m * N;
+
+    for (var t = tid; t < tile_steps; t += 128u) {
+        let row0 = r0 + (t << 1u);
+        let row1 = row0 + 1u;
+        let has1 = row1 < r1;
+        let bit_pos = t * k_bits;
+        let byte_off = bit_pos >> 3u;
+        let bit_off = bit_pos & 7u;
+
+        var acc0 = 0.0;
+        var acc1 = 0.0;
+        for (var g = 0u; g < n_groups; g += 1u) {
+            let k0 = g * group_size;
+            let k1 = min(K, k0 + group_size);
+            var gacc0 = 0.0;
+            var gacc1 = 0.0;
+            for (var k = k0; k < k1; k += 1u) {
+                let word = trellis_load_u32_unaligned(tile_base + k * tb + byte_off);
+                let w = (word >> bit_off) & w_mask;
+                let u = trellis_decode_ih4(w, seed);
+                let xk = ld_a_scalar(x_row + k, x_dt);
+                gacc0 = fma(xk, u.x, gacc0);
+                if (has1) {
+                    gacc1 = fma(xk, u.y, gacc1);
+                }
+            }
+            acc0 = fma(gacc0, trellis_load_scale(row0, g, n_groups, s_dt, sr_dt, has_scale_row), acc0);
+            if (has1) {
+                acc1 = fma(gacc1, trellis_load_scale(row1, g, n_groups, s_dt, sr_dt, has_scale_row), acc1);
+            }
+        }
+        if (has_bias != 0u) {
+            acc0 += scalar_from_word(buf_e[word_idx(row0, b_dt)], row0, b_dt);
+            if (has1) {
+                acc1 += scalar_from_word(buf_e[word_idx(row1, b_dt)], row1, b_dt);
+            }
+        }
+        buf_out[y_row + row0] = acc0;
+        if (has1) {
+            buf_out[y_row + row1] = acc1;
+        }
+    }
+}

@@ -31,6 +31,7 @@
 
 #include "kiri_common.hpp"
 #include "kiri_e8_decode.hpp"
+#include "kiri_trellis_decode.hpp"
 #include "kiri_runtime.h"
 
 #if defined(__wasm__) && defined(__wasm_simd128__)
@@ -7382,6 +7383,978 @@ KIRI_EXPORT int kiri_cpu_fwht_e8_linear(
         M, N, K, k_level, group_blocks, fwht_block_size,
         x_dtype, s_dtype, b_dtype
     );
+} KIRI_CATCH_STATUS
+
+// =========================================================================
+// KIRI-Trellis v1 (Output-Axis Bitshift-Trellis) CPU / WASM Kernels
+// =========================================================================
+
+namespace {
+
+inline const float* get_trellis_lut_cached(int L, int codebook_mode, uint32_t seed, std::vector<float>& local_fallback) {
+#if !defined(__wasm__)
+    struct LutEntry {
+        int L = 0;
+        int mode = 0;
+        uint32_t seed = 0;
+        std::vector<float> data;
+    };
+    static std::mutex s_mu;
+    static std::vector<LutEntry> s_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        for (const auto& e : s_cache) {
+            if (e.L == L && e.mode == codebook_mode && e.seed == seed) {
+                return e.data.data();
+            }
+        }
+        if (s_cache.size() < 16) {
+            LutEntry e;
+            e.L = L;
+            e.mode = codebook_mode;
+            e.seed = seed;
+            const size_t count = size_t(1) << L;
+            e.data.resize(count * 2u);
+            for (size_t w = 0; w < count; ++w) {
+                float u0 = 0.0f, u1 = 0.0f;
+                kiri::trellis::decode_codeword(static_cast<uint32_t>(w), codebook_mode, seed, u0, u1);
+                e.data[2u * w + 0u] = u0;
+                e.data[2u * w + 1u] = u1;
+            }
+            s_cache.push_back(std::move(e));
+            return s_cache.back().data.data();
+        }
+    }
+#endif
+    const size_t count = size_t(1) << L;
+    local_fallback.resize(count * 2u);
+    for (size_t w = 0; w < count; ++w) {
+        float u0 = 0.0f, u1 = 0.0f;
+        kiri::trellis::decode_codeword(static_cast<uint32_t>(w), codebook_mode, seed, u0, u1);
+        local_fallback[2u * w + 0u] = u0;
+        local_fallback[2u * w + 1u] = u1;
+    }
+    return local_fallback.data();
+}
+
+inline const int8_t* get_trellis_lut_i8_cached(int L, uint32_t seed, std::vector<int8_t>& local_fallback) {
+#if !defined(__wasm__)
+    struct LutI8Entry {
+        int L = 0;
+        uint32_t seed = 0;
+        std::vector<int8_t> data;
+    };
+    static std::mutex s_mu;
+    static std::vector<LutI8Entry> s_cache;
+    {
+        std::lock_guard<std::mutex> lk(s_mu);
+        for (const auto& e : s_cache) {
+            if (e.L == L && e.seed == seed) {
+                return e.data.data();
+            }
+        }
+        if (s_cache.size() < 16) {
+            LutI8Entry e;
+            e.L = L;
+            e.seed = seed;
+            const size_t count = size_t(1) << L;
+            e.data.resize(count * 2u);
+            for (size_t w = 0; w < count; ++w) {
+                const uint32_t h = kiri::trellis::hash32(static_cast<uint32_t>(w), seed);
+                const int s0 = int((h >>  0) & 0xFu) + int((h >>  4) & 0xFu) +
+                               int((h >>  8) & 0xFu) + int((h >> 12) & 0xFu) - 30;
+                const int s1 = int((h >> 16) & 0xFu) + int((h >> 20) & 0xFu) +
+                               int((h >> 24) & 0xFu) + int((h >> 28) & 0xFu) - 30;
+                e.data[2u * w + 0u] = static_cast<int8_t>(s0);
+                e.data[2u * w + 1u] = static_cast<int8_t>(s1);
+            }
+            s_cache.push_back(std::move(e));
+            return s_cache.back().data.data();
+        }
+    }
+#endif
+    const size_t count = size_t(1) << L;
+    local_fallback.resize(count * 2u);
+    for (size_t w = 0; w < count; ++w) {
+        const uint32_t h = kiri::trellis::hash32(static_cast<uint32_t>(w), seed);
+        const int s0 = int((h >>  0) & 0xFu) + int((h >>  4) & 0xFu) +
+                       int((h >>  8) & 0xFu) + int((h >> 12) & 0xFu) - 30;
+        const int s1 = int((h >> 16) & 0xFu) + int((h >> 20) & 0xFu) +
+                       int((h >> 24) & 0xFu) + int((h >> 28) & 0xFu) - 30;
+        local_fallback[2u * w + 0u] = static_cast<int8_t>(s0);
+        local_fallback[2u * w + 1u] = static_cast<int8_t>(s1);
+    }
+    return local_fallback.data();
+}
+
+// Extract 4 consecutive codewords starting at step t using one safe u64 load.
+inline void trellis_extract4(
+    const uint8_t* ptr, int byte_off, uint32_t bit_off,
+    int k_bits, uint32_t w_mask,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3
+) noexcept {
+    uint64_t word = 0;
+    std::memcpy(&word, ptr + byte_off, sizeof(uint64_t));
+    word >>= bit_off;
+    w0 = static_cast<uint32_t>(word) & w_mask;
+    w1 = static_cast<uint32_t>(word >> k_bits) & w_mask;
+    w2 = static_cast<uint32_t>(word >> (2 * k_bits)) & w_mask;
+    w3 = static_cast<uint32_t>(word >> (3 * k_bits)) & w_mask;
+}
+
+#if KIRI_NEON
+inline void trellis_load8_f32_i8(
+    const int8_t* lut_i8, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    float32x4_t& v0, float32x4_t& v1
+) noexcept {
+    uint16_t p0, p1, p2, p3;
+    std::memcpy(&p0, lut_i8 + 2u * w0, 2);
+    std::memcpy(&p1, lut_i8 + 2u * w1, 2);
+    std::memcpy(&p2, lut_i8 + 2u * w2, 2);
+    std::memcpy(&p3, lut_i8 + 2u * w3, 2);
+    const uint64_t packed = uint64_t(p0) | (uint64_t(p1) << 16) | (uint64_t(p2) << 32) | (uint64_t(p3) << 48);
+    const int8x8_t s8 = vcreate_s8(packed);
+    const int16x8_t s16 = vmovl_s8(s8);
+    v0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
+    v1 = vcvtq_f32_s32(vmovl_high_s16(s16));
+}
+
+inline void trellis_load8_f32(
+    const float* lut_f32, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3,
+    float32x4_t& v0, float32x4_t& v1
+) noexcept {
+    v0 = vcombine_f32(vld1_f32(lut_f32 + 2u * w0), vld1_f32(lut_f32 + 2u * w1));
+    v1 = vcombine_f32(vld1_f32(lut_f32 + 2u * w2), vld1_f32(lut_f32 + 2u * w3));
+}
+#elif KIRI_AVX2
+inline __m256 trellis_load8_avx2_i8(
+    const int8_t* lut_i8, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3
+) noexcept {
+    uint16_t p0, p1, p2, p3;
+    std::memcpy(&p0, lut_i8 + 2u * w0, 2);
+    std::memcpy(&p1, lut_i8 + 2u * w1, 2);
+    std::memcpy(&p2, lut_i8 + 2u * w2, 2);
+    std::memcpy(&p3, lut_i8 + 2u * w3, 2);
+    const uint64_t packed = uint64_t(p0) | (uint64_t(p1) << 16) | (uint64_t(p2) << 32) | (uint64_t(p3) << 48);
+    return _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_cvtsi64_si128(static_cast<long long>(packed))));
+}
+
+inline __m256 trellis_load8_avx2_f32(
+    const float* lut_f32, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3
+) noexcept {
+    const __m128 l01 = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(lut_f32 + 2u * w0)));
+    const __m128 l1  = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(lut_f32 + 2u * w1)));
+    const __m128 l2  = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(lut_f32 + 2u * w2)));
+    const __m128 l3  = _mm_castpd_ps(_mm_load_sd(reinterpret_cast<const double*>(lut_f32 + 2u * w3)));
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_movelh_ps(l01, l1)), _mm_movelh_ps(l2, l3), 1);
+}
+#endif
+
+// Contiguous column-major dequant [K, cur_n] for BLAS-3 CblasNoTrans GEMM.
+// Caller guarantees n0 % tile_n == 0 (or chunk lies inside a single tile).
+static void trellis_dequant_colmajor_tile(
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    float* dst_col, // shape [K, chunk_rows], contiguous along row r
+    int n0, int chunk_rows, int N, int K,
+    int L, int k_bits, int tile_n, int group_size,
+    bool use_ih4, const int8_t* lut_i8, const float* lut_f32
+) {
+    using namespace kiri_cpu;
+    const int n_full = N / tile_n;
+    const int rem = N % tile_n;
+    const int tb_full = kiri::trellis::tile_bytes(tile_n, L, k_bits);
+    const int tb_last = (rem > 0) ? kiri::trellis::tile_bytes(rem, L, k_bits) : 0;
+    const int n_groups = (K + group_size - 1) / group_size;
+    const size_t full_region = static_cast<size_t>(n_full) * static_cast<size_t>(K) * static_cast<size_t>(tb_full);
+    const uint32_t w_mask = (1u << L) - 1u;
+
+    const int p = n0 / tile_n;
+    const int r_tile_base = p * tile_n;
+    const int tb = (p < n_full) ? tb_full : tb_last;
+    const size_t tile_base = (p < n_full)
+        ? static_cast<size_t>(p) * static_cast<size_t>(K) * static_cast<size_t>(tb_full)
+        : full_region;
+    const int t_steps = (chunk_rows + 1) / 2;
+    const int full_quads = chunk_rows / 8; // 4 steps = 8 full rows
+
+    auto do_groups = [&](int g0, int g1) {
+        alignas(64) float g_sc_stack[256];
+        std::vector<float> g_sc_heap;
+        float* g_sc = (chunk_rows <= 256) ? g_sc_stack : (g_sc_heap.resize(static_cast<size_t>(chunk_rows)), g_sc_heap.data());
+        for (int g = g0; g < g1; ++g) {
+            for (int r = 0; r < chunk_rows; ++r) {
+                float s = kiri::trellis::load_scale(scales, s_dtype, scale_row, sr_dtype, n0 + r, g, n_groups);
+                if (use_ih4) s *= kiri::trellis::kIh4Scale;
+                g_sc[r] = s;
+            }
+            const int k0 = g * group_size;
+            const int k1 = kiri_min(K, k0 + group_size);
+            const int base_r_off = n0 - r_tile_base;
+            const int base_t = base_r_off / 2;
+            for (int k = k0; k < k1; ++k) {
+                const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k) * static_cast<size_t>(tb);
+                float* dk = dst_col + static_cast<size_t>(k) * static_cast<size_t>(chunk_rows);
+                int t = 0;
+                for (; t < full_quads * 4; t += 4) {
+                    const uint32_t bit_pos = static_cast<uint32_t>(base_t + t) * static_cast<uint32_t>(k_bits);
+                    const int byte_off = static_cast<int>(bit_pos >> 3);
+                    if (byte_off + 8 > tb) break;
+                    uint32_t w0, w1, w2, w3;
+                    trellis_extract4(ptr, byte_off, bit_pos & 7u, k_bits, w_mask, w0, w1, w2, w3);
+                    const int r = t * 2;
+#if KIRI_NEON
+                    float32x4_t v0, v1;
+                    if (use_ih4) trellis_load8_f32_i8(lut_i8, w0, w1, w2, w3, v0, v1);
+                    else trellis_load8_f32(lut_f32, w0, w1, w2, w3, v0, v1);
+                    vst1q_f32(dk + r, vmulq_f32(v0, vld1q_f32(g_sc + r)));
+                    vst1q_f32(dk + r + 4, vmulq_f32(v1, vld1q_f32(g_sc + r + 4)));
+#elif KIRI_AVX2
+                    __m256 v = use_ih4 ? trellis_load8_avx2_i8(lut_i8, w0, w1, w2, w3)
+                                       : trellis_load8_avx2_f32(lut_f32, w0, w1, w2, w3);
+                    _mm256_storeu_ps(dk + r, _mm256_mul_ps(v, _mm256_loadu_ps(g_sc + r)));
+#else
+                    if (use_ih4) {
+                        dk[r + 0] = g_sc[r + 0] * float(lut_i8[2u * w0 + 0u]);
+                        dk[r + 1] = g_sc[r + 1] * float(lut_i8[2u * w0 + 1u]);
+                        dk[r + 2] = g_sc[r + 2] * float(lut_i8[2u * w1 + 0u]);
+                        dk[r + 3] = g_sc[r + 3] * float(lut_i8[2u * w1 + 1u]);
+                        dk[r + 4] = g_sc[r + 4] * float(lut_i8[2u * w2 + 0u]);
+                        dk[r + 5] = g_sc[r + 5] * float(lut_i8[2u * w2 + 1u]);
+                        dk[r + 6] = g_sc[r + 6] * float(lut_i8[2u * w3 + 0u]);
+                        dk[r + 7] = g_sc[r + 7] * float(lut_i8[2u * w3 + 1u]);
+                    } else {
+                        dk[r + 0] = g_sc[r + 0] * lut_f32[2u * w0 + 0u];
+                        dk[r + 1] = g_sc[r + 1] * lut_f32[2u * w0 + 1u];
+                        dk[r + 2] = g_sc[r + 2] * lut_f32[2u * w1 + 0u];
+                        dk[r + 3] = g_sc[r + 3] * lut_f32[2u * w1 + 1u];
+                        dk[r + 4] = g_sc[r + 4] * lut_f32[2u * w2 + 0u];
+                        dk[r + 5] = g_sc[r + 5] * lut_f32[2u * w2 + 1u];
+                        dk[r + 6] = g_sc[r + 6] * lut_f32[2u * w3 + 0u];
+                        dk[r + 7] = g_sc[r + 7] * lut_f32[2u * w3 + 1u];
+                    }
+#endif
+                }
+                for (; t < t_steps; ++t) {
+                    const uint32_t w = kiri::trellis::extract_window(ptr, base_t + t, k_bits, w_mask);
+                    const int i0 = 2 * t;
+                    const float u0 = use_ih4 ? float(lut_i8[2u * w + 0u]) : lut_f32[2u * w + 0u];
+                    dk[i0] = g_sc[i0] * u0;
+                    if (i0 + 1 < chunk_rows) {
+                        const float u1 = use_ih4 ? float(lut_i8[2u * w + 1u]) : lut_f32[2u * w + 1u];
+                        dk[i0 + 1] = g_sc[i0 + 1] * u1;
+                    }
+                }
+            }
+        }
+    };
+
+#if !defined(__wasm__)
+    if (n_groups >= 2 && static_cast<size_t>(chunk_rows) * static_cast<size_t>(K) >= 32768u) {
+        get_pool().parallel_for(n_groups, 1, do_groups);
+    } else
+#endif
+    {
+        do_groups(0, n_groups);
+    }
+}
+
+} // namespace
+
+KIRI_EXPORT int kiri_cpu_trellis_dequant_rows(
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed
+) KIRI_ABI_TRY {
+    using namespace kiri_cpu;
+    if (!codes || !scales || !dst_f32) return KIRI_ERR_INVALID_ARG;
+    if (!kiri::trellis::is_supported_L(L) || k_bits < 2 || k_bits > 6 || k_bits >= L) return KIRI_ERR_INVALID_ARG;
+    if (N <= 0 || K <= 0 || tile_n <= 0 || group_size <= 0) return KIRI_ERR_INVALID_ARG;
+    if (n_start < 0 || chunk_n <= 0 || n_start + chunk_n > N) return KIRI_ERR_INVALID_ARG;
+    if (codebook_mode != 0 && codebook_mode != 1) return KIRI_ERR_INVALID_ARG;
+    if (s_dtype == KIRI_DTYPE_U8 && !scale_row) return KIRI_ERR_INVALID_ARG;
+
+    const int n_full = N / tile_n;
+    const int rem = N % tile_n;
+    const int tb_full = kiri::trellis::tile_bytes(tile_n, L, k_bits);
+    const int tb_last = (rem > 0) ? kiri::trellis::tile_bytes(rem, L, k_bits) : 0;
+    const int n_groups = (K + group_size - 1) / group_size;
+    const size_t full_region = static_cast<size_t>(n_full) * static_cast<size_t>(K) * static_cast<size_t>(tb_full);
+    const uint32_t w_mask = (1u << L) - 1u;
+    const bool use_ih4 = (codebook_mode == 1);
+
+    std::vector<int8_t> lut_i8_fb;
+    std::vector<float> lut_f32_fb;
+    const int8_t* lut_i8 = use_ih4 ? get_trellis_lut_i8_cached(L, seed, lut_i8_fb) : nullptr;
+    const float* lut_f32 = use_ih4 ? nullptr : get_trellis_lut_cached(L, codebook_mode, seed, lut_f32_fb);
+
+    const int n_end = n_start + chunk_n;
+    const int p_start = n_start / tile_n;
+    const int p_end = (n_end - 1) / tile_n;
+
+    // For large calls, dequantize each tile in contiguous column-major [K, rows] order,
+    // then cache-friendly transpose in 16x16 blocks into row-major dst_f32.
+    auto do_tiles = [&](int t_lo, int t_hi) {
+        alignas(64) float tmp_buf[16 * 16];
+        std::vector<float> eff_sc;
+        for (int idx = t_lo; idx < t_hi; ++idx) {
+            const int p = p_start + idx;
+            const int r0 = p * tile_n;
+            const int r1 = kiri_min(N, r0 + tile_n);
+            const int tile_rows = r1 - r0;
+            const int tb = (p < n_full) ? tb_full : tb_last;
+            const size_t tile_base = (p < n_full)
+                ? static_cast<size_t>(p) * static_cast<size_t>(K) * static_cast<size_t>(tb_full)
+                : full_region;
+
+            const int lo = kiri_max(r0, n_start) - r0;
+            const int hi = kiri_min(r1, n_end) - r0;
+            const int sub_rows = hi - lo;
+            eff_sc.resize(static_cast<size_t>(sub_rows) * static_cast<size_t>(n_groups));
+            for (int r = 0; r < sub_rows; ++r) {
+                float* dr = eff_sc.data() + static_cast<size_t>(r) * static_cast<size_t>(n_groups);
+                for (int g = 0; g < n_groups; ++g) {
+                    float s = kiri::trellis::load_scale(scales, s_dtype, scale_row, sr_dtype, r0 + lo + r, g, n_groups);
+                    if (use_ih4) s *= kiri::trellis::kIh4Scale;
+                    dr[g] = s;
+                }
+            }
+
+            if (lo % 2 == 0 && sub_rows >= 8) {
+                const int base_t = lo / 2;
+                for (int k0 = 0; k0 < K; k0 += 16) {
+                    const int k_cnt = kiri_min(16, K - k0);
+                    for (int rb = 0; rb < sub_rows; rb += 16) {
+                        const int r_cnt = kiri_min(16, sub_rows - rb);
+                        const int r_steps = (r_cnt + 1) / 2;
+                        for (int kk = 0; kk < k_cnt; ++kk) {
+                            const int k = k0 + kk;
+                            const int gi = k / group_size;
+                            const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k) * static_cast<size_t>(tb);
+                            for (int ts = 0; ts < r_steps; ++ts) {
+                                const uint32_t w = kiri::trellis::extract_window(ptr, base_t + (rb / 2) + ts, k_bits, w_mask);
+                                const int rr0 = 2 * ts;
+                                const float u0 = use_ih4 ? float(lut_i8[2u * w + 0u]) : lut_f32[2u * w + 0u];
+                                tmp_buf[kk * 16 + rr0] = eff_sc[static_cast<size_t>(rb + rr0) * static_cast<size_t>(n_groups) + static_cast<size_t>(gi)] * u0;
+                                const int rr1 = rr0 + 1;
+                                if (rr1 < r_cnt) {
+                                    const float u1 = use_ih4 ? float(lut_i8[2u * w + 1u]) : lut_f32[2u * w + 1u];
+                                    tmp_buf[kk * 16 + rr1] = eff_sc[static_cast<size_t>(rb + rr1) * static_cast<size_t>(n_groups) + static_cast<size_t>(gi)] * u1;
+                                }
+                            }
+                        }
+                        for (int rr = 0; rr < r_cnt; ++rr) {
+                            float* dst_row = dst_f32 + static_cast<size_t>((r0 + lo + rb + rr) - n_start) * static_cast<size_t>(K) + static_cast<size_t>(k0);
+                            for (int kk = 0; kk < k_cnt; ++kk) {
+                                dst_row[kk] = tmp_buf[kk * 16 + rr];
+                            }
+                        }
+                    }
+                }
+            } else {
+                const int tile_steps = (tile_rows + 1) / 2;
+                const int step_lo = lo / 2;
+                const int step_hi = kiri_min(tile_steps, (hi + 1) / 2);
+                for (int k = 0; k < K; ++k) {
+                    const int gi = k / group_size;
+                    const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k) * static_cast<size_t>(tb);
+                    for (int t = step_lo; t < step_hi; ++t) {
+                        const uint32_t w = kiri::trellis::extract_window(ptr, t, k_bits, w_mask);
+                        const int i0 = 2 * t;
+                        if (i0 >= lo && i0 < hi) {
+                            const float a0 = eff_sc[static_cast<size_t>(i0 - lo) * static_cast<size_t>(n_groups) + static_cast<size_t>(gi)];
+                            const float u0 = use_ih4 ? float(lut_i8[2u * w + 0u]) : lut_f32[2u * w + 0u];
+                            dst_f32[static_cast<size_t>((r0 + i0) - n_start) * static_cast<size_t>(K) + static_cast<size_t>(k)] = a0 * u0;
+                        }
+                        const int i1 = i0 + 1;
+                        if (i1 >= lo && i1 < hi && i1 < tile_rows) {
+                            const float a1 = eff_sc[static_cast<size_t>(i1 - lo) * static_cast<size_t>(n_groups) + static_cast<size_t>(gi)];
+                            const float u1 = use_ih4 ? float(lut_i8[2u * w + 1u]) : lut_f32[2u * w + 1u];
+                            dst_f32[static_cast<size_t>((r0 + i1) - n_start) * static_cast<size_t>(K) + static_cast<size_t>(k)] = a1 * u1;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const int n_t = p_end - p_start + 1;
+#if !defined(__wasm__)
+    if (n_t >= 2 && static_cast<size_t>(chunk_n) * static_cast<size_t>(K) >= 65536u) {
+        get_pool().parallel_for(n_t, 1, do_tiles);
+    } else
+#endif
+    {
+        do_tiles(0, n_t);
+    }
+    return KIRI_OK;
+} KIRI_CATCH_STATUS
+
+KIRI_EXPORT int kiri_cpu_trellis_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed
+) KIRI_ABI_TRY {
+    using namespace kiri_cpu;
+    if (!x || !codes || !scales || !out) return KIRI_ERR_INVALID_ARG;
+    if (M <= 0 || N <= 0 || K <= 0 || tile_n <= 0 || group_size <= 0) return KIRI_ERR_INVALID_ARG;
+    if (!kiri::trellis::is_supported_L(L) || k_bits < 2 || k_bits > 6 || k_bits >= L) return KIRI_ERR_INVALID_ARG;
+    if (codebook_mode != 0 && codebook_mode != 1) return KIRI_ERR_INVALID_ARG;
+    if (s_dtype == KIRI_DTYPE_U8 && !scale_row) return KIRI_ERR_INVALID_ARG;
+
+    ScratchBuf& sb = active_scratch();
+    const size_t mk = static_cast<size_t>(M) * static_cast<size_t>(K);
+    const float* x_f32 = nullptr;
+    if (x_dtype == DT_F32) {
+        x_f32 = static_cast<const float*>(x);
+    } else {
+        float* xb = ensure_vec(sb.x_f32, mk);
+        if (!xb) return KIRI_ERR_OOM;
+        load_params_f32(x, x_dtype, mk, 0.0f, false, xb, nullptr, KIRI_DT_NONE, 0, nullptr, nullptr, KIRI_DT_NONE, 0, nullptr);
+        x_f32 = xb;
+    }
+
+    const float* b_f32 = nullptr;
+    if (bias != nullptr) {
+        if (b_dtype == DT_F32) {
+            b_f32 = static_cast<const float*>(bias);
+        } else {
+            float* bb = ensure_vec(sb.bias_f32, static_cast<size_t>(N));
+            if (!bb) return KIRI_ERR_OOM;
+            load_params_f32(bias, b_dtype, static_cast<size_t>(N), 0.0f, false, bb, nullptr, KIRI_DT_NONE, 0, nullptr, nullptr, KIRI_DT_NONE, 0, nullptr);
+            b_f32 = bb;
+        }
+    }
+
+    const size_t mn = static_cast<size_t>(M) * static_cast<size_t>(N);
+    float* out_f32 = (x_dtype == DT_F32) ? static_cast<float*>(out) : ensure_vec(sb.out_f32, mn);
+    if (!out_f32) return KIRI_ERR_OOM;
+
+    const bool use_ih4 = (codebook_mode == 1);
+    std::vector<int8_t> lut_i8_fb;
+    std::vector<float> lut_f32_fb;
+    const int8_t* lut_i8 = use_ih4 ? get_trellis_lut_i8_cached(L, seed, lut_i8_fb) : nullptr;
+    const float* lut_f32 = get_trellis_lut_cached(L, codebook_mode, seed, lut_f32_fb);
+
+#if KIRI_HAS_CBLAS && !defined(__wasm__)
+    if (M >= 16) {
+        // Dequantize one tile at a time in contiguous column-major [K, cur_n] layout,
+        // then call CblasNoTrans SGEMM — zero stride-K cache thrashing!
+        const int max_chunk = kiri_min(N, tile_n);
+        float* w_col = ensure_vec(sb.e8_w_chunk, static_cast<size_t>(max_chunk) * static_cast<size_t>(K));
+        if (!w_col) return KIRI_ERR_OOM;
+        for (int n0 = 0; n0 < N; n0 += tile_n) {
+            const int cur_n = kiri_min(tile_n, N - n0);
+            trellis_dequant_colmajor_tile(
+                codes, scales, s_dtype, scale_row, sr_dtype, w_col,
+                n0, cur_n, N, K, L, k_bits, tile_n, group_size,
+                use_ih4, lut_i8, lut_f32
+            );
+            cblas_sgemm(
+                CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                M, cur_n, K,
+                1.0f,
+                x_f32, K,
+                w_col, cur_n,
+                0.0f,
+                out_f32 + n0, N
+            );
+        }
+        if (b_f32 != nullptr) {
+            for (int m = 0; m < M; ++m) {
+                float* row = out_f32 + static_cast<size_t>(m) * static_cast<size_t>(N);
+                for (int n = 0; n < N; ++n) row[n] += b_f32[n];
+            }
+        }
+        if (x_dtype != DT_F32) {
+            store_out_from_f32(out_f32, out, x_dtype, mn);
+        }
+        return KIRI_OK;
+    }
+#endif
+
+    // Sub-tile output-axis GEMV / small-batch path.
+    // For M == 1, use SUB_ROWS_M1 = 32 (8 NEON float32x4_t / 4 AVX2 __m256 registers)
+    // kept 100% resident in registers across the entire group k-loop!
+    const int n_full = N / tile_n;
+    const int rem = N % tile_n;
+    const int tb_full = kiri::trellis::tile_bytes(tile_n, L, k_bits);
+    const int tb_last = (rem > 0) ? kiri::trellis::tile_bytes(rem, L, k_bits) : 0;
+    const int n_groups = (K + group_size - 1) / group_size;
+    const size_t full_region = static_cast<size_t>(n_full) * static_cast<size_t>(K) * static_cast<size_t>(tb_full);
+    const uint32_t w_mask = (1u << L) - 1u;
+    const int n_tiles = n_full + (rem > 0 ? 1 : 0);
+
+    static constexpr int SUB_ROWS_M1 = 32;
+    static constexpr int SUB_ROWS_MN = 64;
+    const int sub_rows_cfg = (M == 1) ? SUB_ROWS_M1 : SUB_ROWS_MN;
+
+    struct SubTile {
+        int p;
+        int r0;      // global start row
+        int sub_off; // offset within tile p (always even)
+        int rows;    // <= sub_rows_cfg
+    };
+    SubTile stack_subs[128];
+    std::vector<SubTile> heap_subs;
+    int max_subs = 0;
+    for (int p = 0; p < n_tiles; ++p) {
+        const int r0 = p * tile_n;
+        const int tr = kiri_min(N, r0 + tile_n) - r0;
+        max_subs += (tr + sub_rows_cfg - 1) / sub_rows_cfg;
+    }
+    SubTile* subs = (max_subs <= 128) ? stack_subs : (heap_subs.resize(static_cast<size_t>(max_subs)), heap_subs.data());
+    int n_subs = 0;
+    for (int p = 0; p < n_tiles; ++p) {
+        const int r0 = p * tile_n;
+        const int tr = kiri_min(N, r0 + tile_n) - r0;
+        for (int off = 0; off < tr; off += sub_rows_cfg) {
+            subs[n_subs++] = SubTile{p, r0 + off, off, kiri_min(sub_rows_cfg, tr - off)};
+        }
+    }
+
+    auto run_subs = [&](int s0, int s1) {
+        alignas(64) float acc_m1[SUB_ROWS_M1];
+        alignas(64) float grp_m1[SUB_ROWS_M1];
+        alignas(64) float g_sc[SUB_ROWS_MN];
+        alignas(64) float acc_mn[15 * SUB_ROWS_MN];
+        alignas(64) float grp_mn[15 * SUB_ROWS_MN];
+
+        for (int si = s0; si < s1; ++si) {
+            const SubTile& st = subs[si];
+            const int p = st.p;
+            const int r0 = st.r0;
+            const int rows = st.rows;
+            const int base_t = st.sub_off / 2;
+            const int steps = (rows + 1) / 2;
+            const int full_quads = rows / 8;
+            const int tb = (p < n_full) ? tb_full : tb_last;
+            const size_t tile_base = (p < n_full)
+                ? static_cast<size_t>(p) * static_cast<size_t>(K) * static_cast<size_t>(tb_full)
+                : full_region;
+
+            if (M == 1) {
+#if KIRI_NEON
+                // Check if all 16 steps (32 rows) fit cleanly within tb for safe u64 loads.
+                const uint32_t last_bp = static_cast<uint32_t>(base_t + 12) * static_cast<uint32_t>(k_bits);
+                const bool fast_32 = (rows == SUB_ROWS_M1) && (static_cast<int>(last_bp >> 3) + 8 <= tb);
+                if (fast_32) {
+                    const uint32_t bp0 = static_cast<uint32_t>(base_t +  0) * static_cast<uint32_t>(k_bits);
+                    const uint32_t bp1 = static_cast<uint32_t>(base_t +  4) * static_cast<uint32_t>(k_bits);
+                    const uint32_t bp2 = static_cast<uint32_t>(base_t +  8) * static_cast<uint32_t>(k_bits);
+                    const uint32_t bp3 = last_bp;
+                    const int bo0 = static_cast<int>(bp0 >> 3), bi0 = static_cast<int>(bp0 & 7u);
+                    const int bo1 = static_cast<int>(bp1 >> 3), bi1 = static_cast<int>(bp1 & 7u);
+                    const int bo2 = static_cast<int>(bp2 >> 3), bi2 = static_cast<int>(bp2 & 7u);
+                    const int bo3 = static_cast<int>(bp3 >> 3), bi3 = static_cast<int>(bp3 & 7u);
+                    const int k_s1 = k_bits, k_s2 = 2 * k_bits, k_s3 = 3 * k_bits;
+
+                    float32x4_t t0 = vdupq_n_f32(0.0f), t1 = vdupq_n_f32(0.0f);
+                    float32x4_t t2 = vdupq_n_f32(0.0f), t3 = vdupq_n_f32(0.0f);
+                    float32x4_t t4 = vdupq_n_f32(0.0f), t5 = vdupq_n_f32(0.0f);
+                    float32x4_t t6 = vdupq_n_f32(0.0f), t7 = vdupq_n_f32(0.0f);
+
+                    for (int g = 0; g < n_groups; ++g) {
+                        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+                        float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+                        float32x4_t a4 = vdupq_n_f32(0.0f), a5 = vdupq_n_f32(0.0f);
+                        float32x4_t a6 = vdupq_n_f32(0.0f), a7 = vdupq_n_f32(0.0f);
+                        const int k0 = g * group_size;
+                        const int k1 = kiri_min(K, k0 + group_size);
+                        const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k0) * static_cast<size_t>(tb);
+                        for (int k = k0; k < k1; ++k, ptr += tb) {
+                            const float32x4_t vxk = vdupq_n_f32(x_f32[k]);
+                            uint64_t wd0, wd1, wd2, wd3;
+                            std::memcpy(&wd0, ptr + bo0, 8); wd0 >>= bi0;
+                            std::memcpy(&wd1, ptr + bo1, 8); wd1 >>= bi1;
+                            std::memcpy(&wd2, ptr + bo2, 8); wd2 >>= bi2;
+                            std::memcpy(&wd3, ptr + bo3, 8); wd3 >>= bi3;
+                            float32x4_t v0, v1;
+                            trellis_load8_f32(lut_f32, uint32_t(wd0) & w_mask, uint32_t(wd0 >> k_s1) & w_mask,
+                                              uint32_t(wd0 >> k_s2) & w_mask, uint32_t(wd0 >> k_s3) & w_mask, v0, v1);
+                            a0 = vfmaq_f32(a0, vxk, v0);
+                            a1 = vfmaq_f32(a1, vxk, v1);
+                            trellis_load8_f32(lut_f32, uint32_t(wd1) & w_mask, uint32_t(wd1 >> k_s1) & w_mask,
+                                              uint32_t(wd1 >> k_s2) & w_mask, uint32_t(wd1 >> k_s3) & w_mask, v0, v1);
+                            a2 = vfmaq_f32(a2, vxk, v0);
+                            a3 = vfmaq_f32(a3, vxk, v1);
+                            trellis_load8_f32(lut_f32, uint32_t(wd2) & w_mask, uint32_t(wd2 >> k_s1) & w_mask,
+                                              uint32_t(wd2 >> k_s2) & w_mask, uint32_t(wd2 >> k_s3) & w_mask, v0, v1);
+                            a4 = vfmaq_f32(a4, vxk, v0);
+                            a5 = vfmaq_f32(a5, vxk, v1);
+                            trellis_load8_f32(lut_f32, uint32_t(wd3) & w_mask, uint32_t(wd3 >> k_s1) & w_mask,
+                                              uint32_t(wd3 >> k_s2) & w_mask, uint32_t(wd3 >> k_s3) & w_mask, v0, v1);
+                            a6 = vfmaq_f32(a6, vxk, v0);
+                            a7 = vfmaq_f32(a7, vxk, v1);
+                        }
+                        // lut_f32 already includes kIh4Scale for ih4!
+                        for (int r = 0; r < SUB_ROWS_M1; ++r) {
+                            g_sc[r] = kiri::trellis::load_scale(scales, s_dtype, scale_row, sr_dtype, r0 + r, g, n_groups);
+                        }
+                        t0 = vfmaq_f32(t0, a0, vld1q_f32(g_sc +  0));
+                        t1 = vfmaq_f32(t1, a1, vld1q_f32(g_sc +  4));
+                        t2 = vfmaq_f32(t2, a2, vld1q_f32(g_sc +  8));
+                        t3 = vfmaq_f32(t3, a3, vld1q_f32(g_sc + 12));
+                        t4 = vfmaq_f32(t4, a4, vld1q_f32(g_sc + 16));
+                        t5 = vfmaq_f32(t5, a5, vld1q_f32(g_sc + 20));
+                        t6 = vfmaq_f32(t6, a6, vld1q_f32(g_sc + 24));
+                        t7 = vfmaq_f32(t7, a7, vld1q_f32(g_sc + 28));
+                    }
+                    float* dst = out_f32 + r0;
+                    if (b_f32 != nullptr) {
+                        const float* bf = b_f32 + r0;
+                        vst1q_f32(dst +  0, vaddq_f32(t0, vld1q_f32(bf +  0)));
+                        vst1q_f32(dst +  4, vaddq_f32(t1, vld1q_f32(bf +  4)));
+                        vst1q_f32(dst +  8, vaddq_f32(t2, vld1q_f32(bf +  8)));
+                        vst1q_f32(dst + 12, vaddq_f32(t3, vld1q_f32(bf + 12)));
+                        vst1q_f32(dst + 16, vaddq_f32(t4, vld1q_f32(bf + 16)));
+                        vst1q_f32(dst + 20, vaddq_f32(t5, vld1q_f32(bf + 20)));
+                        vst1q_f32(dst + 24, vaddq_f32(t6, vld1q_f32(bf + 24)));
+                        vst1q_f32(dst + 28, vaddq_f32(t7, vld1q_f32(bf + 28)));
+                    } else {
+                        vst1q_f32(dst +  0, t0);
+                        vst1q_f32(dst +  4, t1);
+                        vst1q_f32(dst +  8, t2);
+                        vst1q_f32(dst + 12, t3);
+                        vst1q_f32(dst + 16, t4);
+                        vst1q_f32(dst + 20, t5);
+                        vst1q_f32(dst + 24, t6);
+                        vst1q_f32(dst + 28, t7);
+                    }
+                    continue;
+                }
+#elif KIRI_AVX2
+                const uint32_t last_bp = static_cast<uint32_t>(base_t + 12) * static_cast<uint32_t>(k_bits);
+                const bool fast_32 = (rows == SUB_ROWS_M1) && (static_cast<int>(last_bp >> 3) + 8 <= tb);
+                if (fast_32) {
+                    const uint32_t bp0 = static_cast<uint32_t>(base_t +  0) * static_cast<uint32_t>(k_bits);
+                    const uint32_t bp1 = static_cast<uint32_t>(base_t +  4) * static_cast<uint32_t>(k_bits);
+                    const uint32_t bp2 = static_cast<uint32_t>(base_t +  8) * static_cast<uint32_t>(k_bits);
+                    const uint32_t bp3 = last_bp;
+                    const int bo0 = static_cast<int>(bp0 >> 3), bi0 = static_cast<int>(bp0 & 7u);
+                    const int bo1 = static_cast<int>(bp1 >> 3), bi1 = static_cast<int>(bp1 & 7u);
+                    const int bo2 = static_cast<int>(bp2 >> 3), bi2 = static_cast<int>(bp2 & 7u);
+                    const int bo3 = static_cast<int>(bp3 >> 3), bi3 = static_cast<int>(bp3 & 7u);
+                    const int k_s1 = k_bits, k_s2 = 2 * k_bits, k_s3 = 3 * k_bits;
+
+                    __m256 t0 = _mm256_setzero_ps(), t1 = _mm256_setzero_ps();
+                    __m256 t2 = _mm256_setzero_ps(), t3 = _mm256_setzero_ps();
+
+                    for (int g = 0; g < n_groups; ++g) {
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                        const int k0 = g * group_size;
+                        const int k1 = kiri_min(K, k0 + group_size);
+                        const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k0) * static_cast<size_t>(tb);
+                        for (int k = k0; k < k1; ++k, ptr += tb) {
+                            const __m256 vxk = _mm256_set1_ps(x_f32[k]);
+                            uint64_t wd0, wd1, wd2, wd3;
+                            std::memcpy(&wd0, ptr + bo0, 8); wd0 >>= bi0;
+                            std::memcpy(&wd1, ptr + bo1, 8); wd1 >>= bi1;
+                            std::memcpy(&wd2, ptr + bo2, 8); wd2 >>= bi2;
+                            std::memcpy(&wd3, ptr + bo3, 8); wd3 >>= bi3;
+                            if (use_ih4) {
+                                a0 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_i8(lut_i8, uint32_t(wd0)&w_mask, uint32_t(wd0>>k_s1)&w_mask, uint32_t(wd0>>k_s2)&w_mask, uint32_t(wd0>>k_s3)&w_mask), a0);
+                                a1 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_i8(lut_i8, uint32_t(wd1)&w_mask, uint32_t(wd1>>k_s1)&w_mask, uint32_t(wd1>>k_s2)&w_mask, uint32_t(wd1>>k_s3)&w_mask), a1);
+                                a2 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_i8(lut_i8, uint32_t(wd2)&w_mask, uint32_t(wd2>>k_s1)&w_mask, uint32_t(wd2>>k_s2)&w_mask, uint32_t(wd2>>k_s3)&w_mask), a2);
+                                a3 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_i8(lut_i8, uint32_t(wd3)&w_mask, uint32_t(wd3>>k_s1)&w_mask, uint32_t(wd3>>k_s2)&w_mask, uint32_t(wd3>>k_s3)&w_mask), a3);
+                            } else {
+                                a0 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_f32(lut_f32, uint32_t(wd0)&w_mask, uint32_t(wd0>>k_s1)&w_mask, uint32_t(wd0>>k_s2)&w_mask, uint32_t(wd0>>k_s3)&w_mask), a0);
+                                a1 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_f32(lut_f32, uint32_t(wd1)&w_mask, uint32_t(wd1>>k_s1)&w_mask, uint32_t(wd1>>k_s2)&w_mask, uint32_t(wd1>>k_s3)&w_mask), a1);
+                                a2 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_f32(lut_f32, uint32_t(wd2)&w_mask, uint32_t(wd2>>k_s1)&w_mask, uint32_t(wd2>>k_s2)&w_mask, uint32_t(wd2>>k_s3)&w_mask), a2);
+                                a3 = _mm256_fmadd_ps(vxk, trellis_load8_avx2_f32(lut_f32, uint32_t(wd3)&w_mask, uint32_t(wd3>>k_s1)&w_mask, uint32_t(wd3>>k_s2)&w_mask, uint32_t(wd3>>k_s3)&w_mask), a3);
+                            }
+                        }
+                        for (int r = 0; r < SUB_ROWS_M1; ++r) {
+                            float sc = kiri::trellis::load_scale(scales, s_dtype, scale_row, sr_dtype, r0 + r, g, n_groups);
+                            if (use_ih4) sc *= kiri::trellis::kIh4Scale;
+                            g_sc[r] = sc;
+                        }
+                        t0 = _mm256_fmadd_ps(a0, _mm256_loadu_ps(g_sc +  0), t0);
+                        t1 = _mm256_fmadd_ps(a1, _mm256_loadu_ps(g_sc +  8), t1);
+                        t2 = _mm256_fmadd_ps(a2, _mm256_loadu_ps(g_sc + 16), t2);
+                        t3 = _mm256_fmadd_ps(a3, _mm256_loadu_ps(g_sc + 24), t3);
+                    }
+                    float* dst = out_f32 + r0;
+                    if (b_f32 != nullptr) {
+                        const float* bf = b_f32 + r0;
+                        _mm256_storeu_ps(dst +  0, _mm256_add_ps(t0, _mm256_loadu_ps(bf +  0)));
+                        _mm256_storeu_ps(dst +  8, _mm256_add_ps(t1, _mm256_loadu_ps(bf +  8)));
+                        _mm256_storeu_ps(dst + 16, _mm256_add_ps(t2, _mm256_loadu_ps(bf + 16)));
+                        _mm256_storeu_ps(dst + 24, _mm256_add_ps(t3, _mm256_loadu_ps(bf + 24)));
+                    } else {
+                        _mm256_storeu_ps(dst +  0, t0);
+                        _mm256_storeu_ps(dst +  8, t1);
+                        _mm256_storeu_ps(dst + 16, t2);
+                        _mm256_storeu_ps(dst + 24, t3);
+                    }
+                    continue;
+                }
+#endif
+                std::memset(acc_m1, 0, static_cast<size_t>(rows) * sizeof(float));
+                for (int g = 0; g < n_groups; ++g) {
+                    std::memset(grp_m1, 0, static_cast<size_t>(rows) * sizeof(float));
+                    const int k0 = g * group_size;
+                    const int k1 = kiri_min(K, k0 + group_size);
+                    for (int k = k0; k < k1; ++k) {
+                        const float xk = x_f32[k];
+                        const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k) * static_cast<size_t>(tb);
+#if KIRI_NEON
+                        const float32x4_t vxk = vdupq_n_f32(xk);
+#elif KIRI_AVX2
+                        const __m256 vxk = _mm256_set1_ps(xk);
+#endif
+                        int t = 0;
+                        for (; t < full_quads * 4; t += 4) {
+                            const uint32_t bit_pos = static_cast<uint32_t>(base_t + t) * static_cast<uint32_t>(k_bits);
+                            const int byte_off = static_cast<int>(bit_pos >> 3);
+                            if (byte_off + 8 > tb) break;
+                            uint32_t w0, w1, w2, w3;
+                            trellis_extract4(ptr, byte_off, bit_pos & 7u, k_bits, w_mask, w0, w1, w2, w3);
+                            const int r = t * 2;
+#if KIRI_NEON
+                            float32x4_t v0, v1;
+                            trellis_load8_f32(lut_f32, w0, w1, w2, w3, v0, v1);
+                            vst1q_f32(grp_m1 + r, vfmaq_f32(vld1q_f32(grp_m1 + r), vxk, v0));
+                            vst1q_f32(grp_m1 + r + 4, vfmaq_f32(vld1q_f32(grp_m1 + r + 4), vxk, v1));
+#elif KIRI_AVX2
+                            __m256 v = use_ih4 ? trellis_load8_avx2_i8(lut_i8, w0, w1, w2, w3)
+                                               : trellis_load8_avx2_f32(lut_f32, w0, w1, w2, w3);
+                            _mm256_storeu_ps(grp_m1 + r, _mm256_fmadd_ps(vxk, v, _mm256_loadu_ps(grp_m1 + r)));
+#else
+                            if (use_ih4) {
+                                grp_m1[r + 0] += xk * float(lut_i8[2u * w0 + 0u]);
+                                grp_m1[r + 1] += xk * float(lut_i8[2u * w0 + 1u]);
+                                grp_m1[r + 2] += xk * float(lut_i8[2u * w1 + 0u]);
+                                grp_m1[r + 3] += xk * float(lut_i8[2u * w1 + 1u]);
+                                grp_m1[r + 4] += xk * float(lut_i8[2u * w2 + 0u]);
+                                grp_m1[r + 5] += xk * float(lut_i8[2u * w2 + 1u]);
+                                grp_m1[r + 6] += xk * float(lut_i8[2u * w3 + 0u]);
+                                grp_m1[r + 7] += xk * float(lut_i8[2u * w3 + 1u]);
+                            } else {
+                                grp_m1[r + 0] += xk * lut_f32[2u * w0 + 0u];
+                                grp_m1[r + 1] += xk * lut_f32[2u * w0 + 1u];
+                                grp_m1[r + 2] += xk * lut_f32[2u * w1 + 0u];
+                                grp_m1[r + 3] += xk * lut_f32[2u * w1 + 1u];
+                                grp_m1[r + 4] += xk * lut_f32[2u * w2 + 0u];
+                                grp_m1[r + 5] += xk * lut_f32[2u * w2 + 1u];
+                                grp_m1[r + 6] += xk * lut_f32[2u * w3 + 0u];
+                                grp_m1[r + 7] += xk * lut_f32[2u * w3 + 1u];
+                            }
+#endif
+                        }
+                        for (; t < steps; ++t) {
+                            const uint32_t w = kiri::trellis::extract_window(ptr, base_t + t, k_bits, w_mask);
+                            const int i0 = 2 * t;
+#if KIRI_NEON
+                            grp_m1[i0] += xk * lut_f32[2u * w + 0u];
+                            if (i0 + 1 < rows) grp_m1[i0 + 1] += xk * lut_f32[2u * w + 1u];
+#else
+                            const float u0 = use_ih4 ? float(lut_i8[2u * w + 0u]) : lut_f32[2u * w + 0u];
+                            grp_m1[i0] += xk * u0;
+                            if (i0 + 1 < rows) {
+                                const float u1 = use_ih4 ? float(lut_i8[2u * w + 1u]) : lut_f32[2u * w + 1u];
+                                grp_m1[i0 + 1] += xk * u1;
+                            }
+#endif
+                        }
+                    }
+                    for (int r = 0; r < rows; ++r) {
+                        float sc = kiri::trellis::load_scale(scales, s_dtype, scale_row, sr_dtype, r0 + r, g, n_groups);
+#if !KIRI_NEON
+                        if (use_ih4) sc *= kiri::trellis::kIh4Scale;
+#endif
+                        g_sc[r] = sc;
+                    }
+                    int r = 0;
+#if KIRI_NEON
+                    for (; r + 4 <= rows; r += 4) {
+                        vst1q_f32(acc_m1 + r, vfmaq_f32(vld1q_f32(acc_m1 + r), vld1q_f32(grp_m1 + r), vld1q_f32(g_sc + r)));
+                    }
+#elif KIRI_AVX2
+                    for (; r + 8 <= rows; r += 8) {
+                        _mm256_storeu_ps(acc_m1 + r, _mm256_fmadd_ps(_mm256_loadu_ps(grp_m1 + r), _mm256_loadu_ps(g_sc + r), _mm256_loadu_ps(acc_m1 + r)));
+                    }
+#endif
+                    for (; r < rows; ++r) acc_m1[r] += grp_m1[r] * g_sc[r];
+                }
+                float* dst = out_f32 + r0;
+                if (b_f32 != nullptr) {
+                    for (int r = 0; r < rows; ++r) dst[r] = acc_m1[r] + b_f32[r0 + r];
+                } else {
+                    std::memcpy(dst, acc_m1, static_cast<size_t>(rows) * sizeof(float));
+                }
+            } else {
+                const int m_rows = M;
+                std::vector<float> acc_dyn, grp_dyn;
+                float* acc = (m_rows <= 15) ? acc_mn : (acc_dyn.resize(static_cast<size_t>(m_rows) * SUB_ROWS_MN), acc_dyn.data());
+                float* grp = (m_rows <= 15) ? grp_mn : (grp_dyn.resize(static_cast<size_t>(m_rows) * SUB_ROWS_MN), grp_dyn.data());
+                std::memset(acc, 0, static_cast<size_t>(m_rows) * SUB_ROWS_MN * sizeof(float));
+                for (int g = 0; g < n_groups; ++g) {
+                    std::memset(grp, 0, static_cast<size_t>(m_rows) * SUB_ROWS_MN * sizeof(float));
+                    const int k0 = g * group_size;
+                    const int k1 = kiri_min(K, k0 + group_size);
+                    for (int k = k0; k < k1; ++k) {
+                        const uint8_t* ptr = codes + tile_base + static_cast<size_t>(k) * static_cast<size_t>(tb);
+                        int t = 0;
+                        for (; t < full_quads * 4; t += 4) {
+                            const uint32_t bit_pos = static_cast<uint32_t>(base_t + t) * static_cast<uint32_t>(k_bits);
+                            const int byte_off = static_cast<int>(bit_pos >> 3);
+                            if (byte_off + 8 > tb) break;
+                            uint32_t w0, w1, w2, w3;
+                            trellis_extract4(ptr, byte_off, bit_pos & 7u, k_bits, w_mask, w0, w1, w2, w3);
+                            const int r = t * 2;
+#if KIRI_NEON
+                            float32x4_t v0, v1;
+                            trellis_load8_f32(lut_f32, w0, w1, w2, w3, v0, v1);
+                            for (int m = 0; m < m_rows; ++m) {
+                                const float32x4_t vxm = vdupq_n_f32(x_f32[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k)]);
+                                float* gm = grp + static_cast<size_t>(m) * SUB_ROWS_MN + r;
+                                vst1q_f32(gm, vfmaq_f32(vld1q_f32(gm), vxm, v0));
+                                vst1q_f32(gm + 4, vfmaq_f32(vld1q_f32(gm + 4), vxm, v1));
+                            }
+#elif KIRI_AVX2
+                            __m256 v = use_ih4 ? trellis_load8_avx2_i8(lut_i8, w0, w1, w2, w3)
+                                               : trellis_load8_avx2_f32(lut_f32, w0, w1, w2, w3);
+                            for (int m = 0; m < m_rows; ++m) {
+                                const __m256 vxm = _mm256_set1_ps(x_f32[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k)]);
+                                float* gm = grp + static_cast<size_t>(m) * SUB_ROWS_MN + r;
+                                _mm256_storeu_ps(gm, _mm256_fmadd_ps(vxm, v, _mm256_loadu_ps(gm)));
+                            }
+#else
+                            float u[8];
+                            if (use_ih4) {
+                                u[0] = float(lut_i8[2u * w0 + 0u]); u[1] = float(lut_i8[2u * w0 + 1u]);
+                                u[2] = float(lut_i8[2u * w1 + 0u]); u[3] = float(lut_i8[2u * w1 + 1u]);
+                                u[4] = float(lut_i8[2u * w2 + 0u]); u[5] = float(lut_i8[2u * w2 + 1u]);
+                                u[6] = float(lut_i8[2u * w3 + 0u]); u[7] = float(lut_i8[2u * w3 + 1u]);
+                            } else {
+                                u[0] = lut_f32[2u * w0 + 0u]; u[1] = lut_f32[2u * w0 + 1u];
+                                u[2] = lut_f32[2u * w1 + 0u]; u[3] = lut_f32[2u * w1 + 1u];
+                                u[4] = lut_f32[2u * w2 + 0u]; u[5] = lut_f32[2u * w2 + 1u];
+                                u[6] = lut_f32[2u * w3 + 0u]; u[7] = lut_f32[2u * w3 + 1u];
+                            }
+                            for (int m = 0; m < m_rows; ++m) {
+                                const float xmk = x_f32[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k)];
+                                float* gm = grp + static_cast<size_t>(m) * SUB_ROWS_MN + r;
+                                for (int j = 0; j < 8; ++j) gm[j] += xmk * u[j];
+                            }
+#endif
+                        }
+                        for (; t < steps; ++t) {
+                            const uint32_t w = kiri::trellis::extract_window(ptr, base_t + t, k_bits, w_mask);
+#if KIRI_NEON
+                            const float u0 = lut_f32[2u * w + 0u];
+                            const float u1 = lut_f32[2u * w + 1u];
+#else
+                            const float u0 = use_ih4 ? float(lut_i8[2u * w + 0u]) : lut_f32[2u * w + 0u];
+                            const float u1 = use_ih4 ? float(lut_i8[2u * w + 1u]) : lut_f32[2u * w + 1u];
+#endif
+                            const int i0 = 2 * t;
+                            const bool has1 = (i0 + 1 < rows);
+                            for (int m = 0; m < m_rows; ++m) {
+                                const float xmk = x_f32[static_cast<size_t>(m) * static_cast<size_t>(K) + static_cast<size_t>(k)];
+                                float* gm = grp + static_cast<size_t>(m) * SUB_ROWS_MN;
+                                gm[i0] += xmk * u0;
+                                if (has1) gm[i0 + 1] += xmk * u1;
+                            }
+                        }
+                    }
+                    for (int r = 0; r < rows; ++r) {
+                        float sc = kiri::trellis::load_scale(scales, s_dtype, scale_row, sr_dtype, r0 + r, g, n_groups);
+#if !KIRI_NEON
+                        if (use_ih4) sc *= kiri::trellis::kIh4Scale;
+#endif
+                        g_sc[r] = sc;
+                    }
+                    for (int m = 0; m < m_rows; ++m) {
+                        float* am = acc + static_cast<size_t>(m) * SUB_ROWS_MN;
+                        const float* gm = grp + static_cast<size_t>(m) * SUB_ROWS_MN;
+                        for (int r = 0; r < rows; ++r) am[r] += gm[r] * g_sc[r];
+                    }
+                }
+                for (int m = 0; m < m_rows; ++m) {
+                    float* dst = out_f32 + static_cast<size_t>(m) * static_cast<size_t>(N) + static_cast<size_t>(r0);
+                    const float* am = acc + static_cast<size_t>(m) * SUB_ROWS_MN;
+                    if (b_f32 != nullptr) {
+                        for (int r = 0; r < rows; ++r) dst[r] = am[r] + b_f32[r0 + r];
+                    } else {
+                        std::memcpy(dst, am, static_cast<size_t>(rows) * sizeof(float));
+                    }
+                }
+            }
+        }
+    };
+
+#if !defined(__wasm__)
+    if (n_subs >= 2) {
+        get_pool().parallel_for(n_subs, 1, run_subs);
+    } else
+#endif
+    {
+        run_subs(0, n_subs);
+    }
+
+    if (x_dtype != DT_F32) {
+        store_out_from_f32(out_f32, out, x_dtype, mn);
+    }
+    return KIRI_OK;
+} KIRI_CATCH_STATUS
+
+KIRI_EXPORT int kiri_cpu_fwht_trellis_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const int8_t* fwht_signs, int fwht_block_size,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed
+) KIRI_ABI_TRY {
+    using namespace kiri_cpu;
+    if (!x || !fwht_signs || !codes || !scales || !out) return KIRI_ERR_INVALID_ARG;
+    if (M <= 0 || N <= 0 || K <= 0 || fwht_block_size <= 0 || (K % fwht_block_size) != 0) {
+        return KIRI_ERR_INVALID_ARG;
+    }
+    ScratchBuf& sb = active_scratch();
+    const size_t mk = static_cast<size_t>(M) * static_cast<size_t>(K);
+    float* x_f32 = nullptr;
+    if (x_dtype == DT_F32) {
+        x_f32 = const_cast<float*>(static_cast<const float*>(x));
+    } else {
+        x_f32 = ensure_vec(sb.x_f32, mk);
+        if (!x_f32) return KIRI_ERR_OOM;
+        load_params_f32(x, x_dtype, mk, 0.0f, false, x_f32, nullptr, KIRI_DT_NONE, 0, nullptr, nullptr, KIRI_DT_NONE, 0, nullptr);
+    }
+    float* x_rot = ensure_vec(sb.x_rot_f32, mk);
+    if (!x_rot) return KIRI_ERR_OOM;
+    int rc = kiri_cpu_fwht_block(x_f32, fwht_signs, x_rot, M, K, K, K, fwht_block_size, 0, DT_F32);
+    if (rc != 0) return rc;
+
+    float* out_f32 = (x_dtype == DT_F32) ? static_cast<float*>(out) : ensure_vec(sb.out_f32, static_cast<size_t>(M) * static_cast<size_t>(N));
+    if (!out_f32) return KIRI_ERR_OOM;
+    rc = kiri_cpu_trellis_linear(
+        M, N, K, x_rot, DT_F32, codes, scales, s_dtype, scale_row, sr_dtype,
+        bias, b_dtype, out_f32, L, k_bits, tile_n, group_size, codebook_mode, seed
+    );
+    if (rc != 0) return rc;
+    if (x_dtype != DT_F32) {
+        store_out_from_f32(out_f32, out, x_dtype, static_cast<size_t>(M) * static_cast<size_t>(N));
+    }
+    return KIRI_OK;
 } KIRI_CATCH_STATUS
 
 } // extern "C"

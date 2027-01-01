@@ -152,6 +152,7 @@ struct TensorSymMap {
 enum class OpKind : uint8_t {
     Linear,
     E8Linear,
+    TrellisLinear,
     W4Linear,
     W8Linear,
     SharedFwht,
@@ -413,6 +414,16 @@ struct CompiledOp {
     const TensorView* w6 = nullptr;
     const TensorView* w7 = nullptr;
     const TensorView* w_scale_row = nullptr;
+    const TensorView* w_sp_row_ptr = nullptr;
+    const TensorView* w_sp_col_idx = nullptr;
+    const TensorView* w_sp_vals = nullptr;
+
+    // Trellis v1 parameters (OpKind::TrellisLinear)
+    int trellis_L = 12;
+    int trellis_k_bits = 3;
+    int trellis_tile_n = 256;
+    int trellis_codebook = 1; // 0=gauss_inv, 1=ih4
+    uint32_t trellis_seed = 0x5452454Cu;
 
     // Dimensions & integer attributes
     int M = 0;

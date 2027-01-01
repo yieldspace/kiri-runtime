@@ -26,6 +26,7 @@
 #include "kiri_safetensors.hpp"
 #include "hal/kiri_device.hpp"
 #include "kiri_session_internal.hpp"
+#include "kiri_trellis_decode.hpp"
 
 #include "kiri_wasm_compat.hpp"
 
@@ -2903,6 +2904,7 @@ bool propagate_single_op_shape(KiriSession& sess, size_t oi, Str& error) {
         }
         case OpKind::Linear:
         case OpKind::E8Linear:
+        case OpKind::TrellisLinear:
         case OpKind::W4Linear:
         case OpKind::W8Linear:
         case OpKind::SharedBasisLinear:
@@ -3735,6 +3737,7 @@ bool validate_op_layout(const CompiledOp& op) {
             return op.out_dtype == KIRI_DTYPE_I64;
         case OpKind::Linear:
         case OpKind::E8Linear:
+        case OpKind::TrellisLinear:
         case OpKind::W4Linear:
         case OpKind::W8Linear:
             return fp && (!op.fused_residual || (op.num_inputs >= 2 && is_float_dtype(op.in_dtypes[1])));
@@ -3747,7 +3750,7 @@ bool valid_arity(const Str& name, int n) {
     if (name == "concat") return n > 0;
     if (name == "sdpa") return n == 3 || n == 4;
     if (name == "where") return n == 3;
-    if (name == "linear" || name == "e8_linear" || name == "w4_linear" || name == "w8_linear") return n == 1 || n == 2;
+    if (name == "linear" || name == "e8_linear" || name == "trellis_linear" || name == "w4_linear" || name == "w8_linear") return n == 1 || n == 2;
     if (name == "rope" || name == "istft" || name == "pow" || name == "div") return n == 1 || n == 2;
     if (name == "add" || name == "mul" || name == "residual_add" || name == "matmul" ||
         name == "gather" || name == "sub" || name == "length_regulate" ||
@@ -3889,7 +3892,7 @@ static bool can_batch_prompt(const KiriSession& sess, size_t token) {
                     return false;
                 next = -1;
                 break;
-            case OpKind::E8Linear: case OpKind::SharedFwht:
+            case OpKind::E8Linear: case OpKind::TrellisLinear: case OpKind::SharedFwht:
             case OpKind::W4Linear: case OpKind::W8Linear: case OpKind::Linear:
             case OpKind::RmsNorm: case OpKind::LayerNorm: case OpKind::FusedResidualRmsNorm:
             case OpKind::FusedSwiglu: case OpKind::Silu: case OpKind::Gelu: case OpKind::Relu:
@@ -5003,6 +5006,94 @@ bool compile_session(KiriSession& sess, kiri::Str& err) {
                                           cop.w4->dtype == KIRI_DTYPE_U8 && gemv_split(cop.M), false, false, false);
                 if (cop.w5) reserve_quant(cop.M, cop.N, cop.R, group_count(cop.R, cop.group_size),
                                           cop.w3->dtype == KIRI_DTYPE_U8 ? cop.M : 0, false, false, false);
+            }
+            if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
+        }
+        else if (name == "trellis_linear") {
+            cop.kind = OpKind::TrellisLinear;
+            if (!in0_td || in0_td->shape.empty() || out_td->shape.empty()) {
+                err = "trellis_linear requires non-empty input/output shapes"; return false;
+            }
+            cop.w0 = require_weight({"codes", "weight_codes"}, "codes");
+            if (!cop.w0) return false;
+            cop.w1 = require_weight({"scales", "weight_scales"}, "scales");
+            if (!cop.w1) return false;
+            if (!optional_weight({"fwht_signs", "signs"}, cop.w2)) return false;
+            if (!optional_weight({"lrq_u"}, cop.w3)) return false;
+            if (!optional_weight({"lrq_v"}, cop.w4)) return false;
+            if (!optional_weight({"lrq_u_scales"}, cop.w5)) return false;
+            if (!optional_weight({"lrq_v_scales"}, cop.w6)) return false;
+            if (!optional_weight({"bias"}, cop.w7)) return false;
+            if (!optional_weight({"scale_row"}, cop.w_scale_row)) return false;
+            if (!optional_weight({"sp_row_ptr"}, cop.w_sp_row_ptr)) return false;
+            if (!optional_weight({"sp_col_idx"}, cop.w_sp_col_idx)) return false;
+            if (!optional_weight({"sp_vals"}, cop.w_sp_vals)) return false;
+
+            cop.K = static_cast<int>(in0_td->shape.back());
+            cop.N = static_cast<int>(out_td->shape.back());
+            cop.M = static_cast<int>(cop.in_numels[0] / static_cast<size_t>(cop.K));
+            cop.trellis_L = static_cast<int>(od.attrs.get_int("L", 12));
+            const int trellis_V = static_cast<int>(od.attrs.get_int("V", 2));
+            cop.trellis_k_bits = static_cast<int>(od.attrs.get_int("k_bits", 3));
+            cop.trellis_tile_n = static_cast<int>(od.attrs.get_int("tile_n", 256));
+            cop.group_size = static_cast<int>(od.attrs.get_int("group_size", 64));
+            cop.block_size = static_cast<int>(od.attrs.get_int("fwht_block_size", od.attrs.get_int("block_size", 128)));
+            cop.flag0 = od.attrs.get_bool("pre_rotated", false);
+            const Str cb_mode = od.attrs.get_string("codebook_mode", "ih4");
+            if (cb_mode == "ih4") cop.trellis_codebook = kiri::trellis::kCodebookIh4;
+            else if (cb_mode == "gauss_inv") cop.trellis_codebook = kiri::trellis::kCodebookGaussInv;
+            else { err = "trellis_linear invalid codebook_mode: " + cb_mode; return false; }
+            cop.trellis_seed = static_cast<uint32_t>(od.attrs.get_int("trellis_seed", static_cast<int64_t>(kiri::trellis::kDefaultSeed)));
+
+            if (trellis_V != 2 || !kiri::trellis::is_supported_L(cop.trellis_L) ||
+                cop.trellis_k_bits < 2 || cop.trellis_k_bits > 6 || cop.trellis_k_bits >= cop.trellis_L ||
+                cop.trellis_tile_n <= 0 || cop.group_size <= 0 || cop.K <= 0 || cop.N <= 0 ||
+                !is_float_dtype(cop.in_dtypes[0]) || !is_float_dtype(cop.out_dtype)) {
+                err = "Invalid trellis_linear parameters or activation dtypes"; return false;
+            }
+            const size_t expected_codes = kiri::trellis::code_bytes(cop.N, cop.K, cop.trellis_L, cop.trellis_k_bits, cop.trellis_tile_n);
+            const int n_g = (cop.K + cop.group_size - 1) / cop.group_size;
+            const bool valid_u8_scales = (cop.w1->dtype == KIRI_DTYPE_U8) &&
+                                         matrix_shape(cop.w1, cop.N, n_g) &&
+                                         cop.w_scale_row && is_float_dtype(cop.w_scale_row->dtype) &&
+                                         cop.w_scale_row->numel() == static_cast<size_t>(cop.N);
+            const bool any_sp = cop.w_sp_row_ptr || cop.w_sp_col_idx || cop.w_sp_vals;
+            const bool all_sp = cop.w_sp_row_ptr && cop.w_sp_col_idx && cop.w_sp_vals;
+            if (any_sp && (!all_sp || cop.w_sp_row_ptr->dtype != KIRI_DTYPE_I32 ||
+                           cop.w_sp_row_ptr->numel() != static_cast<size_t>(cop.N + 1) ||
+                           (cop.w_sp_col_idx->dtype != KIRI_DTYPE_U16 && cop.w_sp_col_idx->dtype != KIRI_DTYPE_I32) ||
+                           !is_float_dtype(cop.w_sp_vals->dtype) ||
+                           cop.w_sp_col_idx->numel() != cop.w_sp_vals->numel())) {
+                err = "Invalid trellis_linear sparse CSR outlier tensors"; return false;
+            }
+            if (cop.w0->dtype != KIRI_DTYPE_U8 || static_cast<size_t>(cop.w0->numel()) != expected_codes ||
+                (!scale_matrix(cop.w1, cop.N, n_g) && !valid_u8_scales) || !optional_vector(cop.w7, cop.N) ||
+                (cop.w2 && !fwht_layout(cop.w2, cop.K, cop.block_size)) ||
+                (!!cop.w3 != !!cop.w4) || (!cop.w3 && (cop.w5 || cop.w6))) {
+                err = "Invalid trellis_linear codes, scales, signs, bias or LRQ pair"; return false;
+            }
+            plan.uses_e8 = true;
+            const bool rotate = cop.w2 && !cop.flag0;
+            const bool half_kernel = cop.in_dtypes[0] == cop.out_dtype && cop.out_dtype != KIRI_DTYPE_F32;
+            const uint64_t mk = uint64_t(cop.M) * cop.K;
+            if (rotate) plan.rotated = max_val(plan.rotated, mk);
+            else if (half_kernel) plan.input = max_val(plan.input, mk);
+            if (half_kernel) plan.output = max_val(plan.output, uint64_t(cop.M) * cop.N);
+            if (cop.w7 && cop.w7->dtype != KIRI_DTYPE_F32) plan.bias = max_val(plan.bias, uint64_t(cop.N));
+            if (cop.M >= 16) plan.e8_chunk = max_val(plan.e8_chunk, uint64_t(min_val(256, cop.N)) * cop.K);
+            if (cop.in_dtypes[0] != cop.out_dtype) {
+                uint64_t need = (uint64_t(cop.M) * cop.K + uint64_t(cop.M) * cop.N) * sizeof(float);
+                max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
+            }
+            if (cop.w3 && cop.w4) {
+                if (cop.w4->shape.size() != 2 || cop.w3->shape.size() != 2) {
+                    err = "trellis_linear LRQ u/v weights must be 2D"; return false;
+                }
+                cop.R = static_cast<int>(cop.w4->shape[0]);
+                cop.flag1 = (cop.w3->dtype == KIRI_DTYPE_I8);
+                uint64_t need = uint64_t(cop.M) * uint64_t(cop.R) * sizeof(float);
+                if (cop.in_dtypes[0] != KIRI_DTYPE_F32) need += uint64_t(cop.M) * uint64_t(cop.K) * sizeof(float);
+                max_scratch_bytes = kiri::max_val(max_scratch_bytes, need);
             }
             if (!parse_fused_epilogue(od, out_td, in1_td, cop, err)) return false;
         }
@@ -6816,6 +6907,117 @@ int execute_op(KiriSession& sess, CompiledOp& op, [[maybe_unused]] bool prompt =
                 );
                 if (rc != 0) return rc;
             }
+            apply_fused_epilogue(op);
+            return KIRI_OK;
+        }
+
+        case OpKind::TrellisLinear: {
+            const void* bias_ptr = op.w7 ? op.w7->ptr : nullptr;
+            const int b_dtype = op.w7 ? static_cast<int>(op.w7->dtype) : KIRI_DT_NONE;
+            const bool direct_dt = (op.in_dtypes[0] == op.out_dtype) && is_float_dtype(op.in_dtypes[0]);
+            const void* x_in = op.in_ptrs[0];
+            void* y_out = op.out_ptr;
+            int exec_dt = static_cast<int>(op.in_dtypes[0]);
+
+            if (!direct_dt) {
+                const size_t mk = static_cast<size_t>(op.M) * static_cast<size_t>(op.K);
+                float* xf = sess.scratch;
+                if (op.in_dtypes[0] == KIRI_DTYPE_F32) {
+                    x_in = op.in_ptrs[0];
+                } else {
+                    unpack_float16(op.in_dtypes[0], reinterpret_cast<const uint16_t*>(op.in_ptrs[0]), xf, mk);
+                    x_in = xf;
+                }
+                y_out = (op.out_dtype == KIRI_DTYPE_F32) ? static_cast<void*>(op.out_ptr)
+                                                         : static_cast<void*>(sess.scratch + mk);
+                exec_dt = KIRI_DTYPE_F32;
+            }
+
+            const int s_dtype = static_cast<int>(op.w1->dtype);
+            const void* sr_ptr = op.w_scale_row ? op.w_scale_row->ptr : nullptr;
+            const int sr_dtype = op.w_scale_row ? static_cast<int>(op.w_scale_row->dtype) : KIRI_DT_NONE;
+
+            int rc = 0;
+            if (op.w2 != nullptr && !op.flag0) {
+                rc = kiri_cpu_fwht_trellis_linear(
+                    op.M, op.N, op.K,
+                    x_in, exec_dt,
+                    reinterpret_cast<const int8_t*>(op.w2->ptr), op.block_size,
+                    op.w0->ptr,
+                    op.w1->ptr, s_dtype,
+                    sr_ptr, sr_dtype,
+                    bias_ptr, b_dtype,
+                    y_out,
+                    op.trellis_L, op.trellis_k_bits, op.trellis_tile_n, op.group_size,
+                    op.trellis_codebook, op.trellis_seed
+                );
+            } else {
+                rc = kiri_cpu_trellis_linear(
+                    op.M, op.N, op.K,
+                    x_in, exec_dt,
+                    op.w0->ptr,
+                    op.w1->ptr, s_dtype,
+                    sr_ptr, sr_dtype,
+                    bias_ptr, b_dtype,
+                    y_out,
+                    op.trellis_L, op.trellis_k_bits, op.trellis_tile_n, op.group_size,
+                    op.trellis_codebook, op.trellis_seed
+                );
+            }
+            if (rc != 0) return rc;
+
+            if (!direct_dt && op.out_dtype != KIRI_DTYPE_F32) {
+                pack_float16(op.out_dtype, static_cast<const float*>(y_out),
+                             reinterpret_cast<uint16_t*>(op.out_ptr),
+                             static_cast<size_t>(op.M) * static_cast<size_t>(op.N));
+            }
+
+            // Optional CSR sparse outlier residual (uses unrotated input x!)
+            if (op.w_sp_row_ptr && op.w_sp_col_idx && op.w_sp_vals && op.w_sp_vals->numel() > 0) {
+                const int32_t* rp = reinterpret_cast<const int32_t*>(op.w_sp_row_ptr->ptr);
+                const bool col_u16 = (op.w_sp_col_idx->dtype == KIRI_DTYPE_U16);
+                const uint16_t* ci16 = col_u16 ? reinterpret_cast<const uint16_t*>(op.w_sp_col_idx->ptr) : nullptr;
+                const int32_t* ci32 = !col_u16 ? reinterpret_cast<const int32_t*>(op.w_sp_col_idx->ptr) : nullptr;
+                const int v_dt = static_cast<int>(op.w_sp_vals->dtype);
+                const KiriDType x_dt = op.in_dtypes[0];
+                const KiriDType o_dt = op.out_dtype;
+                auto load_elem = [&](const uint8_t* p, KiriDType dt, size_t idx) -> float {
+                    if (dt == KIRI_DTYPE_F32) return reinterpret_cast<const float*>(p)[idx];
+                    if (dt == KIRI_DTYPE_F16) return kiri::trellis::f16_to_f32(reinterpret_cast<const uint16_t*>(p)[idx]);
+                    if (dt == KIRI_DTYPE_BF16) return kiri::trellis::bf16_to_f32(reinterpret_cast<const uint16_t*>(p)[idx]);
+                    return 0.0f;
+                };
+                auto store_elem = [&](uint8_t* p, KiriDType dt, size_t idx, float v) {
+                    if (dt == KIRI_DTYPE_F32) {
+                        reinterpret_cast<float*>(p)[idx] = v;
+                    } else if (dt == KIRI_DTYPE_F16) {
+                        reinterpret_cast<uint16_t*>(p)[idx] = kiri::trellis::f32_to_f16_rne(v);
+                    } else if (dt == KIRI_DTYPE_BF16) {
+                        uint32_t bits; std::memcpy(&bits, &v, 4);
+                        reinterpret_cast<uint16_t*>(p)[idx] = static_cast<uint16_t>((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+                    }
+                };
+                for (int m = 0; m < op.M; ++m) {
+                    const size_t x_off = static_cast<size_t>(m) * static_cast<size_t>(op.K);
+                    const size_t y_off = static_cast<size_t>(m) * static_cast<size_t>(op.N);
+                    for (int r = 0; r < op.N; ++r) {
+                        const int32_t p0 = rp[r], p1 = rp[r + 1];
+                        if (p0 == p1) continue;
+                        float acc = load_elem(op.out_ptr, o_dt, y_off + static_cast<size_t>(r));
+                        for (int32_t p = p0; p < p1; ++p) {
+                            const size_t c = col_u16 ? static_cast<size_t>(ci16[p]) : static_cast<size_t>(ci32[p]);
+                            const float sv = (v_dt == KIRI_DTYPE_F16)
+                                ? kiri::trellis::f16_to_f32(reinterpret_cast<const uint16_t*>(op.w_sp_vals->ptr)[p])
+                                : (v_dt == KIRI_DTYPE_BF16
+                                    ? kiri::trellis::bf16_to_f32(reinterpret_cast<const uint16_t*>(op.w_sp_vals->ptr)[p])
+                                    : reinterpret_cast<const float*>(op.w_sp_vals->ptr)[p]);
+                            acc += sv * load_elem(op.in_ptrs[0], x_dt, x_off + c);
+                        }
+                        store_elem(op.out_ptr, o_dt, y_off + static_cast<size_t>(r), acc);
+                    }
+                }
+            }
+
             apply_fused_epilogue(op);
             return KIRI_OK;
         }
@@ -10530,7 +10732,8 @@ KIRI_RT_API int kiri_session_generate(
         using kiri::OpKind;
         skip_logits = last.out_tensor_idx == oit->second && !last.horiz_count &&
                       (last.kind == OpKind::Linear || last.kind == OpKind::W4Linear ||
-                       last.kind == OpKind::W8Linear || last.kind == OpKind::E8Linear);
+                       last.kind == OpKind::W8Linear || last.kind == OpKind::E8Linear ||
+                       last.kind == OpKind::TrellisLinear);
     }
 
     int rc = KIRI_OK;

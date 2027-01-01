@@ -43,7 +43,8 @@ typedef enum KiriDType {
     KIRI_DTYPE_I8   = 3,
     KIRI_DTYPE_U8   = 4,
     KIRI_DTYPE_I32  = 5,
-    KIRI_DTYPE_I64  = 6
+    KIRI_DTYPE_I64  = 6,
+    KIRI_DTYPE_U16  = 9  /* 7 & 8 reserved for KIRI_KV_CACHE_I4 / KIRI_KV_CACHE_PAGED */
 } KiriDType;
 
 /* Status codes */
@@ -180,6 +181,41 @@ KIRI_RT_API int kiri_cpu_fwht_e8_linear(
     const void* bias, int b_dtype,
     void* out,
     int k_level, int group_blocks
+);
+
+KIRI_RT_API int kiri_cpu_trellis_dequant_rows(
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed
+);
+
+KIRI_RT_API int kiri_cpu_trellis_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed
+);
+
+KIRI_RT_API int kiri_cpu_fwht_trellis_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const int8_t* fwht_signs, int fwht_block_size,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed
 );
 
 /* =========================================================================

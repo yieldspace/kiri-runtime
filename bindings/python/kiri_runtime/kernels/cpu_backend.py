@@ -141,6 +141,47 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
         ]
         lib.kiri_cpu_fwht_e8_linear.restype = ctypes.c_int
 
+    if hasattr(lib, "kiri_cpu_trellis_dequant_rows"):
+        lib.kiri_cpu_trellis_dequant_rows.argtypes = [
+            ctypes.c_void_p,                           # codes
+            ctypes.c_void_p, ctypes.c_int,             # scales, s_dtype
+            ctypes.c_void_p, ctypes.c_int,             # scale_row, sr_dtype
+            ctypes.c_void_p,                           # dst_f32
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # n_start, chunk_n, N, K
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # L, k_bits, tile_n, group_size
+            ctypes.c_int, ctypes.c_uint32,             # codebook_mode, seed
+        ]
+        lib.kiri_cpu_trellis_dequant_rows.restype = ctypes.c_int
+
+    if hasattr(lib, "kiri_cpu_trellis_linear"):
+        lib.kiri_cpu_trellis_linear.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,  # M, N, K
+            ctypes.c_void_p, ctypes.c_int,             # x, x_dtype
+            ctypes.c_void_p,                           # codes
+            ctypes.c_void_p, ctypes.c_int,             # scales, s_dtype
+            ctypes.c_void_p, ctypes.c_int,             # scale_row, sr_dtype
+            ctypes.c_void_p, ctypes.c_int,             # bias, b_dtype
+            ctypes.c_void_p,                           # out
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # L, k_bits, tile_n, group_size
+            ctypes.c_int, ctypes.c_uint32,             # codebook_mode, seed
+        ]
+        lib.kiri_cpu_trellis_linear.restype = ctypes.c_int
+
+    if hasattr(lib, "kiri_cpu_fwht_trellis_linear"):
+        lib.kiri_cpu_fwht_trellis_linear.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int,  # M, N, K
+            ctypes.c_void_p, ctypes.c_int,             # x, x_dtype
+            ctypes.c_void_p, ctypes.c_int,             # fwht_signs, fwht_block_size
+            ctypes.c_void_p,                           # codes
+            ctypes.c_void_p, ctypes.c_int,             # scales, s_dtype
+            ctypes.c_void_p, ctypes.c_int,             # scale_row, sr_dtype
+            ctypes.c_void_p, ctypes.c_int,             # bias, b_dtype
+            ctypes.c_void_p,                           # out
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # L, k_bits, tile_n, group_size
+            ctypes.c_int, ctypes.c_uint32,             # codebook_mode, seed
+        ]
+        lib.kiri_cpu_fwht_trellis_linear.restype = ctypes.c_int
+
 
 def _build_and_load() -> Optional[ctypes.CDLL]:
     global _LIB, _LIB_PATH, _CPP_STD, _LOAD_ATTEMPTED, _LOAD_ERROR
@@ -164,7 +205,7 @@ def _build_and_load() -> Optional[ctypes.CDLL]:
                 _LOAD_ERROR = f"Failed to load prebuilt {prebuilt}: {exc}"
 
         # 2. Fall back to JIT-compiling core/kiri_cpu_kernels.cpp
-        hash_inputs = [_COMMON_HDR, _RUNTIME_HDR, _CORE_DIR / "kiri_e8_decode.hpp", _SRC_PATH]
+        hash_inputs = [_COMMON_HDR, _RUNTIME_HDR, _CORE_DIR / "kiri_e8_decode.hpp", _CORE_DIR / "kiri_trellis_decode.hpp", _SRC_PATH]
         if not all(p.is_file() for p in hash_inputs):
             _LOAD_ERROR = f"Missing C++ core sources in {_CORE_DIR}"
             return None
@@ -641,6 +682,94 @@ def fwht_block(
     return y2d.reshape(*orig_shape[:-1], eff_head)
 
 
+def trellis_linear(
+    x: torch.Tensor,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    scale_row: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    in_features: int,
+    L: int = 12,
+    k_bits: int = 3,
+    tile_n: int = 256,
+    group_size: int = 64,
+    codebook_mode: str = "ih4",
+    seed: int = 0x5452454C,
+) -> torch.Tensor:
+    lib = _get_lib()
+    if lib is None or not hasattr(lib, "kiri_cpu_trellis_linear"):
+        raise RuntimeError("kiri_cpu_trellis_linear is not available in loaded kiri-runtime library")
+    orig_shape = x.shape
+    x2d = x.reshape(-1, in_features).contiguous()
+    M, K = int(x2d.shape[0]), int(x2d.shape[1])
+    N = int(scales.shape[0])
+    out = torch.empty((M, N), dtype=x2d.dtype, device=x2d.device)
+    codes_c = codes.contiguous()
+    sc_c = scales.contiguous()
+    sr_c = scale_row.contiguous() if scale_row is not None else None
+    b_c = bias.contiguous() if bias is not None else None
+    cb_id = 1 if codebook_mode == "ih4" else 0
+    rc = lib.kiri_cpu_trellis_linear(
+        M, N, K,
+        x2d.data_ptr(), _dtype_code(x2d.dtype),
+        codes_c.data_ptr(),
+        sc_c.data_ptr(), 4 if sc_c.dtype == torch.uint8 else _dtype_code(sc_c.dtype),
+        sr_c.data_ptr() if sr_c is not None else 0, _dtype_code(sr_c.dtype) if sr_c is not None else -1,
+        b_c.data_ptr() if b_c is not None else 0, _dtype_code(b_c.dtype) if b_c is not None else -1,
+        out.data_ptr(),
+        int(L), int(k_bits), int(tile_n), int(group_size), cb_id, int(seed) & 0xFFFFFFFF,
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_cpu_trellis_linear failed with error code {rc}")
+    return out if x.ndim == 2 else out.reshape(*orig_shape[:-1], N)
+
+
+def fwht_trellis_linear(
+    x: torch.Tensor,
+    signs_i8: torch.Tensor,
+    fwht_block_size: int,
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    scale_row: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    in_features: int,
+    L: int = 12,
+    k_bits: int = 3,
+    tile_n: int = 256,
+    group_size: int = 64,
+    codebook_mode: str = "ih4",
+    seed: int = 0x5452454C,
+) -> torch.Tensor:
+    lib = _get_lib()
+    if lib is None or not hasattr(lib, "kiri_cpu_fwht_trellis_linear"):
+        raise RuntimeError("kiri_cpu_fwht_trellis_linear is not available in loaded kiri-runtime library")
+    orig_shape = x.shape
+    x2d = x.reshape(-1, in_features).contiguous()
+    M, K = int(x2d.shape[0]), int(x2d.shape[1])
+    N = int(scales.shape[0])
+    out = torch.empty((M, N), dtype=x2d.dtype, device=x2d.device)
+    sg_c = signs_i8.contiguous()
+    codes_c = codes.contiguous()
+    sc_c = scales.contiguous()
+    sr_c = scale_row.contiguous() if scale_row is not None else None
+    b_c = bias.contiguous() if bias is not None else None
+    cb_id = 1 if codebook_mode == "ih4" else 0
+    rc = lib.kiri_cpu_fwht_trellis_linear(
+        M, N, K,
+        x2d.data_ptr(), _dtype_code(x2d.dtype),
+        sg_c.data_ptr(), int(fwht_block_size),
+        codes_c.data_ptr(),
+        sc_c.data_ptr(), 4 if sc_c.dtype == torch.uint8 else _dtype_code(sc_c.dtype),
+        sr_c.data_ptr() if sr_c is not None else 0, _dtype_code(sr_c.dtype) if sr_c is not None else -1,
+        b_c.data_ptr() if b_c is not None else 0, _dtype_code(b_c.dtype) if b_c is not None else -1,
+        out.data_ptr(),
+        int(L), int(k_bits), int(tile_n), int(group_size), cb_id, int(seed) & 0xFFFFFFFF,
+    )
+    if rc != 0:
+        raise RuntimeError(f"kiri_cpu_fwht_trellis_linear failed with error code {rc}")
+    return out if x.ndim == 2 else out.reshape(*orig_shape[:-1], N)
+
+
 __all__ = [
     "is_available",
     "cpp_std",
@@ -649,5 +778,7 @@ __all__ = [
     "w8_linear",
     "e8_linear",
     "fwht_e8_linear",
+    "trellis_linear",
+    "fwht_trellis_linear",
     "fwht_block",
 ]

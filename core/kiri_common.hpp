@@ -257,6 +257,38 @@ KIRI_EXPORT int kiri_cpu_fwht_e8_linear(
     void* out,
     int k_level, int group_blocks);
 
+KIRI_EXPORT int kiri_cpu_trellis_dequant_rows(
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    float* dst_f32,
+    int n_start, int chunk_n, int N, int K,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed);
+
+KIRI_EXPORT int kiri_cpu_trellis_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed);
+
+KIRI_EXPORT int kiri_cpu_fwht_trellis_linear(
+    int M, int N, int K,
+    const void* x, int x_dtype,
+    const int8_t* fwht_signs, int fwht_block_size,
+    const uint8_t* codes,
+    const void* scales, int s_dtype,
+    const void* scale_row, int sr_dtype,
+    const void* bias, int b_dtype,
+    void* out,
+    int L, int k_bits, int tile_n, int group_size,
+    int codebook_mode, uint32_t seed);
+
 #if defined(__wasm__)
 KIRI_EXPORT int kiri_cpu_lrq_u_add_ex(
     const void* h, const void* u_weight, const void* u_scales,

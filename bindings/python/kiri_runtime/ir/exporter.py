@@ -51,6 +51,15 @@ from kiri_runtime.layers.structural import FactorizedLinear, ResidualBypassBlock
 # Duck-Typed Custom Layer Predicates (supports external packages seamlessly)
 # ---------------------------------------------------------------------------
 
+def _is_trellis_vq_linear(mod: nn.Module) -> bool:
+    return (
+        mod.__class__.__name__ == "TrellisVQLinear"
+        and hasattr(mod, "codes_packed")
+        and hasattr(mod, "scales")
+        and hasattr(mod, "spec")
+    )
+
+
 def _is_seed_vq_linear(mod: nn.Module) -> bool:
     if isinstance(mod, SeedVQLinear):
         return True
@@ -606,7 +615,7 @@ class _GraphBuilder:
     ) -> "_TracedTensor":
         if dtype_override is None and op in ("transpose", "reshape", "slice", "pad", "kv_cache_update", "length_regulate", "gather"):
             dtype_override = self.tensors[inputs[0]]["dtype"]
-        if op in ("w4_linear", "w8_linear", "shared_fwht", "e8_linear"):
+        if op in ("w4_linear", "w8_linear", "shared_fwht", "e8_linear", "trellis_linear"):
             # The kernel writes the same element width that it reads. Preserve
             # the traced operation's result dtype via an explicit conversion.
             target = dtype_override or _default_ir_dtype(out_tensor.dtype, self.activation_dtype)
@@ -802,6 +811,8 @@ class _GraphBuilder:
         prefix: str,
         out_raw: torch.Tensor,
     ) -> "_TracedTensor":
+        if _is_trellis_vq_linear(mod):
+            return self._emit_trellis_vq_linear(mod, x_traced, prefix, out_raw)
         if _is_seed_vq_linear(mod):
             return self._emit_seed_vq_linear(mod, x_traced, prefix, out_raw)
         if _is_quantized_linear(mod):
@@ -1124,6 +1135,61 @@ class _GraphBuilder:
             w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
         return self.emit_op(
             "e8_linear",
+            [x_traced.kiri_tid],
+            out_raw,
+            weights=w_map,
+            attrs=attrs,
+            out_name=f"{prefix}.out",
+            sym_exprs=out_sym,
+        )
+
+    def _emit_trellis_vq_linear(
+        self,
+        mod: nn.Module,
+        x_traced: "_TracedTensor",
+        prefix: str,
+        out_raw: torch.Tensor,
+    ) -> "_TracedTensor":
+        out_sym = self.get_sym_exprs(x_traced.kiri_tid)[:-1] + [int(out_raw.shape[-1])]
+        spec = mod.spec
+        w_map: Dict[str, str] = {
+            "codes": self.add_weight(f"{prefix}.codes", mod.codes_packed),
+            "scales": self.add_weight(f"{prefix}.scales", mod.scales),
+        }
+        if getattr(mod, "scale_row", None) is not None and mod.scales.dtype == torch.uint8:
+            w_map["scale_row"] = self.add_weight(f"{prefix}.scale_row", mod.scale_row)
+        attrs: Dict[str, Any] = {
+            "L": int(spec.L),
+            "V": int(spec.V),
+            "k_bits": int(spec.k_bits),
+            "tile_n": int(spec.tile_n),
+            "group_size": int(spec.group_size),
+            "codebook_mode": str(spec.codebook_mode),
+            "trellis_seed": int(spec.seed) & 0xFFFFFFFF,
+            "pre_rotated": False,
+            "out_features": int(mod.out_features),
+        }
+        if spec.use_fwht:
+            eff_bs = int(spec.fwht_block_size) if int(spec.fwht_block_size) > 0 else int(mod.in_features)
+            if eff_bs in (16, 32, 64, 128, 256, 512, 1024) and int(mod.in_features) % eff_bs == 0:
+                w_map["fwht_signs"] = self.add_fwht_signs(mod.in_features, spec.fwht_seed)
+                attrs["fwht_block_size"] = eff_bs
+            else:
+                w_dense = mod.dequantize_weight(dtype=torch.float32)
+                dense_map = {"weight": self.add_weight(f"{prefix}.weight", w_dense, force_f32=True)}
+                if mod.bias is not None:
+                    dense_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
+                return self.emit_op(
+                    "linear", [x_traced.kiri_tid], out_raw, weights=dense_map, out_name=f"{prefix}.out", sym_exprs=out_sym
+                )
+        if getattr(mod, "bias", None) is not None:
+            w_map["bias"] = self.add_weight(f"{prefix}.bias", mod.bias, force_f32=True)
+        if getattr(mod, "sp_vals", None) is not None and mod.sp_vals.numel() > 0:
+            w_map["sp_row_ptr"] = self.add_weight(f"{prefix}.sp_row_ptr", mod.sp_row_ptr)
+            w_map["sp_col_idx"] = self.add_weight(f"{prefix}.sp_col_idx", mod.sp_col_idx)
+            w_map["sp_vals"] = self.add_weight(f"{prefix}.sp_vals", mod.sp_vals)
+        return self.emit_op(
+            "trellis_linear",
             [x_traced.kiri_tid],
             out_raw,
             weights=w_map,
@@ -1488,7 +1554,8 @@ class _GraphBuilder:
         in_sym = self.get_sym_exprs(x_t.kiri_tid)
 
         if (
-            _is_seed_vq_linear(mod)
+            _is_trellis_vq_linear(mod)
+            or _is_seed_vq_linear(mod)
             or _is_quantized_linear(mod)
             or _is_lrq_linear(mod)
             or _is_shared_basis_linear(mod)
@@ -2084,7 +2151,8 @@ def _is_leaf_module(mod: nn.Module) -> bool:
     if _is_residual_bypass_block(mod) and getattr(mod, "mode", None) == "identity":
         return True
     if (
-        _is_seed_vq_linear(mod)
+        _is_trellis_vq_linear(mod)
+        or _is_seed_vq_linear(mod)
         or _is_seed_vq_conv1d(mod)
         or _is_seed_vq_embedding(mod)
         or _is_snake1d(mod)

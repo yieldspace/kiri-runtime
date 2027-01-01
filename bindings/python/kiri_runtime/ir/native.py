@@ -17,12 +17,13 @@ KIRI_OK = 0
 
 _BACKEND_NAME_TO_ID = {"auto": 0, "cpu": 1, "cuda": 2, "metal": 3, "webgpu": 4}
 _BACKEND_ID_TO_NAME = {v: k for k, v in _BACKEND_NAME_TO_ID.items()}
-_DTYPE_IDS = {"f32": 0, "f16": 1, "bf16": 2, "i8": 3, "u8": 4, "i32": 5, "i64": 6}
+_DTYPE_IDS = {"f32": 0, "f16": 1, "bf16": 2, "i8": 3, "u8": 4, "i32": 5, "i64": 6, "u16": 9}
 _KV_DTYPES = {**_DTYPE_IDS, "int8": 3, "int4": 7, "i4": 7, "paged": 8}
 _ID_TO_DTYPE = {v: k for k, v in _DTYPE_IDS.items()}
 _ABI_TYPES = {
     "f32": ctypes.c_float, "f16": ctypes.c_uint16, "bf16": ctypes.c_uint16,
     "i64": ctypes.c_int64, "i32": ctypes.c_int32, "i8": ctypes.c_int8, "u8": ctypes.c_uint8,
+    "u16": ctypes.c_uint16,
 }
 
 

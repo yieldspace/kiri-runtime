@@ -139,6 +139,15 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
   const in0 = inputShapes[0];
   const prefix = in0.slice(0, -1);
 
+  if (op === "trellis_linear") {
+    let outF = attrs.out_features;
+    if (!outF && weights.scales) {
+      const s = weightTensors.get(weights.scales);
+      if (s && s.shape.length >= 1) outF = s.shape[0];
+    }
+    if (!outF) throw new Error(`Cannot infer out_features for op '${op}'`);
+    return [...prefix, Number(outF)];
+  }
   if (op === "e8_linear" || op === "w4_linear" || op === "w8_linear" || op === "linear" || op === "licm_linear") {
     let outF = attrs.out_features;
     if (!outF) {
@@ -8277,6 +8286,77 @@ export class WebGpuGraphSession extends KiriWebSession {
             const nHead = Number(a.n_head ?? K);
             this._writeKernelUniform(uRec, [M, nHead, blockSize, K, K, inverse, xDt, 0]);
             step.gx = rt._fwhtGroups(nHead, blockSize);
+            step.gy = Math.max(1, M);
+          },
+        };
+        step.update();
+        this._gpuCompiledOps.push(step);
+        if (!tile && outIsF16) this._appendF16PostCast(out0, out0Name);
+        break;
+      }
+      case "trellis_linear": {
+        const L = Number(a.L ?? 12);
+        const kBits = Number(a.k_bits ?? 3);
+        const tileN = Number(a.tile_n ?? 256);
+        const groupSize = Number(a.group_size ?? 64);
+        const cbMode = String(a.codebook_mode ?? "ih4");
+        if (cbMode !== "ih4") throw new Error(`WebGPU trellis_linear supports codebook_mode='ih4' (got '${cbMode}')`);
+        const seed = Number(a.trellis_seed ?? 0x5452454C) >>> 0;
+        const signsKey = w.fwht_signs || w.signs;
+        const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !signsKey;
+        const codesBuf = this._getWeightBuf(w.codes || w.weight_codes);
+        const scalesKey = w.scales || w.weight_scales;
+        const scalesEntry = this._safetensors.tensors.get(scalesKey);
+        const scalesBuf = this._getWeightBuf(scalesKey);
+        const hasScaleRow = scalesEntry.dtype === "U8" && Boolean(w.scale_row);
+        const scaleRowBuf = hasScaleRow ? this._getWeightBuf(w.scale_row) : null;
+        const srDt = hasScaleRow ? dtypeCode(this._safetensors.tensors.get(w.scale_row).dtype) : 0;
+        const biasKey = w.bias;
+        const biasBuf = biasKey ? this._getWeightBuf(biasKey) : null;
+        const bDt = biasKey ? dtypeCode(this._safetensors.tensors.get(biasKey).dtype) : 0;
+        const sDt = dtypeCode(scalesEntry.dtype);
+        const signs = !preRotated && signsKey ? this._getWeightBuf(signsKey) : null;
+        const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
+        let matrixInput = inputSlice;
+        let matrixDt = xDt;
+        if (signs) {
+          const rotation = this._plan.rotations.get(op);
+          matrixInput = rotation ? this._kernelArenaSlice(rotation) : { buffer: this._gpuProjectionTmpBuf, offset: 0, size: align4(in0.numel * 4) };
+          const uFwht = this._allocKernelUniform();
+          const rotate = {
+            kind: "kernel",
+            pipeline: rt._fwhtPipeline(blockSize, xDt),
+            bindGroup: this._makeKernelBindGroup(uFwht.uBuf, inputSlice, signs, null, null, null, matrixInput),
+            gx: 1, gy: 1, gz: 1,
+            update: () => {
+              const inS = this._activeShapes.get(in0Name);
+              const K = inS[inS.length - 1];
+              const M = numelOf(inS) / K;
+              this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
+              rotate.gx = rt._fwhtGroups(K, blockSize);
+              rotate.gy = M;
+            },
+          };
+          rotate.update();
+          this._gpuCompiledOps.push(rotate);
+          matrixDt = KIRI_DT.F32;
+        }
+        const uRec = this._allocKernelUniform();
+        const p0 = (L & 0xFF) | ((kBits & 0xFF) << 8) | (1 << 16) | ((hasScaleRow ? 1 : 0) << 17) | ((biasBuf ? 1 : 0) << 18);
+        const p3 = (matrixDt & 0xF) | ((sDt & 0xF) << 4) | ((srDt & 0xF) << 8) | ((bDt & 0xF) << 12);
+        const step = {
+          kind: "kernel",
+          pipeline: rt._pipelines.get("trellis_linear"),
+          bindGroup: this._makeKernelBindGroup(uRec.uBuf, matrixInput, codesBuf, scalesBuf, scaleRowBuf, biasBuf, outputSlice),
+          gx: 1, gy: 1, gz: 1,
+          update: () => {
+            const inS = this._activeShapes.get(in0Name);
+            const outS = this._activeShapes.get(out0Name);
+            const K = inS[inS.length - 1];
+            const N = outS[outS.length - 1];
+            const M = numelOf(inS) / K;
+            this._writeKernelUniform(uRec, [M, N, K, p0, tileN, groupSize, p3, seed]);
+            step.gx = ceilDiv(N, tileN);
             step.gy = Math.max(1, M);
           },
         };

@@ -2162,6 +2162,320 @@ kernel void kiri_copy_cast(
         store_f32(dst, idx, d_dt, load_f32(src, idx, s_dt));
     }
 }
+
+// ============================================================================
+// KIRI-Trellis v1 (Output-Axis Bitshift-Trellis, V=2, zero-LUT ih4 or LUT)
+// ============================================================================
+
+struct TrellisParams {
+    uint M, N, K;
+    uint L, k_bits, tile_n, group_size, n_groups;
+    uint n_full, tb_full, tb_last;
+    uint64_t full_region;
+    uint codebook_mode, seed;
+    uint x_dt, s_dt, sr_dt, b_dt, out_dt, res_dt;
+    uint has_scale_row, has_bias, fused_act, fused_res;
+    float res_alpha;
+    uint _pad;
+};
+
+inline uint trellis_hash32(uint x, uint seed) {
+    uint h = (x ^ (seed * 0x9E3779B9u)) * 0x9E3779B1u + 0x85EBCA6Bu;
+    h = (h ^ (h >> 16u)) * 0x7FEB352Du;
+    h = (h ^ (h >> 15u)) * 0x846CA68Bu;
+    return h ^ (h >> 16u);
+}
+
+inline float2 trellis_decode_ih4(uint w, uint seed) {
+    uint h = trellis_hash32(w, seed);
+    int s0 = int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
+             int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu);
+    int s1 = int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
+             int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu);
+    const float sc = 0.10846522890932808f; // 1.0f / sqrtf(85.0f)
+    return float2((float(s0) - 30.0f) * sc, (float(s1) - 30.0f) * sc);
+}
+
+inline float trellis_load_scale(
+    device const uchar* scales, uint s_dt,
+    device const uchar* scale_row, uint sr_dt,
+    uint row, uint grp, uint n_groups, uint has_scale_row
+) {
+    uint64_t idx = uint64_t(row) * uint64_t(n_groups) + uint64_t(grp);
+    if (has_scale_row != 0u) {
+        float rs = load_f32(scale_row, uint64_t(row), sr_dt);
+        float q = float(scales[idx]);
+        // Match unpack_row_uint8_scales: float(half(rs * (q / 255.0f)))
+        return float(half(rs * (q * (1.0f / 255.0f))));
+    }
+    return load_f32(scales, idx, s_dt);
+}
+
+kernel void kiri_trellis_gemv_kpar(
+    device const uchar* x [[buffer(0)]],
+    device const uchar* codes [[buffer(1)]],
+    device const uchar* scales [[buffer(2)]],
+    device const uchar* scale_row [[buffer(3)]],
+    device const uchar* bias [[buffer(4)]],
+    device const float2* lut [[buffer(5)]],
+    device uchar* out [[buffer(6)]],
+    device const uchar* res [[buffer(7)]],
+    constant TrellisParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    uint sub_per_tile = (p.tile_n + 63u) / 64u;
+    uint tile_p = tgid.x / sub_per_tile;
+    uint sub_idx = tgid.x - tile_p * sub_per_tile;
+    uint m = tgid.y;
+    uint r0 = tile_p * p.tile_n;
+    if (m >= p.M || r0 >= p.N) return;
+
+    uint tx = tid3.x; // 0..31
+    uint ty = tid3.y; // 0..7
+    uint r1 = min(p.N, r0 + p.tile_n);
+    uint tile_steps = ((r1 - r0) + 1u) >> 1u;
+    uint t = sub_idx * 32u + tx;
+    bool valid_t = (t < tile_steps);
+
+    uint tb = (tile_p < p.n_full) ? p.tb_full : p.tb_last;
+    uint64_t tile_base = (tile_p < p.n_full)
+        ? (uint64_t(tile_p) * uint64_t(p.K) * uint64_t(p.tb_full))
+        : p.full_region;
+    uint w_mask = (1u << p.L) - 1u;
+    const bool use_ih4 = (p.codebook_mode == 1u);
+    const float ih4_sc = 0.10846522890932808f;
+
+    uint row0 = r0 + (t << 1u);
+    uint row1 = row0 + 1u;
+    bool has1 = valid_t && (row1 < r1);
+    uint bit_pos = t * p.k_bits;
+    uint byte_off = bit_pos >> 3u;
+    uint bit_off = bit_pos & 7u;
+    uint64_t x_row = uint64_t(m) * uint64_t(p.K);
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    if (valid_t) {
+        if (p.n_groups >= 8u) {
+            for (uint g = ty; g < p.n_groups; g += 8u) {
+                uint k0 = g * p.group_size;
+                uint k1 = min(p.K, k0 + p.group_size);
+                float gacc0 = 0.0f;
+                float gacc1 = 0.0f;
+                for (uint k = k0; k < k1; ++k) {
+                    device const uchar* ptr = codes + tile_base + uint64_t(k) * uint64_t(tb) + uint64_t(byte_off);
+                    uint word = uint(ptr[0]) | (uint(ptr[1]) << 8u) | (uint(ptr[2]) << 16u) | (uint(ptr[3]) << 24u);
+                    uint w = (word >> bit_off) & w_mask;
+                    float u0, u1;
+                    if (use_ih4) {
+                        uint h = trellis_hash32(w, p.seed);
+                        u0 = float(int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
+                                   int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30);
+                        u1 = float(int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
+                                   int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30);
+                    } else {
+                        float2 u = lut[w];
+                        u0 = u.x; u1 = u.y;
+                    }
+                    float xk = load_f32(x, x_row + uint64_t(k), p.x_dt);
+                    gacc0 = fma(xk, u0, gacc0);
+                    if (has1) gacc1 = fma(xk, u1, gacc1);
+                }
+                float s0 = trellis_load_scale(scales, p.s_dt, scale_row, p.sr_dt, row0, g, p.n_groups, p.has_scale_row);
+                float s1 = has1 ? trellis_load_scale(scales, p.s_dt, scale_row, p.sr_dt, row1, g, p.n_groups, p.has_scale_row) : 0.0f;
+                if (use_ih4) { s0 *= ih4_sc; s1 *= ih4_sc; }
+                acc0 = fma(gacc0, s0, acc0);
+                if (has1) acc1 = fma(gacc1, s1, acc1);
+            }
+        } else {
+            for (uint g = 0u; g < p.n_groups; ++g) {
+                uint k0 = g * p.group_size;
+                uint k1 = min(p.K, k0 + p.group_size);
+                float gacc0 = 0.0f;
+                float gacc1 = 0.0f;
+                for (uint k = k0 + ty; k < k1; k += 8u) {
+                    device const uchar* ptr = codes + tile_base + uint64_t(k) * uint64_t(tb) + uint64_t(byte_off);
+                    uint word = uint(ptr[0]) | (uint(ptr[1]) << 8u) | (uint(ptr[2]) << 16u) | (uint(ptr[3]) << 24u);
+                    uint w = (word >> bit_off) & w_mask;
+                    float u0, u1;
+                    if (use_ih4) {
+                        uint h = trellis_hash32(w, p.seed);
+                        u0 = float(int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
+                                   int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30);
+                        u1 = float(int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
+                                   int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30);
+                    } else {
+                        float2 u = lut[w];
+                        u0 = u.x; u1 = u.y;
+                    }
+                    float xk = load_f32(x, x_row + uint64_t(k), p.x_dt);
+                    gacc0 = fma(xk, u0, gacc0);
+                    if (has1) gacc1 = fma(xk, u1, gacc1);
+                }
+                float s0 = trellis_load_scale(scales, p.s_dt, scale_row, p.sr_dt, row0, g, p.n_groups, p.has_scale_row);
+                float s1 = has1 ? trellis_load_scale(scales, p.s_dt, scale_row, p.sr_dt, row1, g, p.n_groups, p.has_scale_row) : 0.0f;
+                if (use_ih4) { s0 *= ih4_sc; s1 *= ih4_sc; }
+                acc0 = fma(gacc0, s0, acc0);
+                if (has1) acc1 = fma(gacc1, s1, acc1);
+            }
+        }
+    }
+
+    threadgroup float sh0[8][32];
+    threadgroup float sh1[8][32];
+    sh0[ty][tx] = acc0;
+    sh1[ty][tx] = acc1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ty == 0u && valid_t) {
+        float sum0 = 0.0f, sum1 = 0.0f;
+        for (uint i = 0u; i < 8u; ++i) {
+            sum0 += sh0[i][tx];
+            sum1 += sh1[i][tx];
+        }
+        uint64_t y_row = uint64_t(m) * uint64_t(p.N);
+        float b0 = (p.has_bias != 0u) ? load_f32(bias, uint64_t(row0), p.b_dt) : 0.0f;
+        float v0 = apply_act(sum0 + b0, p.fused_act);
+        if (p.fused_res != 0u) v0 += p.res_alpha * load_f32(res, y_row + uint64_t(row0), p.res_dt);
+        store_f32(out, y_row + uint64_t(row0), p.out_dt, v0);
+        if (has1) {
+            float b1 = (p.has_bias != 0u) ? load_f32(bias, uint64_t(row1), p.b_dt) : 0.0f;
+            float v1 = apply_act(sum1 + b1, p.fused_act);
+            if (p.fused_res != 0u) v1 += p.res_alpha * load_f32(res, y_row + uint64_t(row1), p.res_dt);
+            store_f32(out, y_row + uint64_t(row1), p.out_dt, v1);
+        }
+    }
+}
+
+kernel void kiri_trellis_gemm_kpar(
+    device const uchar* x [[buffer(0)]],
+    device const uchar* codes [[buffer(1)]],
+    device const uchar* scales [[buffer(2)]],
+    device const uchar* scale_row [[buffer(3)]],
+    device const uchar* bias [[buffer(4)]],
+    device const float2* lut [[buffer(5)]],
+    device uchar* out [[buffer(6)]],
+    device const uchar* res [[buffer(7)]],
+    constant TrellisParams& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    uint sub_per_tile = (p.tile_n + 63u) / 64u;
+    uint tile_p = tgid.x / sub_per_tile;
+    uint sub_idx = tgid.x - tile_p * sub_per_tile;
+    uint m0 = tgid.y * 8u;
+    uint r0 = tile_p * p.tile_n;
+    if (m0 >= p.M || r0 >= p.N) return;
+    uint m_cnt = min(8u, p.M - m0);
+
+    uint tx = tid3.x; // 0..31
+    uint ty = tid3.y; // 0..3
+    uint lin = ty * 32u + tx; // 0..127
+    uint r1 = min(p.N, r0 + p.tile_n);
+    uint tile_steps = ((r1 - r0) + 1u) >> 1u;
+    uint t = sub_idx * 32u + tx;
+    bool valid_t = (t < tile_steps);
+
+    uint tb = (tile_p < p.n_full) ? p.tb_full : p.tb_last;
+    uint64_t tile_base = (tile_p < p.n_full)
+        ? (uint64_t(tile_p) * uint64_t(p.K) * uint64_t(p.tb_full))
+        : p.full_region;
+    uint w_mask = (1u << p.L) - 1u;
+    const bool use_ih4 = (p.codebook_mode == 1u);
+    const float ih4_sc = 0.10846522890932808f;
+
+    uint row0 = r0 + (t << 1u);
+    uint row1 = row0 + 1u;
+    bool has1 = valid_t && (row1 < r1);
+    uint bit_pos = t * p.k_bits;
+    uint byte_off = bit_pos >> 3u;
+    uint bit_off = bit_pos & 7u;
+
+    threadgroup float sx[8][64];
+    threadgroup float sh0[4][32];
+    threadgroup float sh1[4][32];
+
+    float acc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (uint g = 0u; g < p.n_groups; ++g) {
+        uint k0 = g * p.group_size;
+        uint k1 = min(p.K, k0 + p.group_size);
+        float gacc0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float gacc1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint kb = k0; kb < k1; kb += 64u) {
+            uint k_len = min(64u, k1 - kb);
+            uint total_x = m_cnt * k_len;
+            for (uint idx = lin; idx < total_x; idx += 128u) {
+                uint mi = idx / k_len;
+                uint kk = idx - mi * k_len;
+                sx[mi][kk] = load_f32(x, uint64_t(m0 + mi) * uint64_t(p.K) + uint64_t(kb + kk), p.x_dt);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (valid_t) {
+                for (uint kk = ty; kk < k_len; kk += 4u) {
+                    uint k = kb + kk;
+                    device const uchar* ptr = codes + tile_base + uint64_t(k) * uint64_t(tb) + uint64_t(byte_off);
+                    uint word = uint(ptr[0]) | (uint(ptr[1]) << 8u) | (uint(ptr[2]) << 16u) | (uint(ptr[3]) << 24u);
+                    uint w = (word >> bit_off) & w_mask;
+                    float u0, u1;
+                    if (use_ih4) {
+                        uint h = trellis_hash32(w, p.seed);
+                        u0 = float(int((h >>  0u) & 0xFu) + int((h >>  4u) & 0xFu) +
+                                   int((h >>  8u) & 0xFu) + int((h >> 12u) & 0xFu) - 30);
+                        u1 = float(int((h >> 16u) & 0xFu) + int((h >> 20u) & 0xFu) +
+                                   int((h >> 24u) & 0xFu) + int((h >> 28u) & 0xFu) - 30);
+                    } else {
+                        float2 u = lut[w];
+                        u0 = u.x; u1 = u.y;
+                    }
+                    for (uint mi = 0u; mi < 8u; ++mi) {
+                        if (mi < m_cnt) {
+                            float xk = sx[mi][kk];
+                            gacc0[mi] = fma(xk, u0, gacc0[mi]);
+                            if (has1) gacc1[mi] = fma(xk, u1, gacc1[mi]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (valid_t) {
+            float s0 = trellis_load_scale(scales, p.s_dt, scale_row, p.sr_dt, row0, g, p.n_groups, p.has_scale_row);
+            float s1 = has1 ? trellis_load_scale(scales, p.s_dt, scale_row, p.sr_dt, row1, g, p.n_groups, p.has_scale_row) : 0.0f;
+            if (use_ih4) { s0 *= ih4_sc; s1 *= ih4_sc; }
+            for (uint mi = 0u; mi < 8u; ++mi) {
+                if (mi < m_cnt) {
+                    acc0[mi] = fma(gacc0[mi], s0, acc0[mi]);
+                    if (has1) acc1[mi] = fma(gacc1[mi], s1, acc1[mi]);
+                }
+            }
+        }
+    }
+
+    float b0 = (valid_t && p.has_bias != 0u) ? load_f32(bias, uint64_t(row0), p.b_dt) : 0.0f;
+    float b1 = (valid_t && p.has_bias != 0u && has1) ? load_f32(bias, uint64_t(row1), p.b_dt) : 0.0f;
+    for (uint mi = 0u; mi < m_cnt; ++mi) {
+        sh0[ty][tx] = acc0[mi];
+        sh1[ty][tx] = acc1[mi];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ty == 0u && valid_t) {
+            float sum0 = sh0[0][tx] + sh0[1][tx] + sh0[2][tx] + sh0[3][tx];
+            float sum1 = sh1[0][tx] + sh1[1][tx] + sh1[2][tx] + sh1[3][tx];
+            uint64_t y_row = uint64_t(m0 + mi) * uint64_t(p.N);
+            float v0 = apply_act(sum0 + b0, p.fused_act);
+            if (p.fused_res != 0u) v0 += p.res_alpha * load_f32(res, y_row + uint64_t(row0), p.res_dt);
+            store_f32(out, y_row + uint64_t(row0), p.out_dt, v0);
+            if (has1) {
+                float v1 = apply_act(sum1 + b1, p.fused_act);
+                if (p.fused_res != 0u) v1 += p.res_alpha * load_f32(res, y_row + uint64_t(row1), p.res_dt);
+                store_f32(out, y_row + uint64_t(row1), p.out_dt, v1);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 )METAL";
 
 } // namespace kiri::metal

@@ -24,6 +24,7 @@ inline size_t dtype_nbytes(KiriDType dt) {
         case KIRI_DTYPE_U8:   return 1;
         case KIRI_DTYPE_I32:  return 4;
         case KIRI_DTYPE_I64:  return 8;
+        case KIRI_DTYPE_U16:  return 2;
         default:              return 0;
     }
 }
@@ -49,6 +50,9 @@ inline bool parse_dtype(StrView s, KiriDType& out) {
     }
     if (s == "i64" || s == "I64" || s == "int64" || s == "INT64") {
         out = KIRI_DTYPE_I64; return true;
+    }
+    if (s == "u16" || s == "U16" || s == "uint16" || s == "UINT16") {
+        out = KIRI_DTYPE_U16; return true;
     }
     return false;
 }

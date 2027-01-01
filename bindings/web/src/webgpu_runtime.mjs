@@ -85,6 +85,7 @@ const PIPELINE_NAMES = Object.freeze([
   "e8_vectors",
   "fwht_block",
   "fwht_e8_linear",
+  "trellis_linear",
   "lrq_u_add",
   "dense_single",
   "gemv_tail",

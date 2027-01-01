@@ -24,6 +24,7 @@ CORE_FILES: Tuple[str, ...] = (
     "core/kiri_common.hpp",
     "core/kiri_wasm_compat.hpp",
     "core/kiri_e8_decode.hpp",
+    "core/kiri_trellis_decode.hpp",
     "core/kiri_wasm_simd.hpp",
     "core/kiri_graph_ir.hpp",
     "core/kiri_safetensors.hpp",
