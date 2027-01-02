@@ -18,13 +18,12 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from kiri_runtime import BundleSession, export_kiri_bundle
-from kiri_runtime.ir.native import NativeSession
+from kiri_runtime import Session, export_kiri_bundle
 
 
 def _available_device_names() -> List[str]:
     names = ["cpu"]
-    avail = NativeSession.available_backends()
+    avail = Session.available_backends()
     for dev in ("metal", "cuda"):
         if dev in avail:
             names.append(dev)
@@ -68,7 +67,7 @@ def _build_layers(n_out: int, k_in: int, seed: int = 0):
     return t_mod.eval(), e_mod.eval()
 
 
-def _bench_session(sess: BundleSession, x_np: np.ndarray, warmup: int, iters: int) -> tuple[np.ndarray, float]:
+def _bench_session(sess: Session, x_np: np.ndarray, warmup: int, iters: int) -> tuple[np.ndarray, float]:
     out = sess.call("main", {"x": x_np})
     y = np.asarray(next(iter(out.values())), dtype=np.float32)
     for _ in range(warmup):
@@ -93,7 +92,7 @@ def main() -> None:
     shapes = [(int(s.split("x")[0]), int(s.split("x")[1])) for s in args.shapes.split(",") if s.strip()]
     ms = [int(m.strip()) for m in args.ms.split(",") if m.strip()]
 
-    print(f"Available backends: {NativeSession.available_backends()}")
+    print(f"Available backends: {Session.available_backends()}")
     print(f"Benchmarking devices: {devices}, shapes: {shapes}, M: {ms}\n")
 
     failures = 0
@@ -124,8 +123,8 @@ def main() -> None:
 
                 for dev in devices:
                     iters = args.iters if dev != "cpu" or m == 1 else max(10, args.iters // 2)
-                    t_sess = BundleSession.load(t_dir, device=dev)
-                    e_sess = BundleSession.load(e_dir, device=dev)
+                    t_sess = Session.load(t_dir, device=dev)
+                    e_sess = Session.load(e_dir, device=dev)
                     t_y, t_ms = _bench_session(t_sess, x_np, args.warmup, iters)
                     e_y, e_ms = _bench_session(e_sess, x_np, args.warmup, iters)
                     t_err = float(np.max(np.abs(t_y - t_ref)))

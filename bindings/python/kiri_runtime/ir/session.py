@@ -1,4 +1,4 @@
-"""Zero-PyTorch Multi-Function Graph IR v2 `BundleSession` and generic pipeline drivers.
+"""Zero-PyTorch Unified Graph IR `Session` and generic pipeline drivers.
 
 Requires only NumPy and the Python standard library (`mmap`, `json`, `pathlib`).
 Never imports `torch` or `safetensors`.
@@ -15,7 +15,7 @@ from typing import Any, BinaryIO, Callable, Dict, List, Mapping, Optional, Seque
 
 import numpy as np
 
-from kiri_runtime.ir.native import NativeSession, _exclusive
+from kiri_runtime.ir._native import _NativeSession, _exclusive
 
 _IR_TO_NP_DTYPE: Dict[str, Any] = {
     "f32": np.float32,
@@ -34,47 +34,36 @@ _IR_TO_NP_DTYPE: Dict[str, Any] = {
 
 
 def _normalize_bundle_doc(doc: Mapping[str, Any]) -> Dict[str, Any]:
-    """Normalize a v1 or v2 `kiri_graph.json` dict into canonical v2 bundle form."""
+    """Validate and normalize a KIRI Graph IR `kiri_graph.json` dict."""
     if not isinstance(doc, Mapping):
         raise ValueError("Graph IR document must be a JSON object")
 
-    version = int(doc.get("version", 1))
-    if version == 2 or ("functions" in doc and isinstance(doc["functions"], Mapping)):
-        raw_fns = doc.get("functions")
-        if not isinstance(raw_fns, Mapping) or not raw_fns:
-            raise ValueError("Graph IR v2 bundle must contain a non-empty 'functions' mapping")
-        functions = {str(k): dict(v) for k, v in raw_fns.items()}
-        default_fn = str(doc.get("default_function") or next(iter(functions.keys())))
-        if default_fn not in functions:
-            raise ValueError(
-                f"default_function={default_fn!r} not found in bundle functions {list(functions.keys())}"
-            )
-        pipeline = (
-            dict(doc["pipeline"])
-            if isinstance(doc.get("pipeline"), Mapping)
-            else {"type": "single", "function": default_fn}
-        )
-        metadata = dict(doc["metadata"]) if isinstance(doc.get("metadata"), Mapping) else {}
-        return {
-            "format": str(doc.get("format", "kiri_graph_ir")),
-            "version": 2,
-            "name": str(doc.get("name", "bundle")),
-            "default_function": default_fn,
-            "functions": functions,
-            "pipeline": pipeline,
-            "metadata": metadata,
-        }
+    raw_ver = doc.get("version")
+    if raw_ver is not None and int(raw_ver) != 2:
+        raise ValueError(f"Unsupported Graph IR version {raw_ver!r} (expected version 2)")
 
-    # Backward-compatible v1 single-function graph
-    fn_doc = dict(doc)
+    raw_fns = doc.get("functions")
+    if not isinstance(raw_fns, Mapping) or not raw_fns:
+        raise ValueError("Graph IR document must contain a non-empty 'functions' mapping")
+    functions = {str(k): dict(v) for k, v in raw_fns.items()}
+    default_fn = str(doc.get("default_function") or next(iter(functions.keys())))
+    if default_fn not in functions:
+        raise ValueError(
+            f"default_function={default_fn!r} not found in Graph IR functions {list(functions.keys())}"
+        )
+    pipeline = (
+        dict(doc["pipeline"])
+        if isinstance(doc.get("pipeline"), Mapping)
+        else {"type": "single", "function": default_fn}
+    )
     metadata = dict(doc["metadata"]) if isinstance(doc.get("metadata"), Mapping) else {}
     return {
         "format": str(doc.get("format", "kiri_graph_ir")),
-        "version": 1,
-        "name": str(doc.get("name", "model")),
-        "default_function": "main",
-        "functions": {"main": fn_doc},
-        "pipeline": {"type": "single", "function": "main"},
+        "version": 2,
+        "name": str(doc.get("name", "bundle")),
+        "default_function": default_fn,
+        "functions": functions,
+        "pipeline": pipeline,
         "metadata": metadata,
     }
 
@@ -251,18 +240,19 @@ def _slice_leading_frames(enc_frames: np.ndarray, count: int) -> np.ndarray:
     return enc_frames[:count]
 
 
-class BundleSession:
-    """Zero-PyTorch Multi-Function Graph IR v2 session with generic dynamic pipeline drivers.
+class Session:
+    """Zero-PyTorch Unified Graph IR execution session (single-function v1 & multi-function v2).
 
     Memory-maps `model.safetensors` ONCE and shares it zero-copy across all function
-    `NativeSession` instances via `kiri_session_load_memory`. Backward-compatible with
-    both v1 single-function and v2 multi-function `kiri_graph.json` files.
+    graphs via `libkiri_runtime`. Supports direct `run(inputs)` on the default function,
+    named `call(fn_name, inputs)`, native autoregressive `generate(...)`, and dynamic
+    pipelines (`run_pipeline`, `step_chunk`, `tdt_decode_frames`).
     """
 
     def __init__(
         self,
         bundle_doc: Dict[str, Any],
-        sessions: Dict[str, NativeSession],
+        sessions: Dict[str, _NativeSession],
         *,
         mmap_obj: Optional[mmap.mmap] = None,
         file_obj: Optional[BinaryIO] = None,
@@ -271,7 +261,7 @@ class BundleSession:
         # A pipeline calls other public methods while owning the whole step.
         self._lock = threading.RLock()
         self._doc = bundle_doc
-        self._sessions: Dict[str, NativeSession] = sessions
+        self._sessions: Dict[str, _NativeSession] = sessions
         self._mmap: Optional[mmap.mmap] = mmap_obj
         self._file: Optional[BinaryIO] = file_obj
         self._pinned_weights: Optional[Any] = pinned_weights
@@ -283,6 +273,21 @@ class BundleSession:
         self._streaming_states: Optional[Dict[str, np.ndarray]] = None
         self._streaming_tdt_state: Optional[Dict[str, Any]] = None
         self._decode_state: Dict[str, Tuple[int, Dict[str, np.ndarray]]] = {}
+
+    @classmethod
+    def is_available(cls, lib_path: Optional[Union[str, Path]] = None) -> bool:
+        """Return True if the native `libkiri_runtime` shared library can be loaded."""
+        return _NativeSession.is_available(lib_path)
+
+    @classmethod
+    def available_backends(cls, lib_path: Optional[Union[str, Path]] = None) -> List[str]:
+        """Return compiled & available hardware backends (e.g. ['cpu', 'metal', 'cuda'])."""
+        return _NativeSession.available_backends(lib_path)
+
+    @classmethod
+    def device_name_for(cls, device: str, lib_path: Optional[Union[str, Path]] = None) -> str:
+        """Return human-readable hardware device name for a backend selector."""
+        return _NativeSession.device_name_for(device, lib_path)
 
     @classmethod
     def load(
@@ -299,7 +304,7 @@ class BundleSession:
         kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
-    ) -> "BundleSession":
+    ) -> "Session":
         """Load a v1 or v2 KIRI Graph IR bundle from disk with a single shared mmap."""
         gp = Path(graph_path)
         if gp.is_dir():
@@ -318,12 +323,12 @@ class BundleSession:
 
         file_obj = open(wp, "rb")
         mmap_obj: Optional[mmap.mmap] = None
-        sessions: Dict[str, NativeSession] = {}
+        sessions: Dict[str, _NativeSession] = {}
         try:
             mmap_obj = mmap.mmap(file_obj.fileno(), 0, access=mmap.ACCESS_READ)
             for fn_name, fn_doc in bundle_doc["functions"].items():
                 fn_json_bytes = json.dumps(fn_doc, separators=(",", ":")).encode("utf-8")
-                sessions[fn_name] = NativeSession.from_memory(
+                sessions[fn_name] = _NativeSession.from_memory(
                     fn_json_bytes,
                     mmap_obj,
                     copy_weights=False,
@@ -354,7 +359,7 @@ class BundleSession:
     @classmethod
     def from_memory(
         cls,
-        graph_json: Union[bytes, bytearray, str, Mapping[str, Any]],
+        graph_json: Union[bytes, bytearray, memoryview, str, Mapping[str, Any]],
         weights_buf: Union[bytes, bytearray, memoryview, np.ndarray, Any],
         *,
         copy_weights: bool = False,
@@ -367,8 +372,8 @@ class BundleSession:
         kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
-    ) -> "BundleSession":
-        """Load a v1 or v2 KIRI Graph IR bundle directly from in-memory buffers."""
+    ) -> "Session":
+        """Load a v1 or v2 KIRI Graph IR session directly from in-memory buffers."""
         if isinstance(graph_json, Mapping):
             raw_doc = graph_json
         elif isinstance(graph_json, str):
@@ -377,11 +382,11 @@ class BundleSession:
             raw_doc = json.loads(bytes(graph_json).decode("utf-8"))
 
         bundle_doc = _normalize_bundle_doc(raw_doc)
-        sessions: Dict[str, NativeSession] = {}
+        sessions: Dict[str, _NativeSession] = {}
         try:
             for fn_name, fn_doc in bundle_doc["functions"].items():
                 fn_json_bytes = json.dumps(fn_doc, separators=(",", ":")).encode("utf-8")
-                sessions[fn_name] = NativeSession.from_memory(
+                sessions[fn_name] = _NativeSession.from_memory(
                     fn_json_bytes,
                     weights_buf,
                     copy_weights=copy_weights,
@@ -403,9 +408,46 @@ class BundleSession:
 
         return cls(bundle_doc, sessions, pinned_weights=None if copy_weights else weights_buf)
 
+    @classmethod
+    def load_memory(
+        cls,
+        graph_json: Union[bytes, bytearray, memoryview, str, Mapping[str, Any]],
+        weights_bytes: Union[bytes, bytearray, memoryview, np.ndarray, Any],
+        *,
+        copy_weights: bool = True,
+        device: str = "auto",
+        device_id: int = 0,
+        enable_fusion: bool = True,
+        enable_repack: bool = True,
+        enable_graph_capture: bool = True,
+        enable_l2_pin: bool = True,
+        kv_cache_dtype: Optional[Union[str, int]] = None,
+        num_threads: int = 0,
+        lib_path: Optional[Union[str, Path]] = None,
+    ) -> "Session":
+        """Convenience wrapper around `from_memory(..., copy_weights=True)`."""
+        return cls.from_memory(
+            graph_json,
+            weights_bytes,
+            copy_weights=copy_weights,
+            device=device,
+            device_id=device_id,
+            enable_fusion=enable_fusion,
+            enable_repack=enable_repack,
+            enable_graph_capture=enable_graph_capture,
+            enable_l2_pin=enable_l2_pin,
+            kv_cache_dtype=kv_cache_dtype,
+            num_threads=num_threads,
+            lib_path=lib_path,
+        )
+
     # ------------------------------------------------------------------
     # Properties & Introspection
     # ------------------------------------------------------------------
+
+    @property
+    def abi_version(self) -> int:
+        return self.get_session(self.default_function).abi_version
 
     @property
     def function_names(self) -> List[str]:
@@ -414,6 +456,22 @@ class BundleSession:
     @property
     def default_function(self) -> str:
         return str(self._doc["default_function"])
+
+    @property
+    def input_names(self) -> List[str]:
+        return self.get_session(self.default_function).input_names
+
+    @property
+    def output_names(self) -> List[str]:
+        return self.get_session(self.default_function).output_names
+
+    @property
+    def input_dtypes(self) -> Dict[str, str]:
+        return self.get_session(self.default_function).input_dtypes
+
+    @property
+    def output_dtypes(self) -> Dict[str, str]:
+        return self.get_session(self.default_function).output_dtypes
 
     @property
     def backend(self) -> str:
@@ -435,12 +493,22 @@ class BundleSession:
     def metadata(self) -> Dict[str, Any]:
         return dict(self._doc["metadata"])
 
-    def get_session(self, fn_name: str) -> NativeSession:
+    def get_session(self, fn_name: str) -> _NativeSession:
         if fn_name not in self._sessions:
             raise KeyError(
-                f"Unknown bundle function {fn_name!r}; available: {list(self._sessions.keys())}"
+                f"Unknown session function {fn_name!r}; available: {list(self._sessions.keys())}"
             )
         return self._sessions[fn_name]
+
+    @_exclusive
+    def kv_cache_stats(self, fn_name: Optional[str] = None) -> Dict[str, int]:
+        """Return committed KV payload and page counts for `fn_name` (defaults to `default_function`)."""
+        return self.get_session(fn_name or self.default_function).kv_cache_stats()
+
+    @_exclusive
+    def fusion_stats(self, fn_name: Optional[str] = None) -> Dict[str, int]:
+        """Return runtime graph fusion statistics for `fn_name` (defaults to `default_function`)."""
+        return self.get_session(fn_name or self.default_function).fusion_stats()
 
     @_exclusive
     def stats(self) -> Dict[str, Any]:
@@ -466,9 +534,26 @@ class BundleSession:
             total_cpu_fallback += int(st["cpu_fallback_ops"])
             total_allocs += int(st["run_alloc_count"])
             weight_mmap_bytes = max(weight_mmap_bytes, int(st["weight_mmap_bytes"]))
+        def_st = per_fn.get(self.default_function, {})
         return {
             "backend": self.backend,
             "device_name": self.device_name,
+            "arena_bytes": int(def_st.get("arena_bytes", total_arena)),
+            "naive_bytes": int(def_st.get("naive_bytes", total_naive)),
+            "repacked_bytes": int(def_st.get("repacked_bytes", total_repacked)),
+            "scratch_bytes": int(def_st.get("scratch_bytes", 0)),
+            "num_tensors": int(def_st.get("num_tensors", 0)),
+            "num_slots": int(def_st.get("num_slots", 0)),
+            "ops_before": int(def_st.get("ops_before", total_ops_before)),
+            "ops_after": int(def_st.get("ops_after", total_ops_after)),
+            "num_ops": int(def_st.get("num_ops", total_ops_after)),
+            "zero_copy_reshapes": int(def_st.get("zero_copy_reshapes", 0)),
+            "fused_residual_rms": int(def_st.get("fused_residual_rms", 0)),
+            "fused_swiglu": int(def_st.get("fused_swiglu", 0)),
+            "fused_horiz_linears": int(def_st.get("fused_horiz_linears", 0)),
+            "gpu_ops_dispatched": int(def_st.get("gpu_ops_dispatched", total_gpu_ops)),
+            "cpu_fallback_ops": int(def_st.get("cpu_fallback_ops", total_cpu_fallback)),
+            "run_alloc_count": int(def_st.get("run_alloc_count", total_allocs)),
             "total_arena_bytes": total_arena,
             "total_naive_bytes": total_naive,
             "weight_mmap_bytes": weight_mmap_bytes,
@@ -497,7 +582,16 @@ class BundleSession:
             total_ops += int(st["num_ops"])
             total_allocs += int(st["run_alloc_count"])
             weight_mmap_bytes = max(weight_mmap_bytes, int(st["weight_mmap_bytes"]))
+        def_st = per_fn.get(self.default_function, {})
         return {
+            "arena_bytes": int(def_st.get("arena_bytes", total_arena)),
+            "naive_bytes": int(def_st.get("naive_bytes", total_naive)),
+            "num_ops": int(def_st.get("num_ops", total_ops)),
+            "num_tensors": int(def_st.get("num_tensors", 0)),
+            "num_slots": int(def_st.get("num_slots", 0)),
+            "run_alloc_count": int(def_st.get("run_alloc_count", total_allocs)),
+            "gpu_ops_dispatched": int(def_st.get("gpu_ops_dispatched", 0)),
+            "cpu_fallback_ops": int(def_st.get("cpu_fallback_ops", 0)),
             "total_arena_bytes": total_arena,
             "total_naive_bytes": total_naive,
             "weight_mmap_bytes": weight_mmap_bytes,
@@ -511,10 +605,30 @@ class BundleSession:
     # ------------------------------------------------------------------
 
     @_exclusive
-    def call(self, fn_name: str, inputs: Mapping[str, Any]) -> Dict[str, np.ndarray]:
-        """Execute a single named function in the bundle and return NumPy outputs."""
+    def run(
+        self,
+        inputs: Mapping[str, Any],
+        *,
+        fn_name: Optional[str] = None,
+        as_torch: bool = False,
+        reuse_inputs: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute `fn_name` (defaults to `default_function`) and return outputs."""
+        sess = self.get_session(fn_name or self.default_function)
+        return sess.run(dict(inputs), as_torch=as_torch, reuse_inputs=reuse_inputs)
+
+    @_exclusive
+    def call(
+        self,
+        fn_name: str,
+        inputs: Mapping[str, Any],
+        *,
+        as_torch: bool = False,
+        reuse_inputs: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute a single named function in the session and return outputs."""
         sess = self.get_session(fn_name)
-        return sess.run(dict(inputs))
+        return sess.run(dict(inputs), as_torch=as_torch, reuse_inputs=reuse_inputs)
 
     @_exclusive
     def reset_state(self) -> None:
@@ -1054,6 +1168,29 @@ class BundleSession:
         res = self._run_autoregressive({eff_tok_in: [int(t) for t in prompt_ids]}, cfg)
         return [int(t) for t in res["tokens"]]
 
+    def generate_greedy(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        token_input: Optional[str] = None,
+        pos_input: Optional[str] = None,
+        logits_output: Optional[str] = None,
+        stop_ids: Optional[Sequence[int]] = None,
+        max_new_tokens: int = 64,
+        reset: bool = True,
+    ) -> List[int]:
+        """Greedy autoregressive token generation (`temperature=0.0`)."""
+        return self.generate(
+            prompt_ids,
+            token_input=token_input,
+            pos_input=pos_input,
+            logits_output=logits_output,
+            stop_ids=stop_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=0.0,
+            reset=reset,
+        )
+
     @_exclusive
     def run_pipeline(
         self,
@@ -1137,7 +1274,7 @@ class BundleSession:
 
     @_exclusive
     def close(self) -> None:
-        """Close all function NativeSessions before releasing the shared mmap."""
+        """Close all function native handles before releasing the shared mmap."""
         for sess in self._sessions.values():
             sess.close()
         self._sessions.clear()
@@ -1152,7 +1289,7 @@ class BundleSession:
             self._file.close()
             self._file = None
 
-    def __enter__(self) -> "BundleSession":
+    def __enter__(self) -> "Session":
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -1165,4 +1302,4 @@ class BundleSession:
             pass
 
 
-__all__ = ["BundleSession"]
+__all__ = ["Session"]

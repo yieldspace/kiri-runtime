@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * kiri_graph_ir.hpp — Zero-dependency C++20 JSON parser, KIRI Graph IR v1 structs,
+ * kiri_graph_ir.hpp — Zero-dependency C++20 JSON parser, KIRI Graph IR structs,
  * and Exact Static Arena Memory Planner (`plan_static_arena`).
  */
 
@@ -473,7 +473,7 @@ inline bool parse(StrView src, Value& out, Str& err) {
 } // namespace json
 
 // =========================================================================
-// KIRI Graph IR v1 Structs
+// KIRI Graph IR Structs
 // =========================================================================
 
 struct TensorDesc {
@@ -510,7 +510,7 @@ struct OpDesc {
 
 struct GraphIR {
     Str format = "kiri_graph_ir";
-    int version = 1;
+    int version = 2;
     Str name;
     size_t arena_bytes = 0;
     uint64_t naive_bytes = 0;
@@ -948,16 +948,34 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
         graph.format = fmt->str_val;
     }
 
-    if (const json::Value* v = root.find("version"); v && (!v->is_int() || v->as_int() != 1)) {
+    if (const json::Value* v = root.find("version"); v && (!v->is_int() || v->as_int() != 2)) {
         err = "Invalid or unsupported graph version";
         return false;
     }
-    graph.version = 1;
-    graph.name = root.get_string("name", "kiri_model");
-    int64_t ab = root.get_int("arena_bytes", 0);
-    int64_t nb = root.get_int("naive_bytes", 0);
-    if ((root.find("arena_bytes") && !root.find("arena_bytes")->is_int()) ||
-        (root.find("naive_bytes") && !root.find("naive_bytes")->is_int()) ||
+    graph.version = 2;
+
+    // Resolve canonical Graph IR (`functions` map + `default_function`) or an extracted function subgraph.
+    const json::Value* fn_root_ptr = &root;
+    if (const json::Value* fns_v = root.find("functions")) {
+        if (!fns_v->is_object() || fns_v->obj_val.empty()) {
+            err = "Graph IR must contain a non-empty 'functions' object";
+            return false;
+        }
+        Str def_fn = root.get_string("default_function", fns_v->obj_val.front().first);
+        const json::Value* target_fn = fns_v->find(def_fn);
+        if (!target_fn || !target_fn->is_object()) {
+            err = "default_function '" + def_fn + "' not found in 'functions'";
+            return false;
+        }
+        fn_root_ptr = target_fn;
+    }
+    const json::Value& fn_root = *fn_root_ptr;
+
+    graph.name = fn_root.get_string("name", root.get_string("name", "kiri_model"));
+    int64_t ab = fn_root.get_int("arena_bytes", 0);
+    int64_t nb = fn_root.get_int("naive_bytes", 0);
+    if ((fn_root.find("arena_bytes") && !fn_root.find("arena_bytes")->is_int()) ||
+        (fn_root.find("naive_bytes") && !fn_root.find("naive_bytes")->is_int()) ||
         ab < 0 || nb < 0 ||
         static_cast<uint64_t>(ab) > max_buffer_bytes()) {
         err = "Invalid graph byte size";
@@ -967,7 +985,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     graph.naive_bytes = nb > 0 ? static_cast<uint64_t>(nb) : 0;
 
     graph.max_dims.clear();
-    if (const json::Value* md_v = root.find("max_dims")) {
+    if (const json::Value* md_v = fn_root.find("max_dims")) {
         if (!md_v->is_object()) {
             err = "'max_dims' must be a JSON object";
             return false;
@@ -1013,7 +1031,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     };
 
     // Parse "tensors"
-    if (const json::Value* tensors_v = root.find("tensors")) {
+    if (const json::Value* tensors_v = fn_root.find("tensors")) {
         if (!tensors_v->is_array()) {
             err = "'tensors' must be an array";
             return false;
@@ -1026,7 +1044,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     }
 
     // Parse "inputs"
-    if (const json::Value* inputs_v = root.find("inputs")) {
+    if (const json::Value* inputs_v = fn_root.find("inputs")) {
         if (!inputs_v->is_array()) {
             err = "'inputs' must be an array";
             return false;
@@ -1045,7 +1063,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     }
 
     // Parse "outputs"
-    if (const json::Value* outputs_v = root.find("outputs")) {
+    if (const json::Value* outputs_v = fn_root.find("outputs")) {
         if (!outputs_v->is_array()) {
             err = "'outputs' must be an array";
             return false;
@@ -1064,7 +1082,7 @@ inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     }
 
     // Parse "ops"
-    const json::Value* ops_v = root.find("ops");
+    const json::Value* ops_v = fn_root.find("ops");
     if (!ops_v || !ops_v->is_array()) {
         err = "'ops' must be an array";
         return false;

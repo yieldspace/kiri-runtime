@@ -1,4 +1,4 @@
-"""Standalone verification suite for `kiri_runtime` (Python + PyTorch + Graph IR + NativeSession)."""
+"""Standalone verification suite for `kiri_runtime` (Python + PyTorch + Graph IR + Session)."""
 
 from __future__ import annotations
 
@@ -24,15 +24,13 @@ if str(PKG_ROOT) not in sys.path:
 import kiri_runtime as kr
 from kiri_runtime import (
     AffineBypassFFN,
-    BaseWeightVault,
     BlockContract,
-    CartridgeRuntime,
     ISTFT,
     KVCacheUpdate,
     LengthRegulate,
     LICMCachedLinear,
     LRQLinear,
-    NativeSession,
+    Session,
     QuantSpec,
     QuantizedEmbedding,
     QuantizedLinear,
@@ -45,10 +43,8 @@ from kiri_runtime import (
     SharedBasisLinear,
     SharedBasisTable,
     SubBlockBypass,
-    export_kiri_graph,
-    inspect,
+    export_kiri_bundle,
     kernel_status,
-    load,
     merge_e8_2p0_nested,
     pack_block_codes,
     plan_static_arena,
@@ -58,6 +54,22 @@ from kiri_runtime import (
     shared_basis_scope,
     split_e8_2p0_nested,
 )
+
+
+def export_kiri_graph(model, example_inputs, out_dir, *, name="model", **kwargs):
+    """Test helper exporting a single-function model via canonical `export_kiri_bundle`."""
+    res = export_kiri_bundle(
+        {"main": {"model": model, "example_inputs": example_inputs, **kwargs}},
+        out_dir,
+        name=name,
+    )
+    fn_stats = res["functions"]["main"]
+    return {
+        "graph_path": res["graph_path"],
+        "weights_path": res["weights_path"],
+        **fn_stats,
+        "graph": res["graph"]["functions"]["main"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +161,7 @@ def test_zero_kiri_imports_ast_and_subprocess():
         "import sys\n"
         f"sys.path.insert(0, {str(PKG_ROOT)!r})\n"
         "import kiri_runtime\n"
-        "from kiri_runtime import load, inspect, export_kiri_graph, plan_static_arena, NativeSession\n"
+        "from kiri_runtime import Session, export_kiri_bundle, plan_static_arena\n"
         "from kiri_runtime import SeedVQLinear, QuantizedLinear, LRQLinear, SharedBasisLinear, AffineBypassFFN, LICMCachedLinear\n"
         "bad = [m for m in sys.modules if m == 'kiri' or m.startswith('kiri.')]\n"
         "assert not bad, f'Found forbidden kiri modules in sys.modules: {bad}'\n"
@@ -282,90 +294,6 @@ def test_compiled_and_structural_layers():
 
 
 # ---------------------------------------------------------------------------
-# 3. Checkpoint `load()` & `inspect()` Roundtrip
-# ---------------------------------------------------------------------------
-
-def test_checkpoint_load_and_inspect_standalone():
-    class TinyBlock(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.emb = nn.Embedding(32, 64)
-            self.fc1 = nn.Linear(64, 64)
-            self.fc2 = nn.Linear(64, 32)
-
-        def forward(self, ids: torch.Tensor) -> torch.Tensor:
-            return self.fc2(F.silu(self.fc1(self.emb(ids))))
-
-    model = TinyBlock().eval()
-    model.emb = QuantizedEmbedding.from_embedding(model.emb, bits=4, group_size=16)
-    model.fc1 = _make_seed_vq_linear(64, 64, mode="e8_2p0", use_fwht=True, fwht_block_size=64, seed=31)
-    model.fc2 = _make_quant_linear(64, 32, bits=4, group_size=32, symmetric=True, seed=32)
-
-    ids = torch.tensor([[1, 5, 12, 3]], dtype=torch.long)
-    with torch.no_grad():
-        y_expected = model(ids)
-
-    with tempfile.TemporaryDirectory() as td:
-        ckpt = Path(td)
-        structure = {
-            "format_version": "4.1",
-            "arch_backend": "custom",
-            "model_class": "TinyBlock",
-            "shards": ["model.safetensors"],
-            "modules": {
-                "emb": {"type": "QuantizedEmbedding", "num_embeddings": 32, "embedding_dim": 64, "bits": 4, "group_size": 16},
-                "fc1": {
-                    "type": "SeedVQLinear",
-                    "in_features": 64,
-                    "out_features": 64,
-                    "has_bias": True,
-                    "spec": {
-                        "mode": "e8_2p0",
-                        "block_dim": 8,
-                        "bits_per_block": 16,
-                        "group_size": 64,
-                        "scale_bits": 16,
-                        "use_fwht": True,
-                        "fwht_block_size": 64,
-                        "fwht_seed": 7,
-                    },
-                },
-                "fc2": {
-                    "type": "QuantizedLinear",
-                    "in_features": 64,
-                    "out_features": 32,
-                    "has_bias": True,
-                    "spec": {"bits": 4, "group_size": 32, "symmetric": True, "scale_bits": 16, "zp_bits": 16},
-                },
-            },
-            "tied_weights": {},
-            "attr_patches": {},
-            "rebuild_rules": [],
-        }
-        (ckpt / "kiri_structure.json").write_text(json.dumps(structure, indent=2), encoding="utf-8")
-        save_file({k: v.detach().cpu().contiguous() for k, v in model.state_dict().items()}, str(ckpt / "model.safetensors"))
-
-        info = inspect(ckpt)
-        assert info["format_version"] == "4.1"
-        assert info["module_type_counts"]["SeedVQLinear"] == 1
-        assert info["module_type_counts"]["QuantizedLinear"] == 1
-        assert info["module_type_counts"]["QuantizedEmbedding"] == 1
-
-        loaded = load(ckpt, device="cpu", model_fn=TinyBlock)
-        with torch.no_grad():
-            y_loaded = loaded(ids)
-        assert torch.allclose(y_loaded, y_expected, atol=1e-5)
-
-        # Also exercise BaseWeightVault + CartridgeRuntime with checkpoint dir
-        vault = BaseWeightVault(TinyBlock())
-        rt = CartridgeRuntime(vault)
-        rt.register_checkpoint_dir("tiny_v1", ckpt, model_fn=TinyBlock)
-        sw = rt.switch("tiny_v1")
-        with torch.no_grad():
-            assert torch.allclose(sw(ids), y_expected, atol=1e-5)
-
-
-# ---------------------------------------------------------------------------
 # 4. Graph IR Export, Shared-FWHT Fusion, Static Arena & NativeSession Parity
 # ---------------------------------------------------------------------------
 
@@ -427,10 +355,11 @@ def test_export_kiri_graph_shared_fwht_and_static_arena_and_native_parity():
         assert graph_path.is_file()
         assert weights_path.is_file()
 
-        doc = json.loads(graph_path.read_text(encoding="utf-8"))
-        assert doc["format"] == "kiri_graph_ir"
-        assert doc["version"] == 1
-        assert doc["name"] == "shared_fwht_resblock"
+        raw_doc = json.loads(graph_path.read_text(encoding="utf-8"))
+        assert raw_doc["format"] == "kiri_graph_ir"
+        assert raw_doc["version"] == 2
+        assert raw_doc["name"] == "shared_fwht_resblock"
+        doc = raw_doc["functions"]["main"]
         assert len(doc["inputs"]) == 1
         assert len(doc["outputs"]) == 1
 
@@ -457,8 +386,8 @@ def test_export_kiri_graph_shared_fwht_and_static_arena_and_native_parity():
             assert td_item["arena_offset"] % 64 == 0
 
         # If C++20 libkiri_runtime is built, verify NativeSession end-to-end parity & ZERO run mallocs!
-        if NativeSession.is_available():
-            with NativeSession.load(graph_path, weights_path) as sess:
+        if Session.is_available():
+            with Session.load(graph_path, weights_path) as sess:
                 assert sess.abi_version == 2
                 assert sess.input_names == ["input_0"]
                 assert sess.output_names == ["output_0"]
@@ -487,8 +416,8 @@ def test_export_lrq_licm_conv1d_embedding_native_parity():
     ids = torch.tensor([[1, 7, 15, 2, 29]], dtype=torch.long)
     with tempfile.TemporaryDirectory() as td:
         export_kiri_graph(nn.Sequential(qemb), ids, td, name="qemb_ir")
-        if NativeSession.is_available():
-            with NativeSession.load(td) as sess:
+        if Session.is_available():
+            with Session.load(td) as sess:
                 out_q = sess.run({"input_0": ids}, as_torch=True)["output_0"]
                 ref_f32 = qemb(ids)
                 torch.testing.assert_close(ref_f32, F.embedding(ids, qemb.dequantize_weight()))
@@ -523,8 +452,8 @@ def test_export_lrq_licm_conv1d_embedding_native_parity():
         rep = export_kiri_graph(model, ids, out_dir, name="composite_ir")
         assert rep["arena_bytes"] < rep["naive_bytes"]
 
-        if NativeSession.is_available():
-            with NativeSession.load(out_dir) as sess:
+        if Session.is_available():
+            with Session.load(out_dir) as sess:
                 out = sess.run({"input_0": ids}, as_torch=True)
                 stats = sess.arena_stats()
                 assert stats["run_alloc_count"] == 0
@@ -772,8 +701,8 @@ def test_conformer_encoder_dynamic_t_and_fp16_arena_native_parity():
         )
 
         # Verify NativeSession dynamic execution across 3 lengths (T=16, 32, 64)
-        if NativeSession.is_available():
-            with NativeSession.load(dir_f32) as sess_f32, NativeSession.load(dir_f16) as sess_f16:
+        if Session.is_available():
+            with Session.load(dir_f32) as sess_f32, Session.load(dir_f16) as sess_f16:
                 assert sess_f32.input_names == ["x"]
                 assert sess_f16.input_names == ["x"]
                 st_f32 = sess_f32.arena_stats()
@@ -842,8 +771,8 @@ def test_export_matmul_gqa_causal_sdpa_and_explicit_cast():
         ops = {op["op"] for op in rep["graph"]["ops"]}
         assert {"sdpa", "matmul", "cast"}.issubset(ops)
 
-        if NativeSession.is_available():
-            with NativeSession.load(td) as sess:
+        if Session.is_available():
+            with Session.load(td) as sess:
                 for t_len in (5, 8, 16):
                     xt = torch.randn(1, t_len, 64, dtype=torch.float32)
                     with torch.no_grad():
@@ -917,8 +846,8 @@ def test_conv_bn_algebraic_folding_and_unfolded_export():
         assert max_diff < 1e-5, f"Folded Conv1d+BN max_diff={max_diff}"
 
         # Also verify NativeSession parity on the folded graph (which uses conv1d + silu)
-        if NativeSession.is_available():
-            with NativeSession.load(dir_folded) as sess:
+        if Session.is_available():
+            with Session.load(dir_folded) as sess:
                 y_nat = sess.run({"input_0": x}, as_torch=True)["output_0"]
                 assert sess.arena_stats()["run_alloc_count"] == 0
                 nat_diff = float((y_nat - y_ref).abs().max().item())
@@ -948,8 +877,8 @@ def test_conv_bn_algebraic_folding_and_unfolded_export():
         rep2d = export_kiri_graph(m2d, x2d, td, name="conv2d_bn_folded", fold_bn=True)
         assert rep2d["bn_fusions"] == 1
         assert [op["op"] for op in rep2d["graph"]["ops"]] == ["conv2d"]
-        if NativeSession.is_available():
-            with NativeSession.load(td) as sess:
+        if Session.is_available():
+            with Session.load(td) as sess:
                 y2d_nat = sess.run({"input_0": x2d}, as_torch=True)["output_0"]
                 assert float((y2d_nat - y2d_ref).abs().max().item()) < 1e-5
 
@@ -1001,9 +930,10 @@ def test_export_universal_ops_schema_and_arena():
 
     with tempfile.TemporaryDirectory() as td:
         rep = export_kiri_graph(model1, (x1, y1, cond1, idx1), td, name="universal_math_conv")
+        raw_doc = json.loads((Path(td) / "kiri_graph.json").read_text(encoding="utf-8"))
+        assert raw_doc["format"] == "kiri_graph_ir"
+        assert raw_doc["version"] == 2
         doc = rep["graph"]
-        assert doc["format"] == "kiri_graph_ir"
-        assert doc["version"] == 1
         assert (Path(td) / "kiri_graph.json").is_file()
         assert (Path(td) / "model.safetensors").is_file()
 
@@ -1178,7 +1108,7 @@ def test_export_pad_dynamic_nd_dtypes_and_modes():
             dynamic_axes={"x": {2: "L"}},
             max_dims={"L": 32},
         )
-        doc_dyn = json.loads(Path(exp_dyn["graph_path"]).read_text())
+        doc_dyn = json.loads(Path(exp_dyn["graph_path"]).read_text())["functions"]["main"]
         assert any(op["op"] == "pad" for op in doc_dyn["ops"])
 
         # 2. Multi-axis ND, reflect, replicate, and int64 constant pad
@@ -1201,8 +1131,8 @@ def test_export_pad_dynamic_nd_dtypes_and_modes():
             activation_dtype="f16",
         )
 
-        if NativeSession.is_available():
-            with NativeSession.load(exp_dyn["graph_path"], exp_dyn["weights_path"]) as sess:
+        if Session.is_available():
+            with Session.load(exp_dyn["graph_path"], exp_dyn["weights_path"]) as sess:
                 for L in (7, 13, 25):
                     x_t = torch.randn(1, 4, L)
                     with torch.no_grad():
@@ -1212,7 +1142,7 @@ def test_export_pad_dynamic_nd_dtypes_and_modes():
                     assert np.max(np.abs(got - ref)) < 1e-5
                 assert sess.arena_stats()["run_alloc_count"] == 0
 
-            with NativeSession.load(exp_mm["graph_path"], exp_mm["weights_path"]) as sess:
+            with Session.load(exp_mm["graph_path"], exp_mm["weights_path"]) as sess:
                 with torch.no_grad():
                     r_nd, r_ref, r_rep, r_ids = m_mm(x_mm, ids_mm)
                 out = sess.run({"x": x_mm.numpy(), "ids": ids_mm.numpy()})
@@ -1222,13 +1152,13 @@ def test_export_pad_dynamic_nd_dtypes_and_modes():
                 assert np.array_equal(out["y_ids"], r_ids.numpy())
                 assert sess.arena_stats()["run_alloc_count"] == 0
 
-            doc_f16 = json.loads(Path(exp_f16["graph_path"]).read_text())
+            doc_f16 = json.loads(Path(exp_f16["graph_path"]).read_text())["functions"]["main"]
             f16_pad_dtypes = [
                 doc_f16["tensors"][op["outputs"][0]]["dtype"]
                 for op in doc_f16["ops"] if op["op"] == "pad"
             ]
             assert f16_pad_dtypes.count("f16") == 3 and f16_pad_dtypes.count("i64") == 1
-            with NativeSession.load(exp_f16["graph_path"], exp_f16["weights_path"]) as sess:
+            with Session.load(exp_f16["graph_path"], exp_f16["weights_path"]) as sess:
                 with torch.no_grad():
                     r_nd, r_ref, r_rep, r_ids = m_mm(x_mm, ids_mm)
                 out = sess.run({"x": x_mm.numpy(), "ids": ids_mm.numpy()})
@@ -1273,7 +1203,7 @@ def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
             dynamic_axes={"x": {2: "T_in"}},
             max_dims={"T_in": 32},
         )
-        doc_r = json.loads(Path(exp_r["graph_path"]).read_text())
+        doc_r = json.loads(Path(exp_r["graph_path"]).read_text())["functions"]["main"]
         rop = [op for op in doc_r["ops"] if op["op"] == "reshape"][0]
         assert rop["attrs"]["shape"] == [1, 8, -1, 4], f"Unexpected reshape attr: {rop['attrs']}"
 
@@ -1288,7 +1218,7 @@ def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
             dynamic_axes={"x": {2: "L"}},
             max_dims={"L": 16},
         )
-        doc_c = json.loads(Path(exp_c["graph_path"]).read_text())
+        doc_c = json.loads(Path(exp_c["graph_path"]).read_text())["functions"]["main"]
         cat_ops = [op for op in doc_c["ops"] if op["op"] == "concat"]
         assert len(cat_ops) >= 2 and all(len(op["inputs"]) <= 8 for op in cat_ops)
 
@@ -1303,13 +1233,13 @@ def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
             dynamic_axes={"x": {2: "L"}},
             max_dims={"L": 16},
         )
-        doc_s = json.loads(Path(exp_s["graph_path"]).read_text())
+        doc_s = json.loads(Path(exp_s["graph_path"]).read_text())["functions"]["main"]
         out_td = doc_s["tensors"][doc_s["outputs"][0]]
         assert out_td["shape"] == [1, 4, 3], f"Unexpected slice1 broadcast shape: {out_td}"
         assert out_td.get("sym_shape", [1, 4, 3]) == [1, 4, 3], f"Unexpected sym_shape: {out_td}"
 
-        if NativeSession.is_available():
-            with NativeSession.load(exp_r["graph_path"], exp_r["weights_path"]) as sess:
+        if Session.is_available():
+            with Session.load(exp_r["graph_path"], exp_r["weights_path"]) as sess:
                 for T_in in (12, 20, 32):
                     xt = torch.randn(1, 8, T_in)
                     got = sess.run({"x": xt.numpy()})["y"]
@@ -1317,7 +1247,7 @@ def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
                     assert got.shape == ref.shape and np.max(np.abs(got - ref)) < 1e-6
                 assert sess.arena_stats()["run_alloc_count"] == 0
 
-            with NativeSession.load(exp_c["graph_path"], exp_c["weights_path"]) as sess:
+            with Session.load(exp_c["graph_path"], exp_c["weights_path"]) as sess:
                 for L in (5, 11):
                     xt = torch.randn(1, 3, L)
                     got = sess.run({"x": xt.numpy()})["y"]
@@ -1325,7 +1255,7 @@ def test_export_dynamic_reshape_large_concat_and_slice1_broadcast():
                     assert got.shape == ref.shape and np.max(np.abs(got - ref)) < 1e-6
                 assert sess.arena_stats()["run_alloc_count"] == 0
 
-            with NativeSession.load(exp_s["graph_path"], exp_s["weights_path"]) as sess:
+            with Session.load(exp_s["graph_path"], exp_s["weights_path"]) as sess:
                 for L in (4, 9):
                     xt = torch.randn(1, 4, L)
                     got = sess.run({"x": xt.numpy()})["y"]
@@ -1338,11 +1268,11 @@ def test_v2_device_hal_stats_and_generate() -> None:
     import json
     from safetensors.numpy import save_file
 
-    if not NativeSession.is_available():
+    if not Session.is_available():
         return
-    backends = NativeSession.available_backends()
+    backends = Session.available_backends()
     assert "cpu" in backends, f"Expected cpu in available_backends, got {backends}"
-    cpu_name = NativeSession.device_name_for("cpu")
+    cpu_name = Session.device_name_for("cpu")
     assert isinstance(cpu_name, str) and len(cpu_name) > 0
 
     V, D, gs = 8, 16, 16
@@ -1353,29 +1283,36 @@ def test_v2_device_hal_stats_and_generate() -> None:
     lm_s = np.full((V, 1), 0.1, dtype=np.float32)
     ir = {
         "format": "kiri_graph_ir",
-        "version": 1,
+        "version": 2,
         "name": "py_v2_gen",
-        "inputs": [0, 1],
-        "outputs": [4],
-        "tensors": [
-            {"id": 0, "name": "input_ids", "dtype": "i64", "shape": [1, 1]},
-            {"id": 1, "name": "pos_offset", "dtype": "i64", "shape": [1]},
-            {"id": 2, "name": "h", "dtype": "f32", "shape": [1, 1, D]},
-            {"id": 3, "name": "hc", "dtype": "f32", "shape": [1, 16, D], "sym_shape": [1, "T_kv", D]},
-            {"id": 4, "name": "logits", "dtype": "f32", "shape": [1, 1, V]},
-        ],
-        "ops": [
-            {"op": "embedding", "inputs": [0], "outputs": [2], "weights": {"qweight": "e.q", "scales": "e.s"}, "attrs": {"vocab_size": V, "dim": D, "group_size": gs}},
-            {"op": "kv_cache_update", "inputs": [2], "outputs": [3], "weights": {}, "attrs": {"axis": 1, "max_len": 16, "slot": "k0"}},
-            {"op": "w4_linear", "inputs": [2], "outputs": [4], "weights": {"qweight": "l.q", "scales": "l.s"}, "attrs": {"group_size": gs, "symmetric": True}},
-        ],
+        "default_function": "main",
+        "functions": {
+            "main": {
+                "name": "main",
+                "inputs": [0, 1],
+                "outputs": [4],
+                "tensors": [
+                    {"id": 0, "name": "input_ids", "dtype": "i64", "shape": [1, 1]},
+                    {"id": 1, "name": "pos_offset", "dtype": "i64", "shape": [1]},
+                    {"id": 2, "name": "h", "dtype": "f32", "shape": [1, 1, D]},
+                    {"id": 3, "name": "hc", "dtype": "f32", "shape": [1, 16, D], "sym_shape": [1, "T_kv", D]},
+                    {"id": 4, "name": "logits", "dtype": "f32", "shape": [1, 1, V]},
+                ],
+                "ops": [
+                    {"op": "embedding", "inputs": [0], "outputs": [2], "weights": {"qweight": "e.q", "scales": "e.s"}, "attrs": {"vocab_size": V, "dim": D, "group_size": gs}},
+                    {"op": "kv_cache_update", "inputs": [2], "outputs": [3], "weights": {}, "attrs": {"axis": 1, "max_len": 16, "slot": "k0"}},
+                    {"op": "w4_linear", "inputs": [2], "outputs": [4], "weights": {"qweight": "l.q", "scales": "l.s"}, "attrs": {"group_size": gs, "symmetric": True}},
+                ],
+            }
+        },
+        "pipeline": {"type": "single", "function": "main"},
     }
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         (tdp / "kiri_graph.json").write_text(json.dumps(ir))
         save_file({"e.q": emb_q, "e.s": emb_s, "l.q": lm_q, "l.s": lm_s}, str(tdp / "model.safetensors"))
 
-        with NativeSession.load(tdp, device="cpu", enable_fusion=True, enable_repack=True, enable_graph_capture=True, enable_l2_pin=True) as s_cpu:
+        with Session.load(tdp, device="cpu", enable_fusion=True, enable_repack=True, enable_graph_capture=True, enable_l2_pin=True) as s_cpu:
             assert s_cpu.backend == "cpu"
             assert s_cpu.abi_version == 2
             st_cpu = s_cpu.stats()
@@ -1383,7 +1320,7 @@ def test_v2_device_hal_stats_and_generate() -> None:
             toks_cpu = s_cpu.generate([1, 3], pos_input="pos_offset", max_new_tokens=5, temperature=0.0)
             assert len(toks_cpu) == 5
 
-        with NativeSession.load(tdp, device="auto") as s_auto:
+        with Session.load(tdp, device="auto") as s_auto:
             assert s_auto.backend in backends
             toks_auto = s_auto.generate([1, 3], pos_input="pos_offset", max_new_tokens=5, temperature=0.0)
             assert toks_auto == toks_cpu, f"auto ({s_auto.backend}) generate mismatch: {toks_auto} vs {toks_cpu}"
@@ -1402,25 +1339,32 @@ def test_equal_numel_orthogonal_broadcast() -> None:
     ref = a * b
     ir = {
         "format": "kiri_graph_ir",
-        "version": 1,
+        "version": 2,
         "name": "ortho_bcast_test",
-        "inputs": [0, 1],
-        "outputs": [2],
-        "tensors": [
-            {"id": 0, "name": "a", "dtype": "f32", "shape": [3, 16, 1]},
-            {"id": 1, "name": "b", "dtype": "f32", "shape": [3, 1, 16]},
-            {"id": 2, "name": "y", "dtype": "f32", "shape": [3, 16, 16]},
-        ],
-        "ops": [
-            {"op": "mul", "inputs": [0, 1], "outputs": [2], "weights": {}, "attrs": {}},
-        ],
+        "default_function": "main",
+        "functions": {
+            "main": {
+                "name": "main",
+                "inputs": [0, 1],
+                "outputs": [2],
+                "tensors": [
+                    {"id": 0, "name": "a", "dtype": "f32", "shape": [3, 16, 1]},
+                    {"id": 1, "name": "b", "dtype": "f32", "shape": [3, 1, 16]},
+                    {"id": 2, "name": "y", "dtype": "f32", "shape": [3, 16, 16]},
+                ],
+                "ops": [
+                    {"op": "mul", "inputs": [0, 1], "outputs": [2], "weights": {}, "attrs": {}},
+                ],
+            }
+        },
+        "pipeline": {"type": "single", "function": "main"},
     }
     with tempfile.TemporaryDirectory() as td:
         tdp = Path(td)
         (tdp / "kiri_graph.json").write_text(json.dumps(ir))
         save_file({}, str(tdp / "model.safetensors"))
         for dev in ("cpu", "auto"):
-            with NativeSession.load(tdp, device=dev) as sess:
+            with Session.load(tdp, device=dev) as sess:
                 out = sess.run({"a": a, "b": b})["y"]
                 diff = float(np.max(np.abs(out - ref)))
                 assert diff < 1e-6, f"device={dev} ({sess.backend}) max_abs_diff={diff}"
@@ -1434,7 +1378,6 @@ if __name__ == "__main__":
         test_quantized_linear_w4_w8_forward_parity,
         test_lrq_linear_forward_parity,
         test_compiled_and_structural_layers,
-        test_checkpoint_load_and_inspect_standalone,
         test_export_kiri_graph_shared_fwht_and_static_arena_and_native_parity,
         test_export_lrq_licm_conv1d_embedding_native_parity,
         test_kernel_status_reports_dict,
@@ -1451,4 +1394,4 @@ if __name__ == "__main__":
     for fn in tests:
         fn()
         print(f"PASS: {fn.__name__}")
-    print(f"ALL {len(tests)} TESTS PASSED (NativeSession available={NativeSession.is_available()}, metal={kernel_status()['metal']})")
+    print(f"ALL {len(tests)} TESTS PASSED (NativeSession available={Session.is_available()}, metal={kernel_status()['metal']})")

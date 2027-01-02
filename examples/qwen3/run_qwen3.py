@@ -35,7 +35,7 @@ _PY_BINDING = _REPO / "bindings" / "python"
 if _PY_BINDING.is_dir() and str(_PY_BINDING) not in sys.path:
     sys.path.insert(0, str(_PY_BINDING))
 
-from kiri_runtime import BundleSession  # noqa: E402
+from kiri_runtime import Session  # noqa: E402
 
 DEFAULT_REPO = "yieldspace/qwen3-0.6b-kiri"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "kiri-runtime" / "qwen3-0.6b-kiri"
@@ -342,7 +342,7 @@ def _fit_prompt(tokenizer, messages, thinking, max_tokens, max_seq_len):
 
 
 def run_turn(
-    sess: BundleSession,
+    sess: Session,
     tokenizer,
     messages: Sequence[Dict[str, str]],
     *,
@@ -422,7 +422,7 @@ def main() -> int:
     tokenizer = _load_tokenizer(bundle_dir / "tokenizer.json")
 
     t_load = time.perf_counter()
-    with BundleSession.load(bundle_dir / "kiri_graph.json") as sess:
+    with Session.load(bundle_dir / "kiri_graph.json") as sess:
         load_ms = (time.perf_counter() - t_load) * 1000.0
         st = sess.arena_stats()
         print(

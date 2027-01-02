@@ -135,16 +135,16 @@ pip install ./bindings/python
 import kiri_runtime as kr
 
 # 単一関数 Graph IR v1 セッション
-with kr.NativeSession.load("model/kiri_graph.json", "model/model.safetensors") as sess:
+with kr.Session.load("model/kiri_graph.json", "model/model.safetensors") as sess:
     outputs = sess.run({"x": input_np})
     print(sess.arena_stats())
 
 # マルチファンクション Graph IR v2 バンドル（LLM・ストリーミング ASR・TTS）
-with kr.BundleSession.load("bundle/kiri_graph.json") as bundle:
+with kr.Session.load("bundle/kiri_graph.json") as bundle:
     result = bundle.run_pipeline({"input_ids": prompt_ids}, max_tokens=128)
 ```
 
-`NativeSession.run` には全入力を渡してください。直前の成功時の入力を一部再利用する場合は `reuse_inputs=True` を指定します。並行処理には別セッションを使い、KV 更新後に失敗した場合は `reset_state()` で履歴を初期化してください。
+`Session.run` には全入力を渡してください。直前の成功時の入力を一部再利用する場合は `reuse_inputs=True` を指定します。並行処理には別セッションを使い、KV 更新後に失敗した場合は `reset_state()` で履歴を初期化してください。
 
 PyTorch チェックポイント読み込み、GPU カーネル（CUDA / Metal）、Graph IR エクスポートを利用する場合は `[torch]` オプション付きでインストールします：
 
@@ -238,9 +238,7 @@ cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_ti
 セッションは以下の 2 ファイルを読み込みます：
 
 - **`model.safetensors`**: KIRI ファミリーモデルの標準 `safetensors` 重みファイル
-- **`kiri_graph.json`**: モデルの入出力・パイプライン設定・実行グラフを記述した JSON マニフェスト（v1 単一関数 / v2 マルチファンクション）
-
-`kiri_runtime.load()` による PyTorch チェックポイント読み込み時は、`kiri_structure.json` と `model.safetensors` を含むディレクトリを指定します。
+- **`kiri_graph.json`**: KIRI Graph IR マニフェスト（`functions`, `default_function`, `pipeline`, `metadata`）による入出力・パイプライン設定・実行グラフ記述
 
 ## テストの実行
 
@@ -254,7 +252,7 @@ cargo test --workspace
 # Python（PyTorch なしの軽量テスト + PyTorch ありテスト + v2 バンドルテスト）
 PYTHONPATH=bindings/python python3 bindings/python/tests/test_no_torch.py
 PYTHONPATH=bindings/python python3 bindings/python/tests/test_python_runtime.py
-PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle_v2.py
+PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle.py
 
 # Web ブラウザ（http://127.0.0.1:8080/bindings/web/tests/browser_test.html を開く）
 python3 -m http.server 8080

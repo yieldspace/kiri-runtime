@@ -79,6 +79,7 @@ const WEBGPU_SUPPORTED_OPS = new Set([
   "shared_fwht",
   "fwht_block",
   "e8_linear",
+  "trellis_linear",
   "w4_linear",
   "w8_linear",
 ]);
@@ -170,6 +171,13 @@ function canExecuteOnWebGPU(rawGraph) {
         for (let i = 0; i < shape.length; i++) if (shape[i] !== 1) axes.add(shape.length - i);
       }
       if (axes.size > 4) return false;
+    }
+    if (opName === "trellis_linear") {
+      const cbMode = String(attrs.codebook_mode ?? "ih4").toLowerCase();
+      const w = op.weights || {};
+      if (cbMode !== "ih4" || w.col_perm || w.sp_row_ptr || w.sp_col_idx || w.sp_vals) {
+        return false;
+      }
     }
     if (opName === "sdpa" && ![3, 4].includes(rank(inputs[0]))) return false;
     if (opName === "div" && (attrs.rounding_mode || inputs.length !== 2 ||

@@ -68,36 +68,44 @@ def generate_tiny_model(out_dir: Path) -> Path:
 
     graph_doc = {
         "format": "kiri_graph_ir",
-        "version": 1,
+        "version": 2,
         "name": "tiny_mlp_2layer",
-        "activation_dtype": "f32",
-        "inputs": [0],
-        "outputs": [3],
-        "tensors": [
-            {"id": 0, "name": "x", "dtype": "f32", "shape": [1, in_dim]},
-            {"id": 1, "name": "h1", "dtype": "f32", "shape": [1, hidden_dim]},
-            {"id": 2, "name": "a1", "dtype": "f32", "shape": [1, hidden_dim]},
-            {"id": 3, "name": "y", "dtype": "f32", "shape": [1, out_dim]},
-        ],
-        "ops": [
-            {
-                "op": "linear",
+        "default_function": "main",
+        "functions": {
+            "main": {
+                "name": "main",
+                "activation_dtype": "f32",
                 "inputs": [0],
-                "outputs": [1],
-                "weights": {"weight": "fc1.weight", "bias": "fc1.bias"},
-            },
-            {
-                "op": "silu",
-                "inputs": [1],
-                "outputs": [2],
-            },
-            {
-                "op": "linear",
-                "inputs": [2],
                 "outputs": [3],
-                "weights": {"weight": "fc2.weight", "bias": "fc2.bias"},
-            },
-        ],
+                "tensors": [
+                    {"id": 0, "name": "x", "dtype": "f32", "shape": [1, in_dim]},
+                    {"id": 1, "name": "h1", "dtype": "f32", "shape": [1, hidden_dim]},
+                    {"id": 2, "name": "a1", "dtype": "f32", "shape": [1, hidden_dim]},
+                    {"id": 3, "name": "y", "dtype": "f32", "shape": [1, out_dim]},
+                ],
+                "ops": [
+                    {
+                        "op": "linear",
+                        "inputs": [0],
+                        "outputs": [1],
+                        "weights": {"weight": "fc1.weight", "bias": "fc1.bias"},
+                    },
+                    {
+                        "op": "silu",
+                        "inputs": [1],
+                        "outputs": [2],
+                    },
+                    {
+                        "op": "linear",
+                        "inputs": [2],
+                        "outputs": [3],
+                        "weights": {"weight": "fc2.weight", "bias": "fc2.bias"},
+                    },
+                ],
+            }
+        },
+        "pipeline": {"type": "single", "function": "main"},
+        "metadata": {},
     }
 
     # Deterministic input & FP32 reference output

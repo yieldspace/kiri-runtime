@@ -1,11 +1,11 @@
 #pragma once
 
 /*
- * kiri_trellis_decode.hpp — Portable KIRI-Trellis v1 (Output-Axis Bitshift-Trellis)
+ * kiri_trellis_decode.hpp — Portable KIRI-Trellis (Output-Axis Bitshift-Trellis)
  * procedural codebook, bitstream extraction, and scale decode helpers.
  *
  * Shared across C++20 CPU/WASM kernels, CUDA device code, and Graph IR validation.
- * Specification: kiri/docs/KIRI_TRELLIS_V1_SPEC.md
+ * Specification: kiri/docs/KIRI_TRELLIS_SPEC.md
  *
  * Bitstream invariants (V=2 rows/step, LSB-first):
  *   n_full          = N / tile_n

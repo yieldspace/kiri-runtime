@@ -2164,7 +2164,7 @@ kernel void kiri_copy_cast(
 }
 
 // ============================================================================
-// KIRI-Trellis v1 (Output-Axis Bitshift-Trellis, V=2, zero-LUT ih4 or LUT)
+// KIRI-Trellis (Output-Axis Bitshift-Trellis, V=2, zero-LUT ih4 or LUT)
 // ============================================================================
 
 struct TrellisParams {

@@ -418,7 +418,7 @@ struct CompiledOp {
     const TensorView* w_sp_col_idx = nullptr;
     const TensorView* w_sp_vals = nullptr;
 
-    // Trellis v1 parameters (OpKind::TrellisLinear)
+    // Trellis parameters (OpKind::TrellisLinear)
     int trellis_L = 12;
     int trellis_k_bits = 3;
     int trellis_tile_n = 256;

@@ -41,7 +41,7 @@ jobs:
           CIBW_BEFORE_ALL_LINUX: "if command -v dnf >/dev/null 2>&1; then dnf install -y cmake; elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get install -y cmake; else yum install -y cmake; fi"
           CIBW_ENVIRONMENT: "KIRI_ENABLE_AVX2=OFF"
           CIBW_TEST_COMMAND: >
-            python -c "import kiri_runtime as kr; assert kr.NativeSession.is_available(); print('OK', kr.__version__)"
+            python -c "import kiri_runtime as kr; assert kr.Session.is_available(); print('OK', kr.__version__)"
 
       - uses: actions/upload-artifact@v4
         with:

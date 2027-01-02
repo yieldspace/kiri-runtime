@@ -31,7 +31,7 @@ _REPO_PY = Path(__file__).resolve().parents[1] / "bindings" / "python"
 if _REPO_PY.is_dir() and str(_REPO_PY) not in sys.path:
     sys.path.insert(0, str(_REPO_PY))
 
-from kiri_runtime import NativeSession  # noqa: E402
+from kiri_runtime import Session  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ def _make_w8_weights(
 
 
 def _time_session_run(
-    sess: NativeSession, inputs: Dict[str, np.ndarray], warmup: int, iters: int
+    sess: Session, inputs: Dict[str, np.ndarray], warmup: int, iters: int
 ) -> Tuple[float, float, float, Dict[str, np.ndarray]]:
     out: Dict[str, np.ndarray] = {}
     for _ in range(warmup):
@@ -143,7 +143,7 @@ def _check_parity(diff: float, rel_l2: float, tol: float, rel_tol: float, verify
 
 
 def _resolve_device(requested: str) -> str:
-    avail = NativeSession.available_backends()
+    avail = Session.available_backends()
     req = requested.lower()
     if req == "auto":
         for cand in ("cuda", "metal", "cpu"):
@@ -307,8 +307,8 @@ def _run_gqa_sdpa_case(
     diff = 0.0
     rel_l2 = 0.0
     if verify and device != "cpu":
-        with NativeSession.from_memory(ir, w_buf, copy_weights=True, device="cpu") as sc, \
-             NativeSession.from_memory(ir, w_buf, copy_weights=True, device=device) as sd:
+        with Session.from_memory(ir, w_buf, copy_weights=True, device="cpu") as sc, \
+             Session.from_memory(ir, w_buf, copy_weights=True, device=device) as sd:
             sc.reset_state()
             sd.reset_state()
             for _ in range(min(kv_len, 16)):
@@ -318,7 +318,7 @@ def _run_gqa_sdpa_case(
             tol = 1e-2 if ir_dt == "f16" else 1e-4
             _check_parity(diff, rel_l2, tol, 2e-3 if ir_dt == "f16" else 1e-4, verify, f"gqa_sdpa_kv{kv_len}")
 
-    with NativeSession.from_memory(ir, w_buf, copy_weights=True, device=device) as sess:
+    with Session.from_memory(ir, w_buf, copy_weights=True, device=device) as sess:
         sess.reset_state()
         for _ in range(kv_len - 1):
             sess.run(inp)
@@ -385,12 +385,12 @@ def run_micro_suite(device: str, dtype: str, warmup: int, iters: int, verify: bo
     for name, ir, wb, inp, tb, fl, oname, tol in cases:
         diff = 0.0
         rel_l2 = 0.0
-        with NativeSession.from_memory(ir, wb, copy_weights=True, device=device) as sess:
+        with Session.from_memory(ir, wb, copy_weights=True, device=device) as sess:
             med_us, min_us, avg_us, out_dev = _time_session_run(sess, inp, warmup, iters)
             st = sess.stats()
             _check_dispatch(st, device, verify, name)
         if verify and device != "cpu":
-            with NativeSession.from_memory(ir, wb, copy_weights=True, device="cpu") as sc:
+            with Session.from_memory(ir, wb, copy_weights=True, device="cpu") as sc:
                 out_cpu = sc.run(inp)
             diff, rel_l2 = _errors(out_cpu[oname], out_dev[oname])
             rel_tol = 5e-3 if tol >= 1e-2 else 1e-4
@@ -584,14 +584,14 @@ def _bench_llm_session(
     tol: float,
 ) -> Dict[str, Any]:
     print(f"\n=== {label} (device={device}) ===")
-    with NativeSession.from_memory(g_bytes, w_buf, copy_weights=False, device=device) as sd:
+    with Session.from_memory(g_bytes, w_buf, copy_weights=False, device=device) as sd:
         pos_in = "pos_offset" if "pos_offset" in sd.input_names else None
         max_diff = 0.0
         max_rel_l2 = 0.0
         gen_match = True
 
         if verify and device != "cpu":
-            with NativeSession.from_memory(g_bytes, w_buf, copy_weights=False, device="cpu") as sc:
+            with Session.from_memory(g_bytes, w_buf, copy_weights=False, device="cpu") as sc:
                 sc.reset_state()
                 sd.reset_state()
                 for step, tok in enumerate(prompt):
@@ -743,11 +743,11 @@ def main() -> int:
     args = ap.parse_args()
 
     device = _resolve_device(args.device)
-    print(f"kiri-runtime available_backends={NativeSession.available_backends()} selected={device} ({NativeSession.device_name_for(device)})")
+    print(f"kiri-runtime available_backends={Session.available_backends()} selected={device} ({Session.device_name_for(device)})")
 
     report: Dict[str, Any] = {
         "device": device,
-        "device_name": NativeSession.device_name_for(device),
+        "device_name": Session.device_name_for(device),
         "dtype": args.dtype,
         "micro": [],
         "llm": None,

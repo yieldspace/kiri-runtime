@@ -81,9 +81,6 @@ class QuantSpec:
         return torch.int8
 
 
-QuantConfig = QuantSpec
-
-
 def _effective_group_size(n_in: int, spec: QuantSpec) -> int:
     if spec.group_size <= 0 or spec.group_size >= n_in:
         return max(1, int(n_in))
@@ -744,7 +741,6 @@ class QuantizedEmbedding(nn.Module):
 
 __all__ = [
     "QuantSpec",
-    "QuantConfig",
     "weight_bytes",
     "pack_int4",
     "unpack_int4",

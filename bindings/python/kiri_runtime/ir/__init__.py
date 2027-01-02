@@ -1,27 +1,24 @@
-"""KIRI Graph IR exporter, Static Arena Planner, NativeSession, and BundleSession."""
+"""KIRI Graph IR exporter, Static Arena Planner, and unified `Session`."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from kiri_runtime.ir.arena import DTYPE_NBYTES, align_up, plan_static_arena, tensor_nbytes
-from kiri_runtime.ir.bundle import BundleSession
-from kiri_runtime.ir.native import NativeSession
+from kiri_runtime.ir.session import Session
 
 __all__ = [
     "DTYPE_NBYTES",
     "align_up",
     "tensor_nbytes",
     "plan_static_arena",
-    "export_kiri_graph",
     "export_kiri_bundle",
-    "NativeSession",
-    "BundleSession",
+    "Session",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("export_kiri_graph", "export_kiri_bundle"):
+    if name == "export_kiri_bundle":
         try:
             import torch  # noqa: F401
         except ImportError as exc:

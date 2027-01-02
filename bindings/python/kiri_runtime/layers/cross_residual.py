@@ -75,7 +75,7 @@ class CrossResidualLinear(nn.Module):
     def dequantize_weight(self, dtype: Optional[torch.dtype] = None) -> torch.Tensor:
         dt = dtype if dtype is not None else torch.float32
         wb = _dequant_linear_weight(self.base, dtype=dt)
-        wd = _dequant_linear_weight(self.delta, dtype=dt)
+        wd = _dequant_linear_weight(self.delta, dtype=dt).to(device=wb.device, dtype=dt)
         return wb * self.alpha.to(device=wb.device, dtype=dt).unsqueeze(1) + wd
 
     @classmethod

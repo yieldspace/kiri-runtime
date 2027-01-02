@@ -17,7 +17,6 @@ from kiri_runtime.layers.lrq import LRQConv1d, LRQLinear
 from kiri_runtime.layers.ops import ISTFT, STFT, KVCacheUpdate, LengthRegulate, RelShift
 from kiri_runtime.layers.rope import RoPE
 from kiri_runtime.layers.quant import (
-    QuantConfig,
     QuantSpec,
     QuantizedConv1d,
     QuantizedEmbedding,
@@ -28,8 +27,6 @@ from kiri_runtime.layers.quant import (
     weight_bytes,
 )
 from kiri_runtime.layers.seed_vq import (
-    E8VQLinear,
-    E8VQSpec,
     SEED_VQ_PRESETS,
     SeedVQConv1d,
     SeedVQLinear,
@@ -76,7 +73,6 @@ from kiri_runtime.layers.structural import (
 
 __all__ = [
     "QuantSpec",
-    "QuantConfig",
     "QuantizedLinear",
     "QuantizedConv1d",
     "QuantizedEmbedding",
@@ -87,10 +83,8 @@ __all__ = [
     "weight_bytes",
     "dct_sign_orthogonal",
     "SeedVQSpec",
-    "E8VQSpec",
     "SEED_VQ_PRESETS",
     "SeedVQLinear",
-    "E8VQLinear",
     "SeedVQConv1d",
     "hash32_safe",
     "generate_seed_atoms",

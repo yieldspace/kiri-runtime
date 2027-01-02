@@ -59,7 +59,7 @@ Run tests (lightweight zero-PyTorch suite, full PyTorch suite, and bundle v2 sui
 ```bash
 python3 bindings/python/tests/test_no_torch.py
 python3 bindings/python/tests/test_python_runtime.py
-python3 bindings/python/tests/test_bundle_v2.py
+python3 bindings/python/tests/test_bundle.py
 ```
 
 Build a platform-specific wheel:

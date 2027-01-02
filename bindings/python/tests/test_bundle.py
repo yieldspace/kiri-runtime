@@ -1,4 +1,4 @@
-"""Comprehensive tests for Multi-Function Graph IR v2 (`export_kiri_bundle`, `BundleSession`).
+"""Comprehensive tests for Multi-Function Graph IR (`export_kiri_bundle`, `Session`).
 
 Covers:
   1. `single` pipeline (both v1 backward compatibility and v2 bundles), shared weight
@@ -31,10 +31,10 @@ if str(PKG_ROOT) not in sys.path:
 
 import kiri_runtime as kr
 from kiri_runtime import (
-    BundleSession,
+    Session,
     FactorizedLinear,
     KVCacheUpdate,
-    QuantConfig,
+    QuantSpec,
     QuantizedConv1d,
     QuantizedEmbedding,
     QuantizedLinear,
@@ -42,7 +42,6 @@ from kiri_runtime import (
     SeedVQLinear,
     SeedVQSpec,
     export_kiri_bundle,
-    export_kiri_graph,
 )
 
 
@@ -50,7 +49,7 @@ from kiri_runtime import (
 # 1. Single pipeline (v1 & v2), Weight Deduplication, Extra Files & Duck-Typing
 # ---------------------------------------------------------------------------
 
-def test_single_v1_v2_weight_dedup_and_duck_typing() -> None:
+def test_weight_dedup_and_duck_typing() -> None:
     torch.manual_seed(101)
     d = 32
     shared_w = nn.Parameter(torch.randn(d, d) * 0.2)
@@ -86,7 +85,7 @@ def test_single_v1_v2_weight_dedup_and_duck_typing() -> None:
                 d,
                 d,
                 kernel_size=1,
-                spec=QuantConfig(bits=8, group_size=16, symmetric=True),
+                spec=QuantSpec(bits=8, group_size=16, symmetric=True),
                 q_int=torch.randint(-64, 64, (d, d), dtype=torch.int8),
                 scales=torch.full((d, 2), 0.02, dtype=torch.float16),
                 bias=q_conv.bias.detach().clone(),
@@ -94,7 +93,7 @@ def test_single_v1_v2_weight_dedup_and_duck_typing() -> None:
             self.qlinear = QuantizedLinear(
                 d,
                 d,
-                QuantConfig(bits=4, group_size=16, symmetric=True),
+                QuantSpec(bits=4, group_size=16, symmetric=True),
                 q_int=torch.randint(-7, 7, (d, d), dtype=torch.int8),
                 scales=torch.full((d, 2), 0.05, dtype=torch.float16),
                 bias=torch.randn(d) * 0.05,
@@ -123,27 +122,31 @@ def test_single_v1_v2_weight_dedup_and_duck_typing() -> None:
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
 
-        # (A) v1 backward compatibility
-        v1_dir = td_path / "v1"
-        export_kiri_graph(
-            m_a,
-            x_ex,
-            v1_dir,
-            name="v1_single",
-            input_names=["x"],
-            output_names=["y"],
-            dynamic_axes={"x": {1: "T"}},
-            max_dims={"T": 8},
+        # (A) Single-function Graph IR bundle
+        single_dir = td_path / "single"
+        export_kiri_bundle(
+            {
+                "main": {
+                    "model": m_a,
+                    "example_inputs": x_ex,
+                    "input_names": ["x"],
+                    "output_names": ["y"],
+                    "dynamic_axes": {"x": {1: "T"}},
+                    "max_dims": {"T": 8},
+                }
+            },
+            single_dir,
+            name="single_fn",
         )
-        with BundleSession.load(v1_dir) as bs_v1:
-            assert bs_v1.function_names == ["main"]
-            assert bs_v1.default_function == "main"
-            assert bs_v1.pipeline["type"] == "single"
+        with Session.load(single_dir) as bs_single:
+            assert bs_single.function_names == ["main"]
+            assert bs_single.default_function == "main"
+            assert bs_single.pipeline["type"] == "single"
             x_test = torch.randn(1, 6, d)
             with torch.no_grad():
                 ref = m_a(x_test).numpy()
-            out = bs_v1.run_pipeline({"x": x_test.numpy()})["y"]
-            assert np.allclose(out, ref, atol=1e-4), f"v1 max diff={np.max(np.abs(out - ref))}"
+            out = bs_single.run_pipeline({"x": x_test.numpy()})["y"]
+            assert np.allclose(out, ref, atol=1e-4), f"single max diff={np.max(np.abs(out - ref))}"
 
         # (B) v2 bundle with shared weight deduplication, extra_files, and duck-typed layers
         v2_dir = td_path / "v2"
@@ -201,7 +204,7 @@ def test_single_v1_v2_weight_dedup_and_duck_typing() -> None:
         assert "w4_linear" in duck_ops, f"Expected w4_linear from QuantizedLinear, got {duck_ops}"
         assert "e8_linear" in duck_ops, f"Expected e8_linear from SeedVQLinear, got {duck_ops}"
 
-        with BundleSession.load(v2_dir) as bs:
+        with Session.load(v2_dir) as bs:
             assert bs.function_names == ["fn_a", "fn_b", "fn_duck"]
             assert bs.default_function == "fn_a"
             assert bs.metadata == {"task": "unit_test"}
@@ -309,7 +312,7 @@ def test_autoregressive_kv_cache_and_explicit_state() -> None:
                 "max_tokens": max_new,
             },
         )
-        with BundleSession.load(kv_dir) as bs:
+        with Session.load(kv_dir) as bs:
             res1 = bs.run_pipeline({"input_ids": np.array([prompt], dtype=np.int64)})
             assert res1["tokens"] == ref_tokens, f"KV AR mismatch: {res1['tokens']} vs {ref_tokens}"
             assert np.allclose(res1["logits"], last_ref_logits, atol=1e-4)
@@ -374,7 +377,7 @@ def test_autoregressive_kv_cache_and_explicit_state() -> None:
                 "state_pairs": [["h_in", "h_out"]],
             },
         )
-        with BundleSession.load(ex_dir) as bs:
+        with Session.load(ex_dir) as bs:
             res = bs.run_pipeline({})
             assert res["tokens"] == ref_explicit, f"{res['tokens']} != {ref_explicit}"
 
@@ -563,7 +566,7 @@ def test_tdt_greedy_and_incremental_chunks_and_rnnt() -> None:
             },
         )
 
-        with BundleSession.load(tdt_dir) as bs:
+        with Session.load(tdt_dir) as bs:
             # 1. Full sequence TDT greedy decode
             full_res = bs.run_pipeline({"feats": feats.numpy()})
             assert full_res["tokens"] == ref_tokens, (
@@ -637,7 +640,7 @@ def test_tdt_greedy_and_incremental_chunks_and_rnnt() -> None:
                 "pred_state_pairs": [["h_in", "h_out"], ["c_in", "c_out"]],
             },
         )
-        with BundleSession.load(rnnt_dir) as bs:
+        with Session.load(rnnt_dir) as bs:
             res = bs.run_pipeline({"feats": feats.numpy()})
             assert res["tokens"] == ref_rnnt_toks
             assert res["timestamps"] == ref_rnnt_ts
@@ -756,7 +759,7 @@ def test_streaming_cached_encoder_with_tdt_decoder_and_reset() -> None:
 
         chunk_inputs = [{"chunk": ch.numpy()} for ch in chunks]
 
-        with BundleSession.load(stream_dir) as bs:
+        with Session.load(stream_dir) as bs:
             # 1. Run full streaming pipeline
             res1 = bs.run_pipeline(chunk_inputs)
             assert res1["tokens"] == ref_tokens, (
@@ -890,7 +893,7 @@ def test_dynamic_rope_pos_offset_and_negative_slice_kv_cache() -> None:
         slice_out_td = next(t for t in gdoc["functions"]["decode_step"]["tensors"] if t["id"] == slice_out_tid)
         assert slice_out_td["shape"] == [1, 1, d_model]
 
-        with BundleSession.load(out_dir) as bs:
+        with Session.load(out_dir) as bs:
             # Prefill S=4 at pos_offset=0
             got_pf = bs.call(
                 "decode_step",
@@ -939,7 +942,7 @@ def test_tied_w4_embedding_and_lm_head_dedup() -> None:
     lm_head = QuantizedLinear(
         dim,
         vocab,
-        QuantConfig(bits=4, group_size=group_size, symmetric=True),
+        QuantSpec(bits=4, group_size=group_size, symmetric=True),
         qweight_packed=q_emb.qweight_packed,
         scales=q_emb.scales,
         bias=None,
@@ -1011,7 +1014,7 @@ def test_tied_w4_embedding_and_lm_head_dedup() -> None:
             f"Weight bytes not deduplicated: got {actual_w_bytes}, expected {expected_w_bytes}"
         )
 
-        with BundleSession.load(out_dir) as bs:
+        with Session.load(out_dir) as bs:
             got = bs.call("main", {"input_ids": ids.numpy()})["logits"]
             max_diff = float(np.max(np.abs(got - ref_out)))
             assert max_diff < 1e-4, f"Tied W4 embedding+lm_head max diff={max_diff}"
@@ -1025,7 +1028,7 @@ def test_tied_w4_embedding_and_lm_head_dedup() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. BundleSession.run_pipeline: Streaming `on_token` + `stop_ids` + `pos_input`
+# 7. Session.run_pipeline: Streaming `on_token` + `stop_ids` + `pos_input`
 # ---------------------------------------------------------------------------
 
 def test_autoregressive_streaming_callback_stop_ids_pos_input() -> None:
@@ -1051,7 +1054,7 @@ def test_autoregressive_streaming_callback_stop_ids_pos_input() -> None:
             self.lm_head = QuantizedLinear(
                 d_model,
                 vocab,
-                QuantConfig(bits=4, group_size=8, symmetric=True),
+                QuantSpec(bits=4, group_size=8, symmetric=True),
                 qweight_packed=self.emb.qweight_packed,
                 scales=self.emb.scales,
                 bias=None,
@@ -1123,7 +1126,7 @@ def test_autoregressive_streaming_callback_stop_ids_pos_input() -> None:
             },
         )
 
-        with BundleSession.load(out_dir) as bs:
+        with Session.load(out_dir) as bs:
             # 1. Full greedy streaming run with on_token callback
             streamed: List[Tuple[int, Dict[str, object]]] = []
 
@@ -1175,7 +1178,7 @@ def test_autoregressive_streaming_callback_stop_ids_pos_input() -> None:
             assert all(0 <= t < vocab for t in res_samp["tokens"])
 
 
-def test_bundle_v2_device_stats_and_generate() -> None:
+def test_bundle_device_stats_and_generate() -> None:
     from safetensors.numpy import save_file
 
     V, D, gs = 8, 16, 16
@@ -1198,8 +1201,6 @@ def test_bundle_v2_device_stats_and_generate() -> None:
         },
         "functions": {
             "decode_step": {
-                "format": "kiri_graph_ir",
-                "version": 1,
                 "name": "decode_step",
                 "inputs": [0, 1],
                 "outputs": [3],
@@ -1220,7 +1221,7 @@ def test_bundle_v2_device_stats_and_generate() -> None:
         st_path = Path(td) / "model.safetensors"
         save_file({"e.q": emb_q, "e.s": emb_s, "l.q": lm_q, "l.s": lm_s}, str(st_path))
         w_bytes = st_path.read_bytes()
-        with BundleSession.from_memory(bundle, w_bytes, copy_weights=True, device="cpu") as bs:
+        with Session.from_memory(bundle, w_bytes, copy_weights=True, device="cpu") as bs:
             assert bs.backend == "cpu"
             assert bs.backends == {"decode_step": "cpu"}
             assert isinstance(bs.device_name, str) and len(bs.device_name) > 0
@@ -1233,16 +1234,16 @@ def test_bundle_v2_device_stats_and_generate() -> None:
 
 if __name__ == "__main__":
     tests = [
-        test_single_v1_v2_weight_dedup_and_duck_typing,
+        test_weight_dedup_and_duck_typing,
         test_autoregressive_kv_cache_and_explicit_state,
         test_tdt_greedy_and_incremental_chunks_and_rnnt,
         test_streaming_cached_encoder_with_tdt_decoder_and_reset,
         test_dynamic_rope_pos_offset_and_negative_slice_kv_cache,
         test_tied_w4_embedding_and_lm_head_dedup,
         test_autoregressive_streaming_callback_stop_ids_pos_input,
-        test_bundle_v2_device_stats_and_generate,
+        test_bundle_device_stats_and_generate,
     ]
     for fn in tests:
         fn()
         print(f"PASS: {fn.__name__}")
-    print(f"ALL {len(tests)} BUNDLE V2 TESTS PASSED")
+    print(f"ALL {len(tests)} BUNDLE TESTS PASSED")

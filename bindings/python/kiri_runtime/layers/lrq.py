@@ -26,12 +26,9 @@ def _mod_weight_2d(m: nn.Module, dtype: Optional[torch.dtype] = None) -> torch.T
 def _mod_physical_bytes(m: nn.Module) -> int:
     if hasattr(m, "physical_bytes") and callable(m.physical_bytes):
         return int(m.physical_bytes())
-    total = 0
-    for p in m.parameters(recurse=True):
-        total += int(p.numel()) * int(p.element_size())
-    for b in m.buffers(recurse=True):
-        total += int(b.numel()) * int(b.element_size())
-    return total
+    from kiri_runtime.layers.structural import module_physical_bytes
+
+    return module_physical_bytes(m)
 
 
 def _apply_lrq_branch(m: nn.Module, x: torch.Tensor) -> torch.Tensor:

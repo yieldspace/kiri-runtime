@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the tiny 2-layer MLP example using `kiri_runtime.NativeSession` (NumPy only)."""
+"""Run the tiny 2-layer MLP example using `kiri_runtime.Session` (NumPy only)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import kiri_runtime as kr
 
 def main() -> None:
     default_dir = Path(__file__).resolve().parent.parent / "tiny_model"
-    parser = argparse.ArgumentParser(description="Run tiny_model with kiri_runtime.NativeSession.")
+    parser = argparse.ArgumentParser(description="Run tiny_model with kiri_runtime.Session.")
     parser.add_argument(
         "model_dir",
         nargs="?",
@@ -31,7 +31,7 @@ def main() -> None:
         expected_doc["output_shape"]
     )
 
-    with kr.NativeSession.load(
+    with kr.Session.load(
         model_dir / "kiri_graph.json",
         model_dir / "model.safetensors",
     ) as sess:

@@ -1,6 +1,6 @@
 """Zero-PyTorch verification tests for `kiri-runtime`.
 
-Verifies that `kiri_runtime` imports and executes `NativeSession` + `plan_static_arena`
+Verifies that `kiri_runtime` imports and executes `Session` + `plan_static_arena`
 using only NumPy when PyTorch (`torch`) and `safetensors` are hard-blocked via
 `sys.modules["torch"] = None`.
 """
@@ -37,8 +37,8 @@ def test_core_modules_have_no_top_level_torch_import() -> None:
         pkg_dir / "__init__.py",
         pkg_dir / "ir" / "__init__.py",
         pkg_dir / "ir" / "arena.py",
-        pkg_dir / "ir" / "bundle.py",
-        pkg_dir / "ir" / "native.py",
+        pkg_dir / "ir" / "session.py",
+        pkg_dir / "ir" / "_native.py",
         pkg_dir / "kernels" / "__init__.py",
         pkg_dir / "kernels" / "_build.py",
     ]
@@ -63,7 +63,7 @@ def test_core_modules_have_no_top_level_torch_import() -> None:
 
 
 def test_no_torch_subprocess_end_to_end() -> None:
-    """Run full pure-NumPy `NativeSession` + `plan_static_arena` flow with `torch` blocked."""
+    """Run full pure-NumPy `Session` + `plan_static_arena` flow with `torch` blocked."""
     script = r'''
 import json
 import struct
@@ -89,8 +89,9 @@ from kiri_runtime.kernels import _build
 # 1. Verify import succeeded without touching torch.
 assert sys.modules.get("torch") is None
 assert isinstance(kr.__version__, str) and len(kr.__version__) > 0
-assert hasattr(kr, "NativeSession")
-assert hasattr(kr, "BundleSession")
+assert hasattr(kr, "Session")
+assert not hasattr(kr, "NativeSession")
+assert not hasattr(kr, "BundleSession")
 assert hasattr(kr, "plan_static_arena")
 
 # 2. Verify discovery works in both source checkout and installed wheel.
@@ -110,9 +111,8 @@ assert _build.find_common_header() is not None
 
 # 3. Verify torch-only exports raise a clear ImportError mentioning kiri-runtime[torch].
 for sym in ("SeedVQLinear", "QuantizedLinear", "LRQLinear", "RoPE", "RelShift", "STFT", "ISTFT",
-            "LengthRegulate", "KVCacheUpdate", "load", "load_with_meta",
-            "inspect", "export_kiri_graph", "export_kiri_bundle", "set_fused_kernels", "kernel_status",
-            "BaseWeightVault", "CartridgeRuntime"):
+            "LengthRegulate", "KVCacheUpdate",
+            "export_kiri_bundle", "set_fused_kernels", "kernel_status"):
     try:
         getattr(kr, sym)
     except ImportError as exc:
@@ -189,10 +189,8 @@ assert plan["arena_bytes"] < plan["naive_bytes"], (
     f"Expected arena reuse: arena={plan['arena_bytes']} vs naive={plan['naive_bytes']}"
 )
 
-graph_doc = {
-    "format": "kiri_graph_ir",
-    "version": 1,
-    "name": "pure_numpy_dynamic_mlp",
+fn_doc = {
+    "name": "main",
     "activation_dtype": "f32",
     "arena_bytes": int(plan["arena_bytes"]),
     "naive_bytes": int(plan["naive_bytes"]),
@@ -202,6 +200,15 @@ graph_doc = {
     "outputs": [6],
     "tensors": tensors_ir,
     "ops": ops_ir,
+}
+graph_doc = {
+    "format": "kiri_graph_ir",
+    "version": 2,
+    "name": "pure_numpy_dynamic_mlp",
+    "default_function": "main",
+    "functions": {"main": fn_doc},
+    "pipeline": {"type": "single", "function": "main"},
+    "metadata": {},
 }
 graph_bytes = json.dumps(graph_doc).encode("utf-8")
 
@@ -214,9 +221,9 @@ def ref_numpy(x: np.ndarray) -> np.ndarray:
     return (x + h3).astype(np.float32)
 
 # 6. Execute via NativeSession.load_memory dynamically at T=4 and T=8.
-assert kr.NativeSession.is_available(), "Native libkiri_runtime must be available"
+assert kr.Session.is_available(), "Native libkiri_runtime must be available"
 
-with kr.NativeSession.load_memory(graph_bytes, weights_bytes) as sess:
+with kr.Session.load_memory(graph_bytes, weights_bytes) as sess:
     assert sess.abi_version == 2
     assert sess.input_names == ["x"]
     assert sess.output_names == ["out"]
@@ -248,7 +255,7 @@ with tempfile.TemporaryDirectory() as td:
     td_path = Path(td)
     (td_path / "kiri_graph.json").write_bytes(graph_bytes)
     (td_path / "model.safetensors").write_bytes(weights_bytes)
-    with kr.NativeSession.load(td_path) as sess_disk:
+    with kr.Session.load(td_path) as sess_disk:
         x_in = rng.standard_normal((1, 4, D)).astype(np.float32)
         y_out = sess_disk.run({"x": x_in})["out"]
         assert np.allclose(y_out, ref_numpy(x_in), atol=1e-5)
@@ -256,35 +263,35 @@ with tempfile.TemporaryDirectory() as td:
         assert st["arena_bytes"] < st["naive_bytes"]
         assert st["run_alloc_count"] == 0
 
-    # 8. Verify BundleSession loads both v1 and v2 bundles via single shared mmap with zero torch.
-    with kr.BundleSession.load(td_path) as bs_v1:
-        assert bs_v1.function_names == ["main"]
+    # 8. Verify Session loads multi-function Graph IR via single shared mmap with zero torch.
+    with kr.Session.load(td_path) as bs_single:
+        assert bs_single.function_names == ["main"]
         x_in = rng.standard_normal((1, 5, D)).astype(np.float32)
-        y_v1 = bs_v1.run_pipeline({"x": x_in})["out"]
-        assert np.allclose(y_v1, ref_numpy(x_in), atol=1e-5)
+        y_single = bs_single.run_pipeline({"x": x_in})["out"]
+        assert np.allclose(y_single, ref_numpy(x_in), atol=1e-5)
 
-    v2_doc = {
+    bundle_doc = {
         "format": "kiri_graph_ir",
         "version": 2,
-        "name": "pure_numpy_v2_bundle",
+        "name": "pure_numpy_bundle",
         "default_function": "mlp_a",
         "functions": {
-            "mlp_a": {**graph_doc, "preferred_backend": "cpu"},
-            "mlp_b": {**graph_doc, "preferred_backend": "webgpu"},
+            "mlp_a": {**fn_doc, "preferred_backend": "cpu"},
+            "mlp_b": {**fn_doc, "preferred_backend": "webgpu"},
         },
         "pipeline": {"type": "single", "function": "mlp_a"},
         "metadata": {"zero_torch": True},
     }
-    (td_path / "kiri_graph.json").write_text(json.dumps(v2_doc), encoding="utf-8")
-    with kr.BundleSession.load(td_path) as bs_v2:
-        assert bs_v2.function_names == ["mlp_a", "mlp_b"]
-        assert bs_v2.metadata == {"zero_torch": True}
+    (td_path / "kiri_graph.json").write_text(json.dumps(bundle_doc), encoding="utf-8")
+    with kr.Session.load(td_path) as bs:
+        assert bs.function_names == ["mlp_a", "mlp_b"]
+        assert bs.metadata == {"zero_torch": True}
         x_in = rng.standard_normal((1, 6, D)).astype(np.float32)
         expected = ref_numpy(x_in)
-        assert np.allclose(bs_v2.run_pipeline({"x": x_in})["out"], expected, atol=1e-5)
-        assert np.allclose(bs_v2.call("mlp_b", {"x": x_in})["out"], expected, atol=1e-5)
-        bs_v2.reset_state()
-        bst = bs_v2.arena_stats()
+        assert np.allclose(bs.run_pipeline({"x": x_in})["out"], expected, atol=1e-5)
+        assert np.allclose(bs.call("mlp_b", {"x": x_in})["out"], expected, atol=1e-5)
+        bs.reset_state()
+        bst = bs.arena_stats()
         assert bst["total_run_alloc_count"] == 0
 
 assert sys.modules.get("torch") is None

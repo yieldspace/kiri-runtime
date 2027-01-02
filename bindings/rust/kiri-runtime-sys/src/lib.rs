@@ -376,6 +376,71 @@ extern "C" {
         group_blocks: c_int,
     ) -> c_int;
 
+    pub fn kiri_cpu_trellis_dequant_rows(
+        codes: *const u8,
+        scales: *const c_void,
+        s_dtype: c_int,
+        scale_row: *const c_void,
+        sr_dtype: c_int,
+        dst_f32: *mut f32,
+        n_start: c_int,
+        chunk_n: c_int,
+        N: c_int,
+        K: c_int,
+        L: c_int,
+        k_bits: c_int,
+        tile_n: c_int,
+        group_size: c_int,
+        codebook_mode: c_int,
+        seed: u32,
+    ) -> c_int;
+
+    pub fn kiri_cpu_trellis_linear(
+        M: c_int,
+        N: c_int,
+        K: c_int,
+        x: *const c_void,
+        x_dtype: c_int,
+        codes: *const u8,
+        scales: *const c_void,
+        s_dtype: c_int,
+        scale_row: *const c_void,
+        sr_dtype: c_int,
+        bias: *const c_void,
+        b_dtype: c_int,
+        out: *mut c_void,
+        L: c_int,
+        k_bits: c_int,
+        tile_n: c_int,
+        group_size: c_int,
+        codebook_mode: c_int,
+        seed: u32,
+    ) -> c_int;
+
+    pub fn kiri_cpu_fwht_trellis_linear(
+        M: c_int,
+        N: c_int,
+        K: c_int,
+        x: *const c_void,
+        x_dtype: c_int,
+        fwht_signs: *const i8,
+        fwht_block_size: c_int,
+        codes: *const u8,
+        scales: *const c_void,
+        s_dtype: c_int,
+        scale_row: *const c_void,
+        sr_dtype: c_int,
+        bias: *const c_void,
+        b_dtype: c_int,
+        out: *mut c_void,
+        L: c_int,
+        k_bits: c_int,
+        tile_n: c_int,
+        group_size: c_int,
+        codebook_mode: c_int,
+        seed: u32,
+    ) -> c_int;
+
     // =========================================================================
     // 3. KIRI Graph IR v2 Session, Introspection, Dtype-Agnostic I/O & Generate
     // =========================================================================

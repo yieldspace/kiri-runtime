@@ -1181,6 +1181,245 @@ pub fn w4_linear_f32(
     Ok(out)
 }
 
+/// Exact packed byte count required by Col-Trellis (`codes_packed`) for an `[N, K]` layer.
+pub fn trellis_packed_bytes(
+    n: usize,
+    k: usize,
+    l_bits: usize,
+    k_bits: usize,
+    tile_n: usize,
+) -> usize {
+    if n == 0 || k == 0 || tile_n == 0 || l_bits <= k_bits {
+        return 0;
+    }
+    let tile_bytes = |rows: usize| -> usize {
+        let steps = rows.div_ceil(2);
+        ((l_bits - k_bits) + steps * k_bits).div_ceil(8)
+    };
+    let n_full = n / tile_n;
+    let rem = n % tile_n;
+    let full_region = n_full * k * tile_bytes(tile_n);
+    let tail_region = if rem > 0 { k * tile_bytes(rem) } else { 0 };
+    full_region + tail_region + 4
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_trellis(
+    codes: &[u8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    n: usize,
+    k: usize,
+    l_bits: usize,
+    k_bits: usize,
+    tile_n: usize,
+    group_size: usize,
+) -> Result<(), KiriError> {
+    if n == 0 || k == 0 || tile_n == 0 || group_size == 0 {
+        return Err(KiriError::new(-1, "trellis: invalid zero dimension"));
+    }
+    if !(l_bits == 8 || l_bits == 10 || l_bits == 12 || l_bits == 14)
+        || !(2..=6).contains(&k_bits)
+        || k_bits >= l_bits
+    {
+        return Err(KiriError::new(
+            -1,
+            "trellis: unsupported (L, k_bits) parameters",
+        ));
+    }
+    let need_codes = trellis_packed_bytes(n, k, l_bits, k_bits, tile_n);
+    if codes.len() < need_codes {
+        return Err(KiriError::new(
+            -5,
+            format!("trellis: codes len {} < required {need_codes}", codes.len()),
+        ));
+    }
+    let n_groups = k.div_ceil(group_size);
+    if scales.len() < n * n_groups {
+        return Err(KiriError::new(
+            -5,
+            "trellis: scales slice smaller than N*n_groups",
+        ));
+    }
+    if let Some(b) = bias {
+        if b.len() < n {
+            return Err(KiriError::new(-5, "trellis: bias slice smaller than N"));
+        }
+    }
+    Ok(())
+}
+
+/// Dequantize a row slice `[n_start .. n_start + chunk_n]` of a Col-Trellis weight matrix into F32.
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_dequant_rows_f32(
+    codes: &[u8],
+    scales: &[f32],
+    n_start: usize,
+    chunk_n: usize,
+    n: usize,
+    k: usize,
+    l_bits: usize,
+    k_bits: usize,
+    tile_n: usize,
+    group_size: usize,
+    codebook_mode: i32,
+    seed: u32,
+) -> Result<Vec<f32>, KiriError> {
+    check_trellis(codes, scales, None, n, k, l_bits, k_bits, tile_n, group_size)?;
+    if chunk_n == 0 || n_start + chunk_n > n {
+        return Err(KiriError::new(
+            -1,
+            "trellis_dequant_rows_f32: invalid [n_start, chunk_n) range",
+        ));
+    }
+    let mut dst = vec![0.0f32; chunk_n * k];
+    let rc = unsafe {
+        sys::kiri_cpu_trellis_dequant_rows(
+            codes.as_ptr(),
+            scales.as_ptr() as *const c_void,
+            sys::KiriDType::F32 as c_int,
+            ptr::null(),
+            sys::KIRI_DTYPE_NONE,
+            dst.as_mut_ptr(),
+            n_start as c_int,
+            chunk_n as c_int,
+            n as c_int,
+            k as c_int,
+            l_bits as c_int,
+            k_bits as c_int,
+            tile_n as c_int,
+            group_size as c_int,
+            codebook_mode as c_int,
+            seed,
+        )
+    };
+    if rc != 0 {
+        return Err(KiriError::from_status(rc, "trellis_dequant_rows_f32", None));
+    }
+    Ok(dst)
+}
+
+/// Fused Col-Trellis linear (`out = x @ dequant(codes, scales)^T + bias`).
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_linear_f32(
+    x: &[f32],
+    codes: &[u8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    n: usize,
+    k: usize,
+    l_bits: usize,
+    k_bits: usize,
+    tile_n: usize,
+    group_size: usize,
+    codebook_mode: i32,
+    seed: u32,
+) -> Result<Vec<f32>, KiriError> {
+    if m == 0 || x.len() < m * k {
+        return Err(KiriError::new(
+            -5,
+            "trellis_linear_f32: x slice smaller than M*K",
+        ));
+    }
+    check_trellis(codes, scales, bias, n, k, l_bits, k_bits, tile_n, group_size)?;
+    let (b_ptr, b_dt) = match bias {
+        Some(b) => (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int),
+        None => (ptr::null(), sys::KIRI_DTYPE_NONE),
+    };
+    let mut out = vec![0.0f32; m * n];
+    let rc = unsafe {
+        sys::kiri_cpu_trellis_linear(
+            m as c_int,
+            n as c_int,
+            k as c_int,
+            x.as_ptr() as *const c_void,
+            sys::KiriDType::F32 as c_int,
+            codes.as_ptr(),
+            scales.as_ptr() as *const c_void,
+            sys::KiriDType::F32 as c_int,
+            ptr::null(),
+            sys::KIRI_DTYPE_NONE,
+            b_ptr,
+            b_dt,
+            out.as_mut_ptr() as *mut c_void,
+            l_bits as c_int,
+            k_bits as c_int,
+            tile_n as c_int,
+            group_size as c_int,
+            codebook_mode as c_int,
+            seed,
+        )
+    };
+    if rc != 0 {
+        return Err(KiriError::from_status(rc, "trellis_linear_f32", None));
+    }
+    Ok(out)
+}
+
+/// Fused sign-FWHT + Col-Trellis linear (`out = fwht(x) @ dequant(codes, scales)^T + bias`).
+#[allow(clippy::too_many_arguments)]
+pub fn fwht_trellis_linear_f32(
+    x: &[f32],
+    signs: &[i8],
+    codes: &[u8],
+    scales: &[f32],
+    bias: Option<&[f32]>,
+    m: usize,
+    n: usize,
+    k: usize,
+    l_bits: usize,
+    k_bits: usize,
+    tile_n: usize,
+    group_size: usize,
+    block_size: usize,
+    codebook_mode: i32,
+    seed: u32,
+) -> Result<Vec<f32>, KiriError> {
+    if m == 0 || x.len() < m * k {
+        return Err(KiriError::new(
+            -5,
+            "fwht_trellis_linear_f32: x slice smaller than M*K",
+        ));
+    }
+    check_trellis(codes, scales, bias, n, k, l_bits, k_bits, tile_n, group_size)?;
+    check_fwht(signs, k, block_size)?;
+    let (b_ptr, b_dt) = match bias {
+        Some(b) => (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int),
+        None => (ptr::null(), sys::KIRI_DTYPE_NONE),
+    };
+    let mut out = vec![0.0f32; m * n];
+    let rc = unsafe {
+        sys::kiri_cpu_fwht_trellis_linear(
+            m as c_int,
+            n as c_int,
+            k as c_int,
+            x.as_ptr() as *const c_void,
+            sys::KiriDType::F32 as c_int,
+            signs.as_ptr(),
+            block_size as c_int,
+            codes.as_ptr(),
+            scales.as_ptr() as *const c_void,
+            sys::KiriDType::F32 as c_int,
+            ptr::null(),
+            sys::KIRI_DTYPE_NONE,
+            b_ptr,
+            b_dt,
+            out.as_mut_ptr() as *mut c_void,
+            l_bits as c_int,
+            k_bits as c_int,
+            tile_n as c_int,
+            group_size as c_int,
+            codebook_mode as c_int,
+            seed,
+        )
+    };
+    if rc != 0 {
+        return Err(KiriError::from_status(rc, "fwht_trellis_linear_f32", None));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,7 +1689,7 @@ mod tests {
         let graph_json = format!(
             r#"{{
               "format": "kiri_graph_ir",
-              "version": 1,
+              "version": 2,
               "name": "rust_e8_residual_block",
               "inputs": [0],
               "outputs": [5],
@@ -1613,7 +1852,7 @@ mod tests {
         let graph_json = format!(
             r#"{{
               "format": "kiri_graph_ir",
-              "version": 1,
+              "version": 2,
               "name": "rust_dynamic_transformer_block",
               "max_dims": {{"T": {max_m}}},
               "inputs": [0],
@@ -1801,7 +2040,7 @@ mod tests {
         let graph_json = format!(
             r#"{{
               "format": "kiri_graph_ir",
-              "version": 1,
+              "version": 2,
               "name": "rust_kv_cache_argmax",
               "inputs": [0, 1, 2],
               "outputs": [5, 6],
@@ -1918,7 +2157,7 @@ mod tests {
         let graph_json = format!(
             r#"{{
               "format": "kiri_graph_ir",
-              "version": 1,
+              "version": 2,
               "name": "rust_v2_gen",
               "inputs": [0, 1],
               "outputs": [4],
@@ -1960,5 +2199,135 @@ mod tests {
         assert!(backends.contains(&s_auto.backend()));
         let toks_auto = s_auto.generate(&[1, 3], &gcfg).expect("auto generate");
         assert_eq!(toks_auto, toks_cpu);
+    }
+
+    #[test]
+    fn test_direct_fused_trellis_kernels_and_graph_ir() {
+        init();
+        let mut rng = Rng::new(314159);
+        let (m, n, k) = (4usize, 48usize, 64usize);
+        let l_bits = 12usize;
+        let tile_n = 32usize;
+        let group_size = 32usize;
+        let n_groups = k.div_ceil(group_size);
+        let seed = 0x5452_454Cu32;
+        let x = rng.randn(m * k, 0.7);
+        let signs: Vec<i8> = (0..k)
+            .map(|_| if rng.next_u32() & 1 == 0 { 1 } else { -1 })
+            .collect();
+        let bias = rng.randn(n, 0.15);
+        let scales: Vec<f32> = (0..(n * n_groups))
+            .map(|_| 0.05 + rng.next_f32() * 0.15)
+            .collect();
+        let x_rot = fwht_block_f32(&x, &signs, m, k, 64, false).expect("fwht_block_f32");
+
+        for k_bits in [2usize, 3usize, 4usize] {
+            let n_bytes = trellis_packed_bytes(n, k, l_bits, k_bits, tile_n);
+            let mut codes: Vec<u8> = (0..n_bytes)
+                .map(|_| (rng.next_u32() & 0xff) as u8)
+                .collect();
+            for b in &mut codes[n_bytes - 4..] {
+                *b = 0;
+            }
+
+            let w_dq = trellis_dequant_rows_f32(
+                &codes, &scales, 0, n, n, k, l_bits, k_bits, tile_n, group_size, 1, seed,
+            )
+            .expect("trellis_dequant_rows_f32");
+            let mut ref_out = vec![0.0f32; m * n];
+            for r in 0..m {
+                for c in 0..n {
+                    let mut acc = bias[c] as f64;
+                    for j in 0..k {
+                        acc += x_rot[r * k + j] as f64 * w_dq[c * k + j] as f64;
+                    }
+                    ref_out[r * n + c] = acc as f32;
+                }
+            }
+
+            let y_lin = trellis_linear_f32(
+                &x_rot,
+                &codes,
+                &scales,
+                Some(&bias),
+                m,
+                n,
+                k,
+                l_bits,
+                k_bits,
+                tile_n,
+                group_size,
+                1,
+                seed,
+            )
+            .expect("trellis_linear_f32");
+            let y_fused = fwht_trellis_linear_f32(
+                &x,
+                &signs,
+                &codes,
+                &scales,
+                Some(&bias),
+                m,
+                n,
+                k,
+                l_bits,
+                k_bits,
+                tile_n,
+                group_size,
+                64,
+                1,
+                seed,
+            )
+            .expect("fwht_trellis_linear_f32");
+            assert!(
+                max_abs_diff(&y_lin, &ref_out) < 1e-4,
+                "trellis_linear_f32 k_bits={k_bits} mismatch"
+            );
+            assert!(
+                max_abs_diff(&y_fused, &ref_out) < 1e-4,
+                "fwht_trellis_linear_f32 k_bits={k_bits} mismatch"
+            );
+
+            // Graph IR session parity with zero heap allocs
+            let weights_bytes = build_safetensors(&[
+                ("t0.codes", "U8", &[n_bytes], &codes),
+                ("t0.scales", "F32", &[n, n_groups], &f32_as_bytes(&scales)),
+                ("t0.bias", "F32", &[n], &f32_as_bytes(&bias)),
+                ("t0.signs", "I8", &[k], &i8_as_bytes(&signs)),
+            ]);
+            let graph_json = format!(
+                r#"{{
+                  "format": "kiri_graph_ir",
+                  "version": 2,
+                  "name": "rust_trellis_ir",
+                  "inputs": [0],
+                  "outputs": [1],
+                  "tensors": [
+                    {{"id": 0, "name": "x", "dtype": "f32", "shape": [{m}, {k}]}},
+                    {{"id": 1, "name": "y", "dtype": "f32", "shape": [{m}, {n}]}}
+                  ],
+                  "ops": [
+                    {{
+                      "op": "trellis_linear",
+                      "inputs": [0],
+                      "outputs": [1],
+                      "weights": {{"codes": "t0.codes", "scales": "t0.scales", "bias": "t0.bias", "fwht_signs": "t0.signs"}},
+                      "attrs": {{"in_features": {k}, "out_features": {n}, "L": {l_bits}, "k_bits": {k_bits}, "tile_n": {tile_n}, "group_size": {group_size}, "codebook_mode": "ih4", "trellis_seed": {seed}, "fwht_block_size": 64}}
+                    }}
+                  ]
+                }}"#
+            );
+            let mut sess = KiriSession::from_bytes(graph_json.as_bytes(), &weights_bytes)
+                .expect("trellis KiriSession");
+            sess.set_input_f32("x", &x, &[m as i64, k as i64]).unwrap();
+            sess.run().unwrap();
+            assert_eq!(sess.arena_stats().unwrap().run_alloc_count, 0);
+            let (out_ir, shape_ir) = sess.output_f32("y").unwrap();
+            assert_eq!(shape_ir, vec![m as i64, n as i64]);
+            assert!(
+                max_abs_diff(out_ir, &ref_out) < 1e-4,
+                "trellis Graph IR k_bits={k_bits} mismatch"
+            );
+        }
     }
 }

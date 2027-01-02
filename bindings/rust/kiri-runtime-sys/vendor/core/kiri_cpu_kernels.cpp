@@ -7386,7 +7386,7 @@ KIRI_EXPORT int kiri_cpu_fwht_e8_linear(
 } KIRI_CATCH_STATUS
 
 // =========================================================================
-// KIRI-Trellis v1 (Output-Axis Bitshift-Trellis) CPU / WASM Kernels
+// KIRI-Trellis (Output-Axis Bitshift-Trellis) CPU / WASM Kernels
 // =========================================================================
 
 namespace {

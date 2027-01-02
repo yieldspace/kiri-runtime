@@ -41,20 +41,19 @@ def get_module_by_path(root: nn.Module, path: str) -> nn.Module:
     return getattr(parent, attr)
 
 
-def _module_bytes(mod: nn.Module) -> int:
+def module_physical_bytes(mod: nn.Module) -> int:
+    """Return storage-deduplicated physical byte count for all parameters and buffers in `mod`."""
     seen: set[int] = set()
     total = 0
-    for p in mod.parameters(recurse=True):
-        ptr = int(p.data_ptr())
+    for t in (*mod.parameters(recurse=True), *mod.buffers(recurse=True)):
+        ptr = int(t.untyped_storage().data_ptr())
         if ptr not in seen:
             seen.add(ptr)
-            total += int(p.numel()) * int(p.element_size())
-    for b in mod.buffers(recurse=True):
-        ptr = int(b.data_ptr())
-        if ptr not in seen:
-            seen.add(ptr)
-            total += int(b.numel()) * int(b.element_size())
+            total += int(t.numel()) * int(t.element_size())
     return total
+
+
+_module_bytes = module_physical_bytes
 
 
 # ---------------------------------------------------------------------------

@@ -135,16 +135,16 @@ pip install ./bindings/python
 import kiri_runtime as kr
 
 # Single-function Graph IR v1 session
-with kr.NativeSession.load("model/kiri_graph.json", "model/model.safetensors") as sess:
+with kr.Session.load("model/kiri_graph.json", "model/model.safetensors") as sess:
     outputs = sess.run({"x": input_np})
     print(sess.arena_stats())
 
 # Multi-Function Graph IR v2 bundle (LLMs, streaming ASR, TTS)
-with kr.BundleSession.load("bundle/kiri_graph.json") as bundle:
+with kr.Session.load("bundle/kiri_graph.json") as bundle:
     result = bundle.run_pipeline({"input_ids": prompt_ids}, max_tokens=128)
 ```
 
-Pass all inputs to `NativeSession.run`. To reuse inputs from the last successful run, pass `reuse_inputs=True`. Use separate sessions for concurrent requests. Call `reset_state()` after a failure that modified the KV cache.
+Pass all inputs to `Session.run`. To reuse inputs from the last successful run, pass `reuse_inputs=True`. Use separate sessions for concurrent requests. Call `reset_state()` after a failure that modified the KV cache.
 
 Or install with optional PyTorch support for checkpoint loading, GPU kernels (CUDA / Metal), and graph export:
 
@@ -238,9 +238,7 @@ cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_ti
 Sessions accept two files:
 
 - **`model.safetensors`**: Standard `safetensors` weight file for a KIRI-family model.
-- **`kiri_graph.json`**: JSON graph manifest (v1 single-function or v2 multi-function bundle) describing model inputs, outputs, pipeline metadata, and execution graph.
-
-For PyTorch checkpoint loading via `kiri_runtime.load()`, pass a directory containing `kiri_structure.json` and `model.safetensors`.
+- **`kiri_graph.json`**: KIRI Graph IR manifest (`functions`, `default_function`, `pipeline`, `metadata`) describing model inputs, outputs, and execution graphs.
 
 ## Running All Tests
 
@@ -254,7 +252,7 @@ cargo test --workspace
 # Python (lightweight without PyTorch + full with PyTorch + v2 bundles)
 PYTHONPATH=bindings/python python3 bindings/python/tests/test_no_torch.py
 PYTHONPATH=bindings/python python3 bindings/python/tests/test_python_runtime.py
-PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle_v2.py
+PYTHONPATH=bindings/python python3 bindings/python/tests/test_bundle.py
 
 # Web Browser (open http://127.0.0.1:8080/bindings/web/tests/browser_test.html)
 python3 -m http.server 8080

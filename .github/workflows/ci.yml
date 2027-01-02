@@ -171,12 +171,12 @@ jobs:
           fi
           /tmp/kiri_clean_venv/bin/pip install safetensors pytest
           /tmp/kiri_clean_venv/bin/python - <<'PY'
-          from kiri_runtime import NativeSession
-          for device in NativeSession.available_backends():
-              print("Wheel backend", device, NativeSession.device_name_for(device))
+          from kiri_runtime import Session
+          for device in Session.available_backends():
+              print("Wheel backend", device, Session.device_name_for(device))
           PY
           /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_python_runtime.py
-          /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_bundle_v2.py
+          /tmp/kiri_clean_venv/bin/python bindings/python/tests/test_bundle.py
 
   web:
     name: Web / WASM & Vendor Sync

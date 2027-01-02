@@ -29,7 +29,7 @@ remediation plan or timeline within **10 business days**.
 WebAssembly/WebGPU bindings. When deploying `kiri-runtime` in production, please keep
 the following threat boundaries in mind:
 
-- **Untrusted model artifacts (`kiri_graph.json`, `model.safetensors`, `kiri_structure.json`)**:
+- **Untrusted model artifacts (`kiri_graph.json`, `model.safetensors`)**:
   The runtime validates safetensors header lengths, byte offsets, tensor dtypes,
   shapes, and Graph IR tensor/op references before allocating the static activation
   arena. However, native C/C++ parsing and memory-mapped (`mmap`) execution of

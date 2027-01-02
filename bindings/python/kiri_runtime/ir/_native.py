@@ -1,4 +1,4 @@
-"""Clean ctypes `NativeSession` wrapper around `libkiri_runtime` v2 C ABI (`include/kiri_runtime.h`)."""
+"""Internal ctypes `_NativeSession` wrapper around `libkiri_runtime` C ABI (`include/kiri_runtime.h`)."""
 
 from __future__ import annotations
 
@@ -259,8 +259,8 @@ def _load_error(lib: ctypes.CDLL) -> str:
     return (lib.kiri_session_last_error(None) or b"unknown load error").decode("utf-8", errors="replace")
 
 
-class NativeSession:
-    """Zero-allocation C++20 Static-Arena Graph IR execution session via `libkiri_runtime` v2."""
+class _NativeSession:
+    """Internal single-function C++20 Static-Arena Graph IR handle via `libkiri_runtime` v2."""
 
     def __init__(
         self,
@@ -301,7 +301,7 @@ class NativeSession:
         self._handle = int(handle)
 
     @classmethod
-    def _adopt(cls, lib, handle, **kwargs) -> "NativeSession":
+    def _adopt(cls, lib, handle, **kwargs) -> "_NativeSession":
         try:
             return cls(lib, handle, **kwargs)
         except BaseException:
@@ -346,7 +346,7 @@ class NativeSession:
         kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
-    ) -> "NativeSession":
+    ) -> "_NativeSession":
         """Load a KIRI Graph IR model from disk (`kiri_graph.json` + zero-copy mmap `model.safetensors`)."""
         gp = Path(graph_json)
         if gp.is_dir():
@@ -392,7 +392,7 @@ class NativeSession:
         kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
-    ) -> "NativeSession":
+    ) -> "_NativeSession":
         """Load a KIRI Graph IR session zero-copy from in-memory buffers (including `mmap.mmap`)."""
         lib = _load_native_lib(lib_path)
         gb = graph_json_bytes.encode("utf-8") if isinstance(graph_json_bytes, str) else bytes(graph_json_bytes)
@@ -443,7 +443,7 @@ class NativeSession:
         kv_cache_dtype: Optional[Union[str, int]] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
-    ) -> "NativeSession":
+    ) -> "_NativeSession":
         return cls.from_memory(
             graph_json_bytes,
             weights_bytes,
@@ -461,7 +461,7 @@ class NativeSession:
 
     def _require_handle(self) -> int:
         if not self._handle:
-            raise RuntimeError("NativeSession is closed")
+            raise RuntimeError("Session is closed")
         return self._handle
 
     def _last_error(self) -> str:
@@ -733,7 +733,7 @@ class NativeSession:
             self._handle = None
             self._pinned.clear()
 
-    def __enter__(self) -> "NativeSession":
+    def __enter__(self) -> "_NativeSession":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -746,4 +746,4 @@ class NativeSession:
             pass
 
 
-__all__ = ["NativeSession"]
+__all__ = ["_NativeSession"]

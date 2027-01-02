@@ -12,7 +12,7 @@ Describe the tests and commands you ran locally:
 
 - [ ] C / C++: `cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j && ctest --test-dir build --output-on-failure`
 - [ ] Rust: `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
-- [ ] Python: `test_no_torch.py`, `test_python_runtime.py`, `test_bundle_v2.py`
+- [ ] Python: `test_no_torch.py`, `test_python_runtime.py`, `test_bundle.py`
 - [ ] Web: `npm pack` & browser verification (if applicable)
 - [ ] Vendor & license sync: `python3 scripts/sync_vendor.py --check`
 

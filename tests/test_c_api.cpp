@@ -575,7 +575,7 @@ static void test_end_to_end_graph_ir() {
     // Build kiri_graph.json v1 with arena_offset = -1 so load-time Static Arena Planner runs!
     const std::string graph_json = R"({
       "format": "kiri_graph_ir",
-      "version": 1,
+      "version": 2,
       "name": "test_shared_fwht_e8_block",
       "inputs":  [{"id": 0, "name": "x", "dtype": "f32", "shape": [1, 8, 128]}],
       "outputs": [{"id": 7, "name": "y", "dtype": "f32", "shape": [1, 8, 128]}],
@@ -828,7 +828,7 @@ static void test_extended_ops() {
 
     const std::string gjson = R"({
       "format": "kiri_graph_ir",
-      "version": 1,
+      "version": 2,
       "name": "test_extended_ops",
       "inputs":  [{"id": 0, "name": "ids", "dtype": "i64", "shape": [1, 4]}],
       "outputs": [{"id": 13, "name": "probs", "dtype": "f32", "shape": [1, 4, 8]}],
@@ -1204,7 +1204,7 @@ static void test_transformer_conformer_dynamic_t_and_fp16() {
         std::ostringstream os;
         os << R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "conformer_transformer_block",
           "max_dims": {"B": 1, "T": )" << T_max << R"(, "T_sub": )" << T_sub_max << R"(},
           "inputs":  [0],
@@ -1434,7 +1434,7 @@ static void test_transformer_conformer_dynamic_t_and_fp16() {
         auto empty_st = serialize_safetensors({make_st_entry("dummy", "F32", {1}, std::vector<float>{0.0f})});
         const std::string mj = R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "matmul_cast_test",
           "inputs":  [0, 1],
           "outputs": [4],
@@ -1512,7 +1512,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
         std::ostringstream os;
         os << R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "stft_istft_roundtrip",
           "inputs": [0],
           "outputs": [2, 3, 4],
@@ -1588,7 +1588,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
         std::ostringstream os;
         os << R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "rel_shift_test",
           "inputs": [0],
           "outputs": [1],
@@ -1667,7 +1667,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
 
         const std::string gjson = R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "universal_ops_chain",
           "inputs": [0, 1, 2, 3],
           "outputs": [14, 15, 16, 17, 18],
@@ -1714,7 +1714,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
         // Fix up 4D reshape for max_pool2d properly with a separate 4D tensor id 19!
         const std::string gjson_clean = R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "universal_ops_chain",
           "inputs": [0, 1, 2, 3],
           "outputs": [14, 15, 16, 17, 20, 21],
@@ -1886,7 +1886,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
         auto dummy_st = serialize_safetensors({make_st_entry("dummy", "F32", {1}, std::vector<float>{0.0f})});
         const std::string gjson = R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "unary_math_chain",
           "inputs": [0],
           "outputs": [7],
@@ -1949,7 +1949,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
 
         const std::string gjson = R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "length_regulate_test",
           "inputs": [0, 1],
           "outputs": [3],
@@ -2023,7 +2023,7 @@ static void test_universal_speech_tts_vision_llm_ops() {
         std::ostringstream os;
         os << R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "llm_kv_cache_decode",
           "inputs": [0, 1, 2],
           "outputs": [5, 6],
@@ -2143,7 +2143,7 @@ static void test_pad_op_dynamic_and_modes() {
     {
         const char* ir_dyn = R"json({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "pad_dyn_const",
           "max_dims": { "T": 16, "T_pad": 21 },
           "tensors": [
@@ -2193,7 +2193,7 @@ static void test_pad_op_dynamic_and_modes() {
     {
         const char* ir_nd = R"json({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "pad_nd_modes",
           "tensors": [
             { "id": 0, "name": "x", "dtype": "f32", "shape": [1, 2, 3] },
@@ -2312,7 +2312,7 @@ static void test_v2_hal_fusion_blas3_and_generate() {
         });
         const char* ir = R"json({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "v2_fusion_test",
           "inputs": [0, 1],
           "outputs": [2, 8],
@@ -2440,7 +2440,7 @@ static void test_metal_gpu_backend_parity() {
 
     const char* ir = R"json({
       "format": "kiri_graph_ir",
-      "version": 1,
+      "version": 2,
       "name": "metal_llm_step",
       "inputs": [0, 1],
       "outputs": [23],
@@ -2627,7 +2627,7 @@ static void test_cuda_gpu_backend_parity() {
 
     const char* ir = R"json({
       "format": "kiri_graph_ir",
-      "version": 1,
+      "version": 2,
       "name": "cuda_llm_step",
       "inputs": [0, 1],
       "outputs": [29],
@@ -2825,7 +2825,7 @@ static void test_cpu_algebraic_conv_snake_chunk_and_sme() {
                 make_st_entry("b", "F32", {Co}, bias),
             });
             std::ostringstream oss;
-            oss << R"({"format":"kiri_graph_ir","version":1,"name":"spec_k7","inputs":[0],"outputs":[1],"tensors":[)"
+            oss << R"({"format":"kiri_graph_ir","version":2,"name":"spec_k7","inputs":[0],"outputs":[1],"tensors":[)"
                 << R"({"id":0,"name":"x","dtype":"f32","shape":[1,)" << Ci << "," << L << "]},"
                 << R"({"id":1,"name":"y","dtype":"f32","shape":[1,)" << Co << "," << L << "]}],"
                 << R"("ops":[{"op":"conv1d","inputs":[0],"outputs":[1],"weights":{"weight":"w","bias":"b"},)"
@@ -2892,7 +2892,7 @@ static void test_cpu_algebraic_conv_snake_chunk_and_sme() {
                 make_st_entry("b", "F32", {c.Co}, bias),
             });
             std::ostringstream oss;
-            oss << R"({"format":"kiri_graph_ir","version":1,"name":"ct_test","inputs":[0],"outputs":[1],"tensors":[)"
+            oss << R"({"format":"kiri_graph_ir","version":2,"name":"ct_test","inputs":[0],"outputs":[1],"tensors":[)"
                 << R"({"id":0,"name":"x","dtype":"f32","shape":[1,)" << c.Ci << "," << c.L_in << "]},"
                 << R"({"id":1,"name":"y","dtype":"f32","shape":[1,)" << c.Co << "," << L_out << "]}],"
                 << R"("ops":[{"op":"conv_transpose1d","inputs":[0],"outputs":[1],"weights":{"weight":"w","bias":"b"},)"
@@ -2958,7 +2958,7 @@ static void test_cpu_algebraic_conv_snake_chunk_and_sme() {
             make_st_entry("b", "F32", {C}, b),
         });
         std::ostringstream oss;
-        oss << R"({"format":"kiri_graph_ir","version":1,"name":"temporal_chunk","inputs":[0],"outputs":[8],"tensors":[)"
+        oss << R"({"format":"kiri_graph_ir","version":2,"name":"temporal_chunk","inputs":[0],"outputs":[8],"tensors":[)"
             << R"({"id":0,"name":"x","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
             << R"({"id":1,"name":"t1","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
             << R"({"id":2,"name":"t2","dtype":"f32","shape":[1,)" << C << "," << L << "]},"
@@ -3112,10 +3112,10 @@ static void test_cpu_algebraic_conv_snake_chunk_and_sme() {
     std::printf("  PASS Test M!\n");
 }
 
-static void test_trellis_v1_golden_cpu_and_metal() {
-    std::printf("[Test N] KIRI-Trellis v1 golden vectors, CPU GEMV/GEMM, and Metal Graph IR parity...\n");
+static void test_trellis_golden_cpu_and_metal() {
+    std::printf("[Test N] KIRI-Trellis golden vectors, CPU GEMV/GEMM, and Metal Graph IR parity...\n");
 
-    // 1. Golden vector decode check from kiri/docs/KIRI_TRELLIS_V1_SPEC.md
+    // 1. Golden vector decode check from kiri/docs/KIRI_TRELLIS_SPEC.md
     const uint8_t g_codes[20] = {
         0x02, 0x34, 0xfc, 0x55, 0x68, 0x6b, 0xbb, 0x52,
         0xa0, 0x2f, 0x60, 0x61, 0xd0, 0x5f, 0x96, 0x26,
@@ -3207,7 +3207,7 @@ static void test_trellis_v1_golden_cpu_and_metal() {
         const std::string m_str = std::to_string(M_g);
         const std::string gjson = std::string(R"({
           "format": "kiri_graph_ir",
-          "version": 1,
+          "version": 2,
           "name": "trellis_session_test",
           "inputs": [0],
           "outputs": [1],
@@ -3326,7 +3326,7 @@ int main() {
     test_metal_gpu_backend_parity();
     test_cuda_gpu_backend_parity();
     test_cpu_algebraic_conv_snake_chunk_and_sme();
-    test_trellis_v1_golden_cpu_and_metal();
+    test_trellis_golden_cpu_and_metal();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

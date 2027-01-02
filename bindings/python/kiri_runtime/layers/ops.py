@@ -1,7 +1,7 @@
 """Reusable PyTorch modules for universal speech, audio, TTS, and LLM Graph IR ops.
 
 Each module executes standard PyTorch math eagerly and exports directly to its
-matching KIRI Graph IR v1 op (`rel_shift`, `stft`, `istft`, `length_regulate`,
+matching KIRI Graph IR op (`rel_shift`, `stft`, `istft`, `length_regulate`,
 `kv_cache_update`).
 """
 

@@ -1,16 +1,14 @@
 """kiri-runtime: lightweight inference runtime for quantized neural networks.
 
 Core runtime (zero PyTorch dependency; requires only NumPy):
-  - Native C++20 static-arena Graph IR session (`NativeSession`).
+  - Native C++20 static-arena Graph IR session (`Session`).
   - Exact static-arena memory planner (`plan_static_arena`).
 
 Optional PyTorch integration (`pip install kiri-runtime[torch]`):
   - Quantized and structured inference layers (`SeedVQLinear`, `QuantizedLinear`,
     `LRQLinear`, `SharedBasisLinear`, `AffineBypassFFN`, `LICMCachedLinear`,
     `ResidualBypassBlock`, `SubBlockBypass`, `FactorizedLinear`, `RoPE`).
-  - Checkpoint loader, inspector, and cartridge vault (`load`, `load_with_meta`,
-    `inspect`, `BaseWeightVault`, `CartridgeRuntime`).
-  - Graph IR exporter (`export_kiri_graph`) and fused CPU/CUDA/Metal kernel
+  - Graph IR exporter (`export_kiri_bundle`) and fused CPU/CUDA/Metal kernel
     dispatch (`set_fused_kernels`, `kernel_status`).
 """
 
@@ -22,25 +20,12 @@ from typing import Any, Dict, Tuple
 __version__ = "0.3.1"
 
 from kiri_runtime.ir.arena import plan_static_arena
-from kiri_runtime.ir.bundle import BundleSession
-from kiri_runtime.ir.native import NativeSession
+from kiri_runtime.ir.session import Session
 
 _TORCH_INSTALL_MSG = "Install PyTorch support via: pip install kiri-runtime[torch]"
 
 _LAZY_TORCH_EXPORTS: Dict[str, Tuple[str, str]] = {
-    # Checkpoint I/O & Vault
-    "inspect": ("kiri_runtime.io.checkpoint", "inspect"),
-    "inspect_checkpoint": ("kiri_runtime.io.checkpoint", "inspect_checkpoint"),
-    "load": ("kiri_runtime.io.checkpoint", "load"),
-    "load_carved": ("kiri_runtime.io.checkpoint", "load_carved"),
-    "load_with_meta": ("kiri_runtime.io.checkpoint", "load_with_meta"),
-    "register_arch_backend": ("kiri_runtime.io.checkpoint", "register_arch_backend"),
-    "register_buffer_rebuild_rule": ("kiri_runtime.io.checkpoint", "register_buffer_rebuild_rule"),
-    "register_sidecar_hook": ("kiri_runtime.io.checkpoint", "register_sidecar_hook"),
-    "BaseWeightVault": ("kiri_runtime.io.vault", "BaseWeightVault"),
-    "CartridgeRuntime": ("kiri_runtime.io.vault", "CartridgeRuntime"),
     # Graph IR Exporter
-    "export_kiri_graph": ("kiri_runtime.ir.exporter", "export_kiri_graph"),
     "export_kiri_bundle": ("kiri_runtime.ir.exporter", "export_kiri_bundle"),
     # Fused Kernels Dispatch
     "fused_kernels_enabled": ("kiri_runtime.kernels", "fused_kernels_enabled"),
@@ -70,7 +55,6 @@ _LAZY_TORCH_EXPORTS: Dict[str, Tuple[str, str]] = {
     "LengthRegulate": ("kiri_runtime.layers.ops", "LengthRegulate"),
     "KVCacheUpdate": ("kiri_runtime.layers.ops", "KVCacheUpdate"),
     # Quantized Layers
-    "QuantConfig": ("kiri_runtime.layers.quant", "QuantConfig"),
     "QuantSpec": ("kiri_runtime.layers.quant", "QuantSpec"),
     "QuantizedConv1d": ("kiri_runtime.layers.quant", "QuantizedConv1d"),
     "QuantizedEmbedding": ("kiri_runtime.layers.quant", "QuantizedEmbedding"),
@@ -79,8 +63,6 @@ _LAZY_TORCH_EXPORTS: Dict[str, Tuple[str, str]] = {
     "unpack_int4": ("kiri_runtime.layers.quant", "unpack_int4"),
     "weight_bytes": ("kiri_runtime.layers.quant", "weight_bytes"),
     # SeedVQ / E8 Layers
-    "E8VQLinear": ("kiri_runtime.layers.seed_vq", "E8VQLinear"),
-    "E8VQSpec": ("kiri_runtime.layers.seed_vq", "E8VQSpec"),
     "SEED_VQ_PRESETS": ("kiri_runtime.layers.seed_vq", "SEED_VQ_PRESETS"),
     "SeedVQConv1d": ("kiri_runtime.layers.seed_vq", "SeedVQConv1d"),
     "SeedVQLinear": ("kiri_runtime.layers.seed_vq", "SeedVQLinear"),
@@ -118,8 +100,7 @@ _LAZY_TORCH_EXPORTS: Dict[str, Tuple[str, str]] = {
 __all__ = [
     "__version__",
     "plan_static_arena",
-    "NativeSession",
-    "BundleSession",
+    "Session",
     *_LAZY_TORCH_EXPORTS.keys(),
 ]
 

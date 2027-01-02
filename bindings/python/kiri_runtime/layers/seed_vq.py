@@ -164,8 +164,6 @@ class SeedVQSpec:
         return float(self.bits_per_block) / float(self.block_dim)
 
 
-E8VQSpec = SeedVQSpec
-
 SEED_VQ_PRESETS: Dict[str, SeedVQSpec] = {
     "e8_1p0": SeedVQSpec(mode="e8_1p0", block_dim=8, bits_per_block=8),
     "e8_1p5": SeedVQSpec(mode="e8_1p5", block_dim=8, bits_per_block=12),
@@ -1283,9 +1281,6 @@ class SeedVQLinear(_SeedVQBase):
         )
 
 
-E8VQLinear = SeedVQLinear
-
-
 class SeedVQConv1d(_SeedVQBase):
     """Packed zero-codebook E8 / Seed-VQ inference drop-in replacement for `nn.Conv1d`."""
 
@@ -1545,10 +1540,8 @@ def clear_vq_caches(model: nn.Module) -> int:
 
 __all__ = [
     "SeedVQSpec",
-    "E8VQSpec",
     "SEED_VQ_PRESETS",
     "SeedVQLinear",
-    "E8VQLinear",
     "SeedVQConv1d",
     "hash32_safe",
     "generate_seed_atoms",
