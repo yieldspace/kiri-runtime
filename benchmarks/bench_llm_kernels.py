@@ -6,7 +6,7 @@ Zero PyTorch / safetensors dependency (requires only NumPy + stdlib + kiri_runti
 Suites:
   micro  — Isolated Qwen3-0.6B-shaped ops (W4/W8 GEMV & GEMM, Res+RMS, SwiGLU, GQA SDPA).
   llm    — Synthetic 4-layer Qwen3-geometry W4 decoder block (step_loop + generate).
-  model  — Real exported Graph IR v1/v2 model via --model-dir (e.g. Qwen3-0.6B bundle).
+  model  — Real exported Graph IR bundle via --model-dir (e.g. Qwen3-0.6B bundle).
 
 Examples:
   python3 benchmarks/bench_llm_kernels.py --device metal --suite all
@@ -100,6 +100,15 @@ def _make_w8_weights(
     return {f"{prefix}.q": q, f"{prefix}.s": s}
 
 
+def _single_function_ir(function: Dict[str, Any]) -> str:
+    """Wrap the measured function in a Graph IR bundle for Session.from_memory."""
+    name = function.get("name") or "main"
+    return json.dumps(
+        {"format": "kiri_graph_ir", "version": 2, "default_function": name, "functions": {name: function}},
+        separators=(",", ":"),
+    )
+
+
 def _time_session_run(
     sess: Session, inputs: Dict[str, np.ndarray], warmup: int, iters: int
 ) -> Tuple[float, float, float, Dict[str, np.ndarray]]:
@@ -180,8 +189,6 @@ def _build_linear_case(
     tot_bytes = w_bytes + (M * K + M * N) * elem_b
     flops = 2.0 * float(M) * float(N) * float(K)
     ir = {
-        "format": "kiri_graph_ir",
-        "version": 1,
         "name": f"{kind}_{M}x{N}x{K}",
         "inputs": [0],
         "outputs": [1],
@@ -200,7 +207,7 @@ def _build_linear_case(
         ],
     }
     x = rng.standard_normal((1, M, K)).astype(np_dt)
-    return json.dumps(ir), build_safetensors_bytes(w), {"x": x}, tot_bytes, flops, "y"
+    return _single_function_ir(ir), build_safetensors_bytes(w), {"x": x}, tot_bytes, flops, "y"
 
 
 def _build_res_rms_case(
@@ -211,8 +218,6 @@ def _build_res_rms_case(
     tot_bytes = (3 * M * D) * elem_b + D * 4
     flops = 5.0 * float(M) * float(D)
     ir = {
-        "format": "kiri_graph_ir",
-        "version": 1,
         "name": f"res_rms_{M}x{D}",
         "inputs": [0, 1],
         "outputs": [2, 3],
@@ -229,7 +234,7 @@ def _build_res_rms_case(
     }
     a = rng.standard_normal((1, M, D)).astype(np_dt)
     b = rng.standard_normal((1, M, D)).astype(np_dt)
-    return json.dumps(ir), build_safetensors_bytes(w), {"a": a, "b": b}, tot_bytes, flops, "norm"
+    return _single_function_ir(ir), build_safetensors_bytes(w), {"a": a, "b": b}, tot_bytes, flops, "norm"
 
 
 def _build_swiglu_case(
@@ -240,8 +245,6 @@ def _build_swiglu_case(
     tot_bytes = (3 * M * D) * elem_b
     flops = 5.0 * float(M) * float(D)
     ir = {
-        "format": "kiri_graph_ir",
-        "version": 1,
         "name": f"swiglu_{M}x{D}",
         "inputs": [0, 1],
         "outputs": [3],
@@ -258,7 +261,7 @@ def _build_swiglu_case(
     }
     g = rng.standard_normal((1, M, D)).astype(np_dt)
     u = rng.standard_normal((1, M, D)).astype(np_dt)
-    return json.dumps(ir), build_safetensors_bytes(w), {"g": g, "u": u}, tot_bytes, flops, "y"
+    return _single_function_ir(ir), build_safetensors_bytes(w), {"g": g, "u": u}, tot_bytes, flops, "y"
 
 
 def _run_gqa_sdpa_case(
@@ -277,10 +280,8 @@ def _run_gqa_sdpa_case(
     elem_b = 2 if ir_dt == "f16" else 4
     max_len = kv_len + warmup + iters + 8
     w_buf = build_safetensors_bytes({"dummy": np.zeros((1,), dtype=np.float32)})
-    ir = json.dumps(
+    ir = _single_function_ir(
         {
-            "format": "kiri_graph_ir",
-            "version": 1,
             "name": f"gqa_sdpa_kv{kv_len}",
             "inputs": [0, 1, 2],
             "outputs": [5],
@@ -560,8 +561,6 @@ def _build_synth_llm_4l(
     )
 
     ir = {
-        "format": "kiri_graph_ir",
-        "version": 1,
         "name": f"synth_qwen3_{n_layers}l_w4",
         "inputs": [t_tok, t_pos],
         "outputs": [logits],
@@ -569,7 +568,7 @@ def _build_synth_llm_4l(
         "ops": ops,
     }
     w_bytes = build_safetensors_bytes(weights)
-    return json.dumps(ir), w_bytes, len(w_bytes)
+    return _single_function_ir(ir), w_bytes, len(w_bytes)
 
 
 def _bench_llm_session(
@@ -706,11 +705,15 @@ def run_llm_suite(device: str, dtype: str, verify: bool) -> Dict[str, Any]:
 def run_model_suite(model_dir: str, device: str, verify: bool) -> Dict[str, Any]:
     mdir = Path(model_dir)
     raw = json.loads((mdir / "kiri_graph.json").read_text(encoding="utf-8"))
-    if "functions" in raw:
-        fn_doc = raw["functions"].get("decode_step") or next(iter(raw["functions"].values()))
-        g_bytes = json.dumps(fn_doc, separators=(",", ":")).encode("utf-8")
-    else:
-        g_bytes = (mdir / "kiri_graph.json").read_bytes()
+    functions = raw.get("functions")
+    if raw.get("version") != 2 or not functions:
+        raise ValueError("Expected a Graph IR v2 bundle with a non-empty functions map")
+    fn_doc = functions.get("decode_step") or functions[raw.get("default_function") or next(iter(functions))]
+    # Earlier v2 exporters repeated the legacy version tag inside each function.
+    # The bundle owns the version; benchmark only its decode function.
+    if fn_doc.get("version") == 1:
+        fn_doc.pop("version")
+    g_bytes = _single_function_ir(fn_doc).encode("utf-8")
     with open(mdir / "model.safetensors", "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:

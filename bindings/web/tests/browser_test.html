@@ -116,8 +116,6 @@
       };
 
       const graph = {
-        format: "kiri_graph_ir",
-        version: 1,
         name: "wasm_30op_pipeline",
         inputs: [{ id: 0, name: "ids", dtype: "i64", shape: [1, T] }],
         outputs: [{ id: 13, name: "probs", dtype: "f32", shape: [1, T, D / 2] }],
@@ -204,8 +202,6 @@
       };
 
       const graph = {
-        format: "kiri_graph_ir",
-        version: 1,
         name: "browser_transformer_block",
         max_dims: { B: 1, T: MAX_T },
         inputs: [{ id: 0, name: "x", dtype: "f32", shape: [1, MAX_T, D], sym_shape: ["B", "T", D] }],
@@ -472,8 +468,6 @@
               wav[i] = 0.6 * Math.sin(2 * Math.PI * 5 * i / L) + 0.3 * Math.cos(2 * Math.PI * 13 * i / L);
             }
             const gStft = {
-              format: "kiri_graph_ir",
-              version: 1,
               name: "browser_stft_istft",
               inputs: [{ id: 0, name: "wav", dtype: "f32", shape: [1, L] }],
               outputs: [{ id: 2, name: "recon", dtype: "f32", shape: [1, L] }],
@@ -504,8 +498,6 @@
             const T = 5, P = 2 * T - 1;
             const x = Float32Array.from({ length: T * P }, (_, i) => i + 1);
             const gRel = {
-              format: "kiri_graph_ir",
-              version: 1,
               name: "browser_rel_shift",
               inputs: [{ id: 0, name: "x", dtype: "f32", shape: [1, 1, T, P] }],
               outputs: [{ id: 1, name: "y", dtype: "f32", shape: [1, 1, T, T] }],
@@ -536,8 +528,6 @@
             const hid = Float32Array.from({ length: T_in * D_lr }, (_, i) => i + 1);
             const dur = BigInt64Array.from([2n, 0n, 3n, 1n]);
             const gLr = {
-              format: "kiri_graph_ir",
-              version: 1,
               name: "browser_length_regulate",
               inputs: [0, 1],
               outputs: [2],
@@ -570,8 +560,6 @@
           {
             const H_kv = 2, D_kv = 8, maxLen = 8;
             const gKv = {
-              format: "kiri_graph_ir",
-              version: 1,
               name: "browser_kv_cache_llm",
               inputs: [0, 1, 2],
               outputs: [5, 6],
@@ -702,8 +690,6 @@
           };
 
           const graph5 = {
-            format: "kiri_graph_ir",
-            version: 1,
             name: "webgpu_conformer_encoder_block",
             inputs: [{ id: 0, name: "x", dtype: "f32", shape: [1, T, D] }],
             outputs: [{ id: 16, name: "y", dtype: "f32", shape: [1, T, D] }],
@@ -834,8 +820,6 @@
           };
 
           const graph6 = {
-            format: "kiri_graph_ir",
-            version: 1,
             name: "webgpu_streaming_kv_llm",
             inputs: [0, 1],
             outputs: [17, 18],
@@ -968,8 +952,6 @@
           };
 
           const graph7 = {
-            format: "kiri_graph_ir",
-            version: 1,
             name: "webgpu_math_norm_vocoder_ops",
             inputs: [0, 1, 2, 3],
             outputs: [17, 18],
@@ -1079,8 +1061,6 @@
             default_function: "encoder",
             functions: {
               encoder: {
-                format: "kiri_graph_ir",
-                version: 1,
                 preferred_backend: "webgpu",
                 inputs: [0],
                 outputs: [1],
@@ -1093,8 +1073,6 @@
                 ],
               },
               prednet_step: {
-                format: "kiri_graph_ir",
-                version: 1,
                 preferred_backend: "cpu",
                 inputs: [0, 1],
                 outputs: [4, 3],
@@ -1112,8 +1090,6 @@
                 ],
               },
               joint_step: {
-                format: "kiri_graph_ir",
-                version: 1,
                 preferred_backend: "cpu",
                 inputs: [0, 1],
                 outputs: [4],
