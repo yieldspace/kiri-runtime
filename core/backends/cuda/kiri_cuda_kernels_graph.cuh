@@ -274,7 +274,7 @@ __device__ __forceinline__ void write_linear_out_d(
 // ============================================================================
 
 __global__ void kiri_cuda_copy_bytes(const uint8_t* src, uint8_t* dst, uint64_t n_bytes) {
-    uint64_t off4 = uint64_t(blockIdx.x * blockDim.x + threadIdx.x) * 4ul;
+    uint64_t off4 = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 4ul;
     if (off4 + 4ul <= n_bytes) {
         *reinterpret_cast<uint32_t*>(dst + off4) = *reinterpret_cast<const uint32_t*>(src + off4);
     } else {

@@ -1545,6 +1545,8 @@ private:
             case OpKind::Nop:
             case OpKind::Reshape:
                 return true;
+            case OpKind::Constant:
+                return op.w0 && op.w0->dtype == op.out_dtype;
             case OpKind::W4Linear:
             case OpKind::W8Linear:
                 return op.w0 && op.w1 && is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype) &&
@@ -2609,8 +2611,10 @@ private:
 
     int launch_op(KiriSession& sess, CompiledOp& op, const CudaOpBinding& b, bool use_dev_state) {
         switch (op.kind) {
+            case OpKind::Constant:
             case OpKind::Reshape: {
-                uint8_t* src = d_ptr(sess, op.in_tensor_idx[0]);
+                // Loop-fold scales and biases are already resident in the weight buffer.
+                const uint8_t* src = op.kind == OpKind::Constant ? b.w[0] : d_ptr(sess, op.in_tensor_idx[0]);
                 uint8_t* dst = d_ptr(sess, op.out_tensor_idx);
                 if (src == dst) return KIRI_OK;
                 uint64_t nb = static_cast<uint64_t>(op.out_numel) * dtype_nbytes(op.out_dtype);
