@@ -43,7 +43,7 @@ jobs:
           CIBW_TEST_COMMAND: >
             python -c "import kiri_runtime as kr; assert kr.Session.is_available(); print('OK', kr.__version__)"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: python-wheels-${{ matrix.os }}
           path: wheelhouse/*.whl
@@ -60,7 +60,7 @@ jobs:
       - run: |
           python -m pip install --upgrade pip build
           python -m build --sdist bindings/python --outdir dist-sdist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: python-sdist
           path: dist-sdist/*.tar.gz
@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           cargo package --workspace --no-verify
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rust-crates
           path: target/package/*.crate
@@ -93,7 +93,7 @@ jobs:
           npm ci --ignore-scripts
           npm run build:package
           npm pack ./dist/package --pack-destination ../../dist-npm
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: npm-tarball
           path: dist-npm/*.tgz
@@ -123,7 +123,7 @@ jobs:
           cmake --install build --prefix "dist-native/kiri-runtime-${{ matrix.label }}"
           tar -czf "dist-native/kiri-runtime-${{ github.ref_name }}-${{ matrix.label }}.tar.gz" \
             -C dist-native "kiri-runtime-${{ matrix.label }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: native-${{ matrix.label }}
           path: dist-native/*.tar.gz
