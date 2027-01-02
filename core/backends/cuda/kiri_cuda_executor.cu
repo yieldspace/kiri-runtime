@@ -2548,6 +2548,17 @@ private:
                 uint32_t rb = 256u, rg = (p.N + rb - 1u) / rb;
                 kiri_cuda_splitk_reduce<<<rg, rb, 0, stream_>>>(d_splitk_buf_, b.w[3], y0, y1, y2, res, p);
             }
+        } else if (p.M > 1u && p.M <= 8u && b.packed_w4 && can_pack_projection(op)) {
+            const unsigned warps = std::min(8u, (p.K + kW4WarpCols - 1) / kW4WarpCols);
+            const unsigned rows = warps == 1 ? 4 : 1;
+            auto dispatch = [&](auto dtype) {
+                kiri_cuda_w4_vector_gemv_mn<decltype(dtype)::value>
+                    <<<(p.N + rows - 1) / rows, dim3(32 * warps, rows), 0, stream_>>>(
+                        x, reinterpret_cast<const uint4*>(b.w[0]), b.w[1], b.w[3], y0, y1, y2, res, p);
+            };
+            if (p.x_dt == KIRI_DTYPE_F16) dispatch(std::integral_constant<int,1>{});
+            else if (p.x_dt == KIRI_DTYPE_BF16) dispatch(std::integral_constant<int,2>{});
+            else dispatch(std::integral_constant<int,0>{});
         } else if (p.M > 1 && p.group_size && (tf32_ ||
                    (mma_ && p.x_dt == KIRI_DTYPE_F16 && (p.K | p.group_size) % 4 == 0))) {
             constexpr unsigned tiles = 2;

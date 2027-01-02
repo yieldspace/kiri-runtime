@@ -341,6 +341,16 @@ def _fit_prompt(tokenizer, messages, thinking, max_tokens, max_seq_len):
         recent = recent[2:]
 
 
+_KV_DTYPE_LABELS = {0: "f32", 1: "f16", 2: "bf16", 3: "int8", 7: "int4", 8: "paged"}
+
+
+def _kv_dtype_label(kv_stats: Dict[str, object], fallback: str = "auto") -> str:
+    raw = kv_stats.get("kv_cache_dtype")
+    if isinstance(raw, int):
+        return _KV_DTYPE_LABELS.get(raw, fallback)
+    return str(kv_stats.get("dtype") or fallback)
+
+
 def run_turn(
     sess: Session,
     tokenizer,
@@ -391,12 +401,19 @@ def run_turn(
     print(decoder.decode(b"", final=True), flush=True)
 
     stats = sess.arena_stats()
+    kv_stats = sess.kv_cache_stats()
     elapsed_s = max(time.perf_counter() - t0, 1e-6)
     avg_tps = last_tps if last_tps > 0 else len(emitted_ids) / elapsed_s
     ttft_str = f"{first_tok_ms:.0f} ms" if first_tok_ms is not None else "—"
+    kv_info = ""
+    if kv_stats.get("capacity_bytes", 0) > 0:
+        kv_dt = _kv_dtype_label(kv_stats)
+        kv_info = (
+            f" | kv={kv_stats['live_bytes'] / 1e6:.1f}/{kv_stats['capacity_bytes'] / 1e6:.1f} MB ({kv_dt})"
+        )
     print(
         f"[stats] {len(emitted_ids)} tok | {avg_tps:.1f} tok/s | TTFT {ttft_str} | "
-        f"arena={stats['total_arena_bytes'] / 1e6:.2f} MB | run_allocs={stats['total_run_alloc_count']}",
+        f"arena={stats['total_arena_bytes'] / 1e6:.2f} MB{kv_info} | run_allocs={stats['total_run_alloc_count']}",
         file=sys.stderr,
     )
     return tokenizer.decode(emitted_ids, skip_special_tokens=True).strip()
@@ -410,24 +427,61 @@ def main() -> int:
     ap.add_argument("--prompt", default="Which is larger: 9.11 or 9.9? Explain concisely.", help="Single-turn prompt")
     ap.add_argument("--interactive", action="store_true", help="Start an interactive multi-turn chat loop")
     ap.add_argument("--no-think", action="store_true", help="Disable Qwen3 <think> reasoning trace for instant replies")
-    ap.add_argument("-n", "--max-tokens", type=int, default=128, help="Max new tokens per turn")
+    ap.add_argument("-n", "--max-tokens", type=int, default=512, help="Max new tokens per turn (supports up to ~3000+ with 4K context)")
+    ap.add_argument("--max-context", type=int, default=4096, help="Total KV context length in tokens (default: 4096)")
+    ap.add_argument("--prefill-chunk", type=int, default=64, help="Max prompt chunk size to bound static arena memory (default: 64)")
+    ap.add_argument(
+        "--kv-cache",
+        choices=("int8", "int4", "paged", "auto"),
+        default="int8",
+        help="KV cache quantization/paging mode: int8 (default, ~4x smaller paged KV), int4 (~6.4x smaller), paged (FP32 paged), or auto (dense GPU/CPU KV)",
+    )
+    ap.add_argument(
+        "--device",
+        choices=("auto", "cpu", "metal", "cuda"),
+        default="auto",
+        help="Execution device (note: quantized int8/int4 paged KV runs on CPU; use --kv-cache auto for Metal/CUDA)",
+    )
     ap.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (0.0 = greedy)")
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=40)
     args = ap.parse_args()
     if args.max_tokens <= 0:
         ap.error("--max-tokens must be positive")
+    if args.max_context <= 0:
+        ap.error("--max-context must be positive")
+    if args.prefill_chunk <= 0:
+        ap.error("--prefill-chunk must be positive")
+
+    kv_dtype = None if args.kv_cache == "auto" else args.kv_cache
+    eff_device = args.device
+    if kv_dtype is not None and eff_device in ("metal", "cuda"):
+        print(
+            f"[kiri-runtime] Note: quantized/paged KV ({kv_dtype}) runs on CPU; "
+            f"pass --kv-cache auto to use {eff_device}. Falling back to cpu.",
+            file=sys.stderr,
+        )
+        eff_device = "cpu"
 
     bundle_dir = ensure_bundle(args.model_dir, args.repo, args.revision)
     tokenizer = _load_tokenizer(bundle_dir / "tokenizer.json")
 
     t_load = time.perf_counter()
-    with Session.load(bundle_dir / "kiri_graph.json") as sess:
+    with Session.load(
+        bundle_dir / "kiri_graph.json",
+        device=eff_device,
+        kv_cache_dtype=kv_dtype,
+        max_context_length=args.max_context,
+        prefill_chunk_size=args.prefill_chunk,
+    ) as sess:
         load_ms = (time.perf_counter() - t_load) * 1000.0
         st = sess.arena_stats()
+        kv_st = sess.kv_cache_stats()
+        kv_desc = f"{_kv_dtype_label(kv_st, args.kv_cache)} ({kv_st.get('capacity_bytes', 0) / 1e6:.1f} MB max)"
         print(
-            f"[kiri-runtime] Loaded {bundle_dir.name} in {load_ms:.0f} ms "
-            f"(arena={st['total_arena_bytes'] / 1e6:.2f} MB, run_allocs={st['total_run_alloc_count']})",
+            f"[kiri-runtime] Loaded {bundle_dir.name} on {sess.backend} in {load_ms:.0f} ms "
+            f"(ctx={args.max_context}, kv={kv_desc}, arena={st['total_arena_bytes'] / 1e6:.2f} MB, "
+            f"run_allocs={st['total_run_alloc_count']})",
             file=sys.stderr,
         )
 

@@ -434,6 +434,19 @@ export class KiriWasmRuntime {
   }
 
   /**
+   * Truncate all KV cache slots to `newLen` in O(layers) time with zero allocations.
+   * @param {number} sessPtr
+   * @param {number | bigint} newLen
+   * @returns {number} KIRI status code (0 on success).
+   */
+  sessionKvTruncate(sessPtr, newLen) {
+    if (typeof this.exports.kiri_session_kv_truncate !== "function") {
+      throw new Error("Loaded WASM module does not export kiri_session_kv_truncate");
+    }
+    return this.exports.kiri_session_kv_truncate(sessPtr >>> 0, BigInt(newLen)) | 0;
+  }
+
+  /**
    * Low-level wrapper for `kiri_session_get_output` (I64) (zero-copy i64 output pointer & shape).
    * @param {number} sessPtr
    * @param {number} namePtr

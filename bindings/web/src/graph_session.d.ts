@@ -145,6 +145,35 @@ export interface KiriWebGenerateOptions {
   reset?: boolean;
 }
 
+export interface KiriWebSpeculativeOptions {
+  draftSession?: KiriWebSession | null;
+  maxNewTokens?: number;
+  draftTokens?: number;
+  ngramMax?: number;
+  stopIds?: readonly number[];
+  tokenInput?: string;
+  posInput?: string | null;
+  logitsOutput?: string;
+  shortlistIds?: Int32Array | readonly number[] | null;
+  reset?: boolean;
+}
+
+export interface KiriSpeculativeStats {
+  generated_tokens: number;
+  verify_calls: number;
+  draft_calls: number;
+  ngram_hits: number;
+  total_proposed: number;
+  total_accepted: number;
+  acceptance_rate: number;
+  tokens_per_verify: number;
+}
+
+export interface KiriSpeculativeResult {
+  tokens: number[];
+  stats: KiriSpeculativeStats;
+}
+
 export interface KiriWebRunOptions {
   /** Read back only these named outputs. Defaults to all outputs. */
   outputs?: readonly string[] | null;
@@ -175,7 +204,9 @@ export declare class KiriWebSession {
   ): void;
   run(options?: KiriWebRunOptions): void | Promise<void>;
   resetState(): void;
+  kvTruncate(newLen: number): void;
   generate(promptIds: readonly number[], options?: KiriWebGenerateOptions): Promise<number[]>;
+  generateSpeculative(promptIds: readonly number[], options?: KiriWebSpeculativeOptions): Promise<KiriSpeculativeResult>;
   getOutput(name: string): Float32Array;
   getOutputI64(name: string): BigInt64Array;
   getOutputRaw(name: string): KiriTypedArray;

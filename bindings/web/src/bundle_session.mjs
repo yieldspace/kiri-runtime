@@ -5,7 +5,7 @@
  * `BigInt64Array`, `TextDecoder`, `JSON`). Zero Node.js or Deno dependencies.
  */
 
-import { KiriWebSession } from "./graph_session.mjs";
+import { KiriWebSession, parseSafetensors } from "./graph_session.mjs";
 import { RAW_ARRAYS, floatValues, normalizeDtypeStr, numelOf, sampleScores } from "./graph_common.mjs";
 
 const deviceState = Symbol("deviceState");
@@ -140,14 +140,27 @@ function _normalizeBundleDoc(doc) {
     throw new Error("Graph IR document must be a JSON object");
   }
   const multi = Number(doc.version) === 2 || (doc.functions && typeof doc.functions === "object");
-  const functions = multi ? doc.functions || {} : { main: doc };
-  const names = Object.keys(functions);
+  const rawFunctions = multi ? doc.functions || {} : { main: doc };
+  const names = Object.keys(rawFunctions);
   if (!names.length) {
     throw new Error("Graph IR v2 bundle must contain a non-empty 'functions' object");
   }
   const defaultFn = multi ? String(doc.default_function || names[0]) : "main";
-  if (!_hasOwn(functions, defaultFn)) {
+  if (!_hasOwn(rawFunctions, defaultFn)) {
     throw new Error(`default_function '${defaultFn}' not found in functions [${names.join(", ")}]`);
+  }
+  // Function subgraphs inherit the canonical Graph IR v2 envelope so WASM
+  // `parse_graph_ir` never rejects stale per-function version stamps.
+  const functions = Object.create(null);
+  for (const name of names) {
+    const spec = rawFunctions[name];
+    if (spec && typeof spec === "object" && "version" in spec && Number(spec.version) !== 2) {
+      const normalized = { ...spec };
+      delete normalized.version;
+      functions[name] = normalized;
+    } else {
+      functions[name] = spec;
+    }
   }
   return {
     functions,
@@ -364,10 +377,11 @@ export class KiriBundleSession {
    * @param {Map<string, KiriWebSession>} sessions Loaded per-function sessions.
    * @param {Map<string, object>} ioSpecs Per-function input/output metadata.
    */
-  constructor(bundleDoc, sessions, ioSpecs) {
+  constructor(bundleDoc, sessions, ioSpecs, shortlistIds = null) {
     this._doc = bundleDoc;
     this._sessions = sessions;
     this._ioSpecs = ioSpecs;
+    this._shortlistIds = shortlistIds;
     this._destroyed = false;
     this._streamingStates = null;
     this._decodeState = new Map();
@@ -434,8 +448,37 @@ export class KiriBundleSession {
       throw err;
     }
 
+    // Extract optional draft shortlist_ids I32 table before host weights are released.
+    let shortlistIds = null;
+    const slKey = bundleDoc.pipeline?.speculative?.shortlist_ids_weight;
+    if (typeof slKey === "string" && slKey.length > 0) {
+      let entry = resources.get("webgpu")?.safetensors?.tensors?.get(slKey) ?? null;
+      if (!entry && (weightsBuf instanceof ArrayBuffer || ArrayBuffer.isView(weightsBuf))) {
+        try {
+          const parsed = parseSafetensors(weightsBuf);
+          entry = parsed.tensors.get(slKey) ?? null;
+        } catch (_) {
+          // ignore if streaming-only buffer
+        }
+      }
+      if (!entry && resources.get("wasm")?.weightsPtr && resources.get("wasm")?.weightBytes) {
+        try {
+          const wShared = resources.get("wasm");
+          const view = new Uint8Array(wShared.runtime.memory.buffer, wShared.weightsPtr, wShared.weightBytes);
+          const parsed = parseSafetensors(view);
+          entry = parsed.tensors.get(slKey) ?? null;
+        } catch (_) {
+          // ignore
+        }
+      }
+      if (entry && entry.bytes && entry.bytes.byteLength >= 4) {
+        const copy = entry.bytes.slice();
+        shortlistIds = new Int32Array(copy.buffer, copy.byteOffset, Math.floor(copy.byteLength / 4));
+      }
+    }
+
     KiriWebSession._releaseHostWeights(resources);
-    return new KiriBundleSession(bundleDoc, sessions, ioSpecs);
+    return new KiriBundleSession(bundleDoc, sessions, ioSpecs, shortlistIds);
   }
 
   // --------------------------------------------------------------------------
@@ -560,6 +603,28 @@ export class KiriBundleSession {
   resetState() {
     this._ensureIdle();
     this._resetState();
+  }
+
+  /**
+   * Truncate KV cache slots to `newLen` in O(layers) time with zero allocations.
+   * If `fnName` is omitted, truncates all functions in the bundle.
+   * @param {number} newLen
+   * @param {string | null} [fnName=null]
+   */
+  kvTruncate(newLen, fnName = null) {
+    this._ensureIdle();
+    if (fnName != null) {
+      this.getSession(fnName).kvTruncate(newLen);
+    } else {
+      for (const sess of this._sessions.values()) {
+        sess.kvTruncate(newLen);
+      }
+    }
+    if (Number(newLen) === 0) {
+      this._streamingStates = null;
+      this._decodeState.clear();
+      this._streamingTdtState = null;
+    }
   }
 
   _resetState() {
@@ -1156,6 +1221,66 @@ export class KiriBundleSession {
       },
     );
     return res.tokens;
+  }
+
+  /**
+   * Lossless speculative decoding (Prompt/N-gram Lookup + Self-Speculative Draft + Batched Verify).
+   * Guaranteed bit-identical greedy output to `generate(..., { temperature: 0 })` across WASM and WebGPU.
+   * Automatically resolves `pipeline.speculative` (`verify_function`, `draft_function`, `shortlist_ids_weight`).
+   */
+  async generateSpeculative(promptIds, options = {}) {
+    return this._withPipeline(this._generateSpeculative, promptIds, options);
+  }
+
+  async _generateSpeculative(promptIds, options = {}) {
+    const pipe = this._doc.pipeline || {};
+    const specMeta = pipe.speculative && typeof pipe.speculative === "object" ? pipe.speculative : {};
+    const verifyFn = String(
+      options.verifyFn ?? options.verify_fn ?? specMeta.verify_function ?? pipe.step_function ?? this.defaultFunction,
+    );
+    const useDraft = options.useDraft ?? options.use_draft ?? true;
+    const rawDraftFn = useDraft ? (options.draftFn ?? options.draft_fn ?? specMeta.draft_function ?? null) : null;
+    const draftFn = rawDraftFn && this._sessions.has(String(rawDraftFn)) ? String(rawDraftFn) : null;
+
+    const verifySess = this.getSession(verifyFn);
+    const draftSess = draftFn ? this.getSession(draftFn) : null;
+
+    const tokenInput = String(options.tokenInput ?? options.token_input ?? pipe.token_input ?? "input_ids");
+    const posInput = options.posInput !== undefined
+      ? options.posInput
+      : (options.pos_input !== undefined ? options.pos_input : (pipe.pos_input ?? "pos_offset"));
+    const logitsOutput = String(options.logitsOutput ?? options.logits_output ?? pipe.logits_output ?? "logits");
+    const maxNewTokens = Number(options.maxNewTokens ?? options.max_new_tokens ?? 64);
+    const draftTokens = Number(options.draftTokens ?? options.draft_tokens ?? 4);
+    const ngramMax = Number(options.ngramMax ?? options.ngram_max ?? 4);
+    const doReset = options.reset !== false;
+
+    const stopIds = [];
+    const rawStops = options.stopIds ?? options.stop_ids ?? null;
+    if (rawStops != null) {
+      for (const s of rawStops) stopIds.push(Number(s));
+    } else if (pipe.eos_id !== undefined && pipe.eos_id !== null) {
+      stopIds.push(Number(pipe.eos_id));
+    }
+
+    const shortlistIds = options.shortlistIds ?? options.shortlist_ids ?? this._shortlistIds ?? null;
+
+    if (doReset) {
+      this._decodeState.clear();
+    }
+
+    return await verifySess.generateSpeculative(promptIds, {
+      draftSession: draftSess,
+      maxNewTokens,
+      draftTokens,
+      ngramMax,
+      stopIds,
+      tokenInput,
+      posInput,
+      logitsOutput,
+      shortlistIds,
+      reset: doReset,
+    });
   }
 
   async runPipeline(inputs, options = {}) {

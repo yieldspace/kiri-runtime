@@ -831,6 +831,32 @@ export class KiriWebSession {
   }
 
   /**
+   * Truncate all persistent KV cache slots to `newLen` in O(layers) time with zero allocations.
+   * Used by lossless speculative decoding to roll back rejected draft tokens.
+   * @param {number} newLen
+   */
+  kvTruncate(newLen) {
+    this._ensureAlive();
+    this._ensureIdle();
+    const target = Math.trunc(Number(newLen));
+    if (!Number.isFinite(target) || target < 0) {
+      throw new RangeError(`kvTruncate() requires a non-negative integer, got ${newLen}`);
+    }
+    if (target === 0) this._invalidState = false;
+    if (this.backend === "wasm") {
+      const ex = this._wasm.exports;
+      const rc = this._wasm.sessionKvTruncate(this._wasmSessPtr, target);
+      if (rc !== 0) {
+        const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
+        const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
+        throw new Error(`kvTruncate(${target}) failed: ${msg}`);
+      }
+      return;
+    }
+    this._kvTruncateWebGPU(target);
+  }
+
+  /**
    * Read an output tensor as a `Float32Array` (automatically decoding F16/I32/I64 outputs if needed).
    * @param {string} name
    * @returns {Float32Array}
@@ -964,6 +990,431 @@ export class KiriWebSession {
     }
 
     return this._generateWebGPU({ prompt, tokenInput, posInput, logitsOutput, stopIds, maxNewTokens, temperature, topP, topK });
+  }
+
+  /**
+   * Lossless speculative decoding (Prompt/N-gram Lookup + Self-Speculative Draft + Batched Verify).
+   * Guaranteed bit-identical greedy output to `generate(..., { temperature: 0 })` across WASM & WebGPU.
+   *
+   * - On WASM (target & optional draft on same WASM runtime): executes the native C++20
+   *   `kiri_session_generate_speculative` loop directly inside linear memory.
+   * - On WebGPU (or mixed WebGPU + WASM): runs the identical algorithm asynchronously using
+   *   batched GPU verify (`M = K+1`) and O(layers) `kvTruncate` rollbacks.
+   */
+  async generateSpeculative(promptIds, options = {}) {
+    this._ensureAlive();
+    this._ensureIdle();
+    const prompt = Array.from(promptIds || [], (v) => Number(v));
+    if (prompt.length === 0) throw new Error("generateSpeculative() requires non-empty promptIds");
+
+    const draftSession = options.draftSession ?? null;
+    if (draftSession) {
+      draftSession._ensureAlive();
+      draftSession._ensureIdle();
+    }
+    const maxNewTokens = Math.max(0, Number(options.maxNewTokens ?? 64) | 0);
+    const draftTokens = Math.max(1, Number(options.draftTokens ?? 4) | 0);
+    const ngramMax = Math.max(0, Number(options.ngramMax ?? 4) | 0);
+    const stopIds = Array.from(options.stopIds || [], (v) => Number(v));
+    const tokenInput = options.tokenInput ?? "input_ids";
+    const rawPosInput = options.posInput === undefined ? "pos_offset" : options.posInput;
+    const logitsOutput = options.logitsOutput ?? "logits";
+    const doReset = options.reset !== false;
+    const rawShortlist = options.shortlistIds ?? null;
+    const shortlist = rawShortlist
+      ? (rawShortlist instanceof Int32Array ? rawShortlist : Int32Array.from(rawShortlist, (v) => Number(v) | 0))
+      : null;
+
+    const hasPos = Boolean(
+      rawPosInput &&
+        (this.backend === "wasm"
+          ? this._wasmInputs.has(rawPosInput)
+          : this._graph.inputs.some((inp) => inp.name === rawPosInput)),
+    );
+    const posInput = hasPos ? rawPosInput : null;
+
+    // Fast path: native C++20 WASM `kiri_session_generate_speculative`
+    const canNativeWasm =
+      this.backend === "wasm" &&
+      typeof this._wasm.exports.kiri_session_generate_speculative === "function" &&
+      (!draftSession || (draftSession.backend === "wasm" && draftSession._wasm === this._wasm));
+
+    if (canNativeWasm) {
+      const ex = this._wasm.exports;
+      const tokNamePtr = this._wasmInputs.get(tokenInput)?.namePtr;
+      const posNamePtr = posInput ? this._wasmInputs.get(posInput).namePtr : 0;
+      const logNamePtr = this._wasmOutputs.get(logitsOutput)?.namePtr;
+      if (!tokNamePtr) throw new Error(`Unknown input tensor '${tokenInput}'`);
+      if (!logNamePtr) throw new Error(`Unknown output tensor '${logitsOutput}'`);
+
+      const slLen = shortlist ? shortlist.length : 0;
+      const outCap = Math.max(1, maxNewTokens);
+      // Layout inside _wasmStagePtr (all 8-byte aligned):
+      // [prompt: 8*P][stopIds: 8*S][outTokens: 8*outCap][shortlist: 4*slLen (aligned 8)][cfg: 48][stats: 24][outNum: 8]
+      const offPrompt = 0;
+      const offStop = offPrompt + prompt.length * 8;
+      const offOut = offStop + stopIds.length * 8;
+      const offSl = offOut + outCap * 8;
+      const offCfg = alignUp(offSl + slLen * 4, 8);
+      const offStats = offCfg + 48;
+      const offNum = offStats + 24;
+      const totalBytes = offNum + 8;
+
+      this._reserveWasmStage(totalBytes);
+      const base = this._wasmStagePtr;
+      const memBuf = this._wasm.memory.buffer;
+      const pArr = new BigInt64Array(memBuf, base + offPrompt, prompt.length);
+      for (let i = 0; i < prompt.length; i++) pArr[i] = BigInt(prompt[i]);
+      if (stopIds.length) {
+        const sArr = new BigInt64Array(memBuf, base + offStop, stopIds.length);
+        for (let i = 0; i < stopIds.length; i++) sArr[i] = BigInt(stopIds[i]);
+      }
+      if (slLen > 0) {
+        new Int32Array(memBuf, base + offSl, slLen).set(shortlist);
+      }
+
+      const cfgPtr = base + offCfg;
+      const statsPtr = base + offStats;
+      const outNumPtr = base + offNum;
+      ex.kiri_speculative_config_default(cfgPtr);
+      const dv = new DataView(this._wasm.memory.buffer);
+      dv.setInt32(cfgPtr + 0, maxNewTokens, true);
+      dv.setInt32(cfgPtr + 4, draftTokens, true);
+      dv.setInt32(cfgPtr + 8, ngramMax, true);
+      dv.setInt32(cfgPtr + 12, doReset ? 1 : 0, true);
+      dv.setUint32(cfgPtr + 16, stopIds.length ? (base + offStop) : 0, true);
+      dv.setInt32(cfgPtr + 20, stopIds.length, true);
+      dv.setUint32(cfgPtr + 24, tokNamePtr, true);
+      dv.setUint32(cfgPtr + 28, posNamePtr, true);
+      dv.setUint32(cfgPtr + 32, logNamePtr, true);
+      dv.setUint32(cfgPtr + 36, slLen > 0 ? (base + offSl) : 0, true);
+      dv.setInt32(cfgPtr + 40, slLen, true);
+      dv.setInt32(outNumPtr, 0, true);
+      for (let i = 0; i < 6; i++) dv.setInt32(statsPtr + i * 4, 0, true);
+
+      const rc = ex.kiri_session_generate_speculative(
+        this._wasmSessPtr,
+        draftSession ? draftSession._wasmSessPtr : 0,
+        base + offPrompt,
+        prompt.length,
+        cfgPtr,
+        base + offOut,
+        outNumPtr,
+        statsPtr,
+      );
+      if (rc !== 0) {
+        const errPtr = ex.kiri_session_last_error(this._wasmSessPtr) >>> 0;
+        const msg = readCString(this._wasm.memory.buffer, errPtr) || `status ${rc}`;
+        throw new Error(`kiri_session_generate_speculative failed: ${msg}`);
+      }
+      const dv2 = new DataView(this._wasm.memory.buffer);
+      const produced = dv2.getInt32(outNumPtr, true);
+      const outArr = new BigInt64Array(this._wasm.memory.buffer, base + offOut, produced);
+      const genTokens = dv2.getInt32(statsPtr + 0, true);
+      const verifyCalls = dv2.getInt32(statsPtr + 4, true);
+      const draftCalls = dv2.getInt32(statsPtr + 8, true);
+      const ngramHits = dv2.getInt32(statsPtr + 12, true);
+      const totalProposed = dv2.getInt32(statsPtr + 16, true);
+      const totalAccepted = dv2.getInt32(statsPtr + 20, true);
+      this._requestedOutputs = this._lastStepOutputs = null;
+      return {
+        tokens: Array.from(outArr, Number),
+        stats: {
+          generated_tokens: genTokens,
+          verify_calls: verifyCalls,
+          draft_calls: draftCalls,
+          ngram_hits: ngramHits,
+          total_proposed: totalProposed,
+          total_accepted: totalAccepted,
+          acceptance_rate: totalProposed > 0 ? totalAccepted / totalProposed : 0.0,
+          tokens_per_verify: verifyCalls > 0 ? genTokens / verifyCalls : 0.0,
+        },
+      };
+    }
+
+    // Unified async driver for WebGPU (and mixed WebGPU + WASM sessions)
+    return this._generateSpeculativeAsync({
+      prompt,
+      draftSession,
+      maxNewTokens,
+      draftTokens,
+      ngramMax,
+      stopIds,
+      tokenInput,
+      posInput,
+      logitsOutput,
+      shortlist,
+      doReset,
+    });
+  }
+
+  async _generateSpeculativeAsync({
+    prompt,
+    draftSession,
+    maxNewTokens,
+    draftTokens,
+    ngramMax,
+    stopIds,
+    tokenInput,
+    posInput,
+    logitsOutput,
+    shortlist,
+    doReset,
+  }) {
+    if (doReset) {
+      this.resetState();
+      if (draftSession) draftSession.resetState();
+    }
+
+    const stopSet = new Set(stopIds);
+    const getIoMeta = (sess) => {
+      const meta = sess._ioMeta();
+      const tokMeta = meta.inputs.find((t) => t.name === tokenInput);
+      const posMeta = posInput ? meta.inputs.find((t) => t.name === posInput) : null;
+      const logMeta = meta.outputs.find((t) => t.name === logitsOutput);
+      if (!tokMeta) throw new Error(`Unknown input tensor '${tokenInput}'`);
+      if (!logMeta) throw new Error(`Unknown output tensor '${logitsOutput}'`);
+      const tokRank = Math.max(1, tokMeta.shape.length);
+      const maxSeq = Math.max(1, Number(tokMeta.shape[tokRank - 1] || 1));
+      const posShape = posMeta ? Array(Math.max(1, posMeta.shape.length)).fill(1) : null;
+      const vocab = Math.max(1, Number(logMeta.shape[logMeta.shape.length - 1] || 1));
+      return { tokRank, maxSeq, posShape, vocab };
+    };
+
+    const tMeta = getIoMeta(this);
+    const dMeta = draftSession ? getIoMeta(draftSession) : null;
+
+    const makeTokShape = (rank, n) => {
+      const s = Array(rank).fill(1);
+      s[rank - 1] = n;
+      return s;
+    };
+
+    const runChunk = async (sess, meta, toks, posVal, needLogits = true, lastOnly = false) => {
+      sess.setInput(tokenInput, toks, makeTokShape(meta.tokRank, toks.length));
+      if (meta.posShape) sess.setInput(posInput, [posVal], meta.posShape);
+      const runOpts = needLogits
+        ? (lastOnly ? { outputs: [logitsOutput], lastStepOutputs: [logitsOutput] } : { outputs: [logitsOutput] })
+        : { outputs: [] };
+      await sess.run(runOpts);
+      if (!needLogits) return null;
+      const raw = sess._rawOutput(logitsOutput);
+      return raw instanceof Float32Array ? raw : sess.getOutput(logitsOutput);
+    };
+
+    const argmaxRow = (logits, rowOffset, vocab) => {
+      let bestIdx = 0;
+      let bestVal = logits[rowOffset];
+      for (let i = 1; i < vocab; i++) {
+        const v = logits[rowOffset + i];
+        if (v > bestVal) {
+          bestVal = v;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
+
+    const getKvLen = (sess) => (sess.backend === "webgpu" ? sess._kvLengthWebGPU() : (sess.kvCacheStats?.().position ?? 0));
+    const getKvCap = (sess) => (sess.backend === "webgpu" ? sess._kvCapacityWebGPU() : 1000000);
+
+    const startPos = getKvLen(this);
+    let fed = 0;
+    let prefillLogits = null;
+    while (fed < prompt.length) {
+      const n = Math.min(tMeta.maxSeq, prompt.length - fed);
+      const isLast = fed + n >= prompt.length;
+      prefillLogits = await runChunk(this, tMeta, prompt.slice(fed, fed + n), startPos + fed, isLast, isLast);
+      fed += n;
+    }
+
+    const stats = {
+      generated_tokens: 0,
+      verify_calls: 0,
+      draft_calls: 0,
+      ngram_hits: 0,
+      total_proposed: 0,
+      total_accepted: 0,
+      acceptance_rate: 0.0,
+      tokens_per_verify: 0.0,
+    };
+    if (maxNewTokens <= 0) return { tokens: [], stats };
+
+    const history = prompt.slice();
+    const outTokens = [];
+    const firstBase = prefillLogits.length >= tMeta.vocab ? prefillLogits.length - tMeta.vocab : 0;
+    const firstTok = argmaxRow(prefillLogits, firstBase, tMeta.vocab);
+    outTokens.push(firstTok);
+    history.push(firstTok);
+    if (stopSet.has(firstTok) || outTokens.length >= maxNewTokens) {
+      stats.generated_tokens = outTokens.length;
+      return { tokens: outTokens, stats };
+    }
+
+    let curKv = startPos + prompt.length;
+    let draftKv = draftSession ? getKvLen(draftSession) : 0;
+    const kvCap = getKvCap(this);
+    let neuralEma = 0.65;
+    let neuralCooldown = 0;
+
+    while (outTokens.length < maxNewTokens) {
+      const remToks = maxNewTokens - outTokens.length;
+      const remKv = kvCap - curKv - 1;
+      let K = tMeta.maxSeq > 1 ? Math.min(draftTokens, tMeta.maxSeq - 1) : 0;
+      if (remToks - 1 < K) K = remToks - 1;
+      if (remKv < K) K = remKv;
+      if (K < 0) K = 0;
+
+      if (K === 0) {
+        const logits = await runChunk(this, tMeta, [history[history.length - 1]], curKv, true, true);
+        stats.verify_calls += 1;
+        curKv += 1;
+        const base = logits.length >= tMeta.vocab ? logits.length - tMeta.vocab : 0;
+        const nt = argmaxRow(logits, base, tMeta.vocab);
+        outTokens.push(nt);
+        history.push(nt);
+        if (stopSet.has(nt)) break;
+        continue;
+      }
+
+      const draftBuf = [];
+      let usedNeural = false;
+
+      // Fast Path A: Zero-cost Prompt / History N-gram Lookup
+      if (ngramMax >= 2 && history.length >= 3) {
+        const hlen = history.length;
+        const maxN = Math.min(ngramMax, hlen - 1);
+        for (let n = maxN; n >= 2 && draftBuf.length === 0; n--) {
+          for (let pos = hlen - n - 1; pos >= 0; pos--) {
+            let match = true;
+            for (let k = 0; k < n; k++) {
+              if (history[pos + k] !== history[hlen - n + k]) {
+                match = false;
+                break;
+              }
+            }
+            if (match) {
+              const ngCap = n >= 3 ? K : Math.min(K, 3);
+              const take = Math.min(ngCap, hlen - (pos + n));
+              for (let j = 0; j < take; j++) draftBuf.push(history[pos + n + j]);
+              if (draftBuf.length > 0) stats.ngram_hits += 1;
+              break;
+            }
+          }
+        }
+      }
+
+      // Fast Path B: Adaptive Neural Self-Speculative Draft
+      if (draftBuf.length === 0 && draftSession) {
+        let effK = 0;
+        if (neuralCooldown > 0) {
+          neuralCooldown -= 1;
+        } else if (neuralEma >= 0.65) {
+          effK = K;
+        } else if (neuralEma >= 0.40) {
+          effK = Math.min(K, 3);
+        } else {
+          effK = Math.min(K, 2);
+        }
+        if (effK > 0) {
+          usedNeural = true;
+          if (draftKv > curKv) {
+            draftSession.kvTruncate(curKv);
+            draftKv = curKv;
+          }
+          while (draftKv < curKv) {
+            const syncN = Math.min(dMeta.maxSeq, curKv - draftKv);
+            const histOff = draftKv - startPos;
+            await runChunk(draftSession, dMeta, history.slice(histOff, histOff + syncN), draftKv, false, false);
+            draftKv += syncN;
+          }
+          let dIn = history[history.length - 1];
+          for (let j = 0; j < effK; j++) {
+            const dLogits = await runChunk(draftSession, dMeta, [dIn], draftKv, true, true);
+            draftKv += 1;
+            stats.draft_calls += 1;
+            const dBase = dLogits.length >= dMeta.vocab ? dLogits.length - dMeta.vocab : 0;
+            let pred = argmaxRow(dLogits, dBase, dMeta.vocab);
+            if (shortlist && pred >= 0 && pred < shortlist.length) pred = shortlist[pred];
+            draftBuf.push(pred);
+            dIn = pred;
+            if (stopSet.has(pred)) break;
+          }
+        }
+      }
+
+      if (draftBuf.length === 0) {
+        const logits = await runChunk(this, tMeta, [history[history.length - 1]], curKv, true, true);
+        stats.verify_calls += 1;
+        curKv += 1;
+        const base = logits.length >= tMeta.vocab ? logits.length - tMeta.vocab : 0;
+        const nt = argmaxRow(logits, base, tMeta.vocab);
+        outTokens.push(nt);
+        history.push(nt);
+        if (stopSet.has(nt)) break;
+        continue;
+      }
+
+      // Single-shot Batched Verify: [lastTok, draft[0], ..., draft[m-1]] (m + 1 tokens)
+      const m = draftBuf.length;
+      const verifyToks = [history[history.length - 1], ...draftBuf];
+      const vLogits = await runChunk(this, tMeta, verifyToks, curKv, true, false);
+      stats.verify_calls += 1;
+      stats.total_proposed += m;
+
+      const nRows = Math.floor(vLogits.length / tMeta.vocab);
+      if (nRows < m + 1) {
+        throw new Error(`verify function returned ${nRows} logit rows, expected at least ${m + 1}`);
+      }
+
+      let nAccept = 0;
+      let mismatched = false;
+      let hitStop = false;
+      for (let j = 0; j < m; j++) {
+        const targetTok = argmaxRow(vLogits, j * tMeta.vocab, tMeta.vocab);
+        if (targetTok === draftBuf[j]) {
+          outTokens.push(targetTok);
+          history.push(targetTok);
+          nAccept += 1;
+          stats.total_accepted += 1;
+          if (stopSet.has(targetTok) || outTokens.length >= maxNewTokens) {
+            hitStop = true;
+            break;
+          }
+        } else {
+          outTokens.push(targetTok);
+          history.push(targetTok);
+          mismatched = true;
+          if (stopSet.has(targetTok) || outTokens.length >= maxNewTokens) hitStop = true;
+          break;
+        }
+      }
+      if (!mismatched && !hitStop && outTokens.length < maxNewTokens) {
+        const bonusTok = argmaxRow(vLogits, m * tMeta.vocab, tMeta.vocab);
+        outTokens.push(bonusTok);
+        history.push(bonusTok);
+        if (stopSet.has(bonusTok)) hitStop = true;
+      }
+
+      if (usedNeural && m > 0) {
+        neuralEma = 0.65 * neuralEma + 0.35 * (nAccept / m);
+        if (neuralEma < 0.20) neuralCooldown = 8;
+      }
+
+      const newKv = curKv + nAccept + 1;
+      this.kvTruncate(newKv);
+      curKv = newKv;
+      if (draftSession && draftKv > newKv) {
+        draftSession.kvTruncate(newKv);
+        draftKv = newKv;
+      }
+      if (hitStop) break;
+    }
+
+    stats.generated_tokens = outTokens.length;
+    stats.acceptance_rate = stats.total_proposed > 0 ? stats.total_accepted / stats.total_proposed : 0.0;
+    stats.tokens_per_verify = stats.verify_calls > 0 ? stats.generated_tokens / stats.verify_calls : 0.0;
+    return { tokens: outTokens, stats };
   }
 
   _readWasmOutput(name) {

@@ -441,6 +441,68 @@ __global__ void kiri_cuda_w4_vector_gemv(
     }
 }
 
+// Batched packed W4 GEMV for M in 2..8 (speculative verify / short chunks):
+// Reads each 16-byte uint4 weight chunk and group scale ONCE across all M <= 8 rows!
+template<int DT>
+__global__ void kiri_cuda_w4_vector_gemv_mn(
+    const uint8_t* __restrict__ x, const uint4* __restrict__ w,
+    const uint8_t* __restrict__ scales, const uint8_t* __restrict__ bias,
+    uint8_t* y0, uint8_t* y1, uint8_t* y2, const uint8_t* res, LinearParams p
+) {
+    const unsigned row = blockIdx.x * blockDim.y + threadIdx.y, tid = threadIdx.x;
+    if (row >= p.N) return;
+    const unsigned M = p.M;
+    const unsigned cols = p.K / kW4Vec;
+    const unsigned k_f4 = p.K >> 2u;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (unsigned i = tid; i < cols; i += blockDim.x) {
+        const uint4 q = w[size_t(row) * cols + i];
+        const unsigned base = i / 4 * 32 + (i % 4) * 2;
+        const size_t s = size_t(row) * p.n_g + ((i / 4 * kW4PackCols) >> p.g_shift);
+        const float sc0 = load_scale_clamped_d(scales, s, p.s_dt);
+        const float sc1 = (p.group_size < kW4PackCols) ? load_scale_clamped_d(scales, s + 1, p.s_dt) : sc0;
+        const float sc2 = (p.group_size < 64u) ? load_scale_clamped_d(scales, s + 2, p.s_dt) : sc1;
+        const float sc3 = (p.group_size < 64u) ? load_scale_clamped_d(scales, s + 3, p.s_dt) : sc1;
+
+        #pragma unroll
+        for (unsigned m = 0u; m < 8u; ++m) {
+            if (m < M) {
+                const unsigned mbase = m * k_f4 + base;
+                const float d0 = dot8(q.x, load_vec_d<DT,4>(x, mbase +  0u), load_vec_d<DT,4>(x, mbase +  1u));
+                const float d1 = dot8(q.y, load_vec_d<DT,4>(x, mbase +  8u), load_vec_d<DT,4>(x, mbase +  9u));
+                const float d2 = dot8(q.z, load_vec_d<DT,4>(x, mbase + 16u), load_vec_d<DT,4>(x, mbase + 17u));
+                const float d3 = dot8(q.w, load_vec_d<DT,4>(x, mbase + 24u), load_vec_d<DT,4>(x, mbase + 25u));
+                if (p.group_size >= kW4PackCols) {
+                    acc[m] = fmaf(sc0, (d0 + d1) + (d2 + d3), acc[m]);
+                } else if (p.group_size == 64u) {
+                    acc[m] += sc0 * (d0 + d1) + sc1 * (d2 + d3);
+                } else {
+                    acc[m] += (sc0 * d0 + sc1 * d1) + (sc2 * d2 + sc3 * d3);
+                }
+            }
+        }
+    }
+
+    __shared__ float partial[8][32];
+    const float bv = p.has_bias ? load_f32_d(bias, row, p.b_dt) : 0.f;
+    #pragma unroll
+    for (unsigned m = 0u; m < 8u; ++m) {
+        if (m < M) {
+            float dot = warp_sum_d(acc[m]);
+            if (blockDim.x > 32) {
+                if (tid % 32 == 0) partial[m][tid / 32] = dot;
+                __syncthreads();
+                if (tid < 32) dot = warp_sum_d(tid < blockDim.x / 32 ? partial[m][tid] : 0.f);
+            }
+            if (tid == 0) {
+                write_linear_out_d(y0, y1, y2, res, m, row, p.N0, p.N1, p.N,
+                                   p.out_dt, p.res_dt, p.fused_act, p.fused_res, p.res_alpha, dot + bv);
+            }
+        }
+    }
+}
+
 // Low-rank correction: x V^T is small enough for one CTA per output.
 // Keep it contiguous in the stream's existing split-K scratch, independent
 // of the arena lifetimes chosen for the three logical output projections.
@@ -833,8 +895,72 @@ __global__ void kiri_cuda_w4_gemv_mn(
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t n = blockIdx.x * 4u + warp_id;
     if (n >= p.N) return;
+    const uint32_t M = p.M;
     const uint8_t* row = qw + uint64_t(n) * p.packed_stride;
     const uint32_t gs = (p.group_size > 0u) ? p.group_size : p.K;
+
+    // Coalesced uint2 + streaming float4 fast path for symmetric unpacked W4 with F32 activations (M <= 8).
+    if (!p.packed_w4 && p.sym != 0u && p.x_dt == 0u && M <= 8u &&
+        (p.K & 15u) == 0u && (p.packed_stride & 7u) == 0u && p.g_shift > 0u) {
+        const uint32_t n_chunks = p.K >> 4u;
+        const uint32_t k_f4 = p.K >> 2u;
+        const uint2* row_u2 = reinterpret_cast<const uint2*>(row);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        float a4 = 0.f, a5 = 0.f, a6 = 0.f, a7 = 0.f;
+
+        #define KIRI_CU_W4_MN_ACC(IDX, ACC) \
+            if (M > IDX##u) { \
+                uint32_t base = IDX##u * k_f4 + c4; \
+                float4 xv = __ldg(x4 + base + 0u); \
+                float xs = (xv.x + xv.y) + (xv.z + xv.w); \
+                float d = fmaf(float(pk.x & 0xFu), xv.x, fmaf(float((pk.x >> 4u) & 0xFu), xv.y, fmaf(float((pk.x >> 8u) & 0xFu), xv.z, float((pk.x >> 12u) & 0xFu) * xv.w))); \
+                xv = __ldg(x4 + base + 1u); \
+                xs += (xv.x + xv.y) + (xv.z + xv.w); \
+                d = fmaf(float((pk.x >> 16u) & 0xFu), xv.x, fmaf(float((pk.x >> 20u) & 0xFu), xv.y, fmaf(float((pk.x >> 24u) & 0xFu), xv.z, fmaf(float((pk.x >> 28u) & 0xFu), xv.w, d)))); \
+                xv = __ldg(x4 + base + 2u); \
+                xs += (xv.x + xv.y) + (xv.z + xv.w); \
+                d = fmaf(float(pk.y & 0xFu), xv.x, fmaf(float((pk.y >> 4u) & 0xFu), xv.y, fmaf(float((pk.y >> 8u) & 0xFu), xv.z, fmaf(float((pk.y >> 12u) & 0xFu), xv.w, d)))); \
+                xv = __ldg(x4 + base + 3u); \
+                xs += (xv.x + xv.y) + (xv.z + xv.w); \
+                d = fmaf(float((pk.y >> 16u) & 0xFu), xv.x, fmaf(float((pk.y >> 20u) & 0xFu), xv.y, fmaf(float((pk.y >> 24u) & 0xFu), xv.z, fmaf(float((pk.y >> 28u) & 0xFu), xv.w, d)))); \
+                ACC = fmaf(sc, fmaf(-8.0f, xs, d), ACC); \
+            }
+
+        for (uint32_t ch = lane; ch < n_chunks; ch += 32u) {
+            uint32_t gi = (ch << 4u) >> p.g_shift;
+            float sc = load_scale_clamped_d(scales, uint64_t(n) * p.n_g + gi, p.s_dt);
+            uint2 pk = __ldg(row_u2 + ch);
+            uint32_t c4 = ch * 4u;
+            KIRI_CU_W4_MN_ACC(0, a0);
+            KIRI_CU_W4_MN_ACC(1, a1);
+            KIRI_CU_W4_MN_ACC(2, a2);
+            KIRI_CU_W4_MN_ACC(3, a3);
+            KIRI_CU_W4_MN_ACC(4, a4);
+            KIRI_CU_W4_MN_ACC(5, a5);
+            KIRI_CU_W4_MN_ACC(6, a6);
+            KIRI_CU_W4_MN_ACC(7, a7);
+        }
+        #undef KIRI_CU_W4_MN_ACC
+
+        float bv = p.has_bias ? load_f32_d(bias, n, p.b_dt) : 0.0f;
+        #define KIRI_CU_W4_MN_OUT(IDX, ACC) \
+            if (M > IDX##u) { \
+                float v = warp_sum_d(ACC); \
+                if (lane == 0u) write_linear_out_d(y0, y1, y2, res_ptr, IDX##u, n, p.N0, p.N1, p.N, p.out_dt, p.res_dt, p.fused_act, p.fused_res, p.res_alpha, v + bv); \
+            }
+        KIRI_CU_W4_MN_OUT(0, a0);
+        KIRI_CU_W4_MN_OUT(1, a1);
+        KIRI_CU_W4_MN_OUT(2, a2);
+        KIRI_CU_W4_MN_OUT(3, a3);
+        KIRI_CU_W4_MN_OUT(4, a4);
+        KIRI_CU_W4_MN_OUT(5, a5);
+        KIRI_CU_W4_MN_OUT(6, a6);
+        KIRI_CU_W4_MN_OUT(7, a7);
+        #undef KIRI_CU_W4_MN_OUT
+        return;
+    }
+
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (uint32_t gi = 0u; gi < p.n_g; ++gi) {
         uint32_t c0 = gi * gs;
@@ -846,13 +972,13 @@ __global__ void kiri_cuda_w4_gemv_mn(
             uint8_t b = __ldg(row + (col >> 1u));
             uint32_t nib = ((col & 1u) == 0u) ? (b & 0xFu) : (b >> 4u);
             float w = (float(nib) - z) * sc;
-            for (uint32_t m = 0u; m < p.M; ++m) {
+            for (uint32_t m = 0u; m < M; ++m) {
                 acc[m] = fmaf(w, load_f32_d(x, uint64_t(m) * p.K + j, p.x_dt), acc[m]);
             }
         }
     }
     float bv = p.has_bias ? load_f32_d(bias, n, p.b_dt) : 0.0f;
-    for (uint32_t m = 0u; m < p.M; ++m) {
+    for (uint32_t m = 0u; m < M; ++m) {
         float v = warp_sum_d(acc[m]);
         if (lane == 0u) {
             write_linear_out_d(y0, y1, y2, res_ptr, m, n, p.N0, p.N1, p.N,

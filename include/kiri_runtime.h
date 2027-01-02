@@ -358,6 +358,43 @@ KIRI_RT_API int kiri_session_copy_output(
 
 KIRI_RT_API int kiri_session_run(KiriSession* sess);
 KIRI_RT_API int kiri_session_reset_state(KiriSession* sess);
+KIRI_RT_API int kiri_session_kv_truncate(KiriSession* sess, int64_t new_len);
+
+typedef struct KiriSpeculativeConfig {
+    int32_t max_new_tokens;        /* Max new tokens to generate */
+    int32_t draft_tokens;          /* K: speculative lookahead tokens per verify step (default: 4) */
+    int32_t ngram_max;             /* Prompt/history N-gram lookup max N (default: 4; 0 = disabled) */
+    int32_t reset_state;           /* 1 = reset target & draft sessions before prefill */
+    const int64_t* stop_ids;       /* Optional stop token IDs */
+    int32_t num_stop_ids;
+    const char* token_input;       /* Default: "input_ids" */
+    const char* pos_input;         /* Default: "pos_offset" (nullable) */
+    const char* logits_output;     /* Default: "logits" */
+    const int32_t* shortlist_ids;  /* Optional Shortlist vocab map [shortlist_size] for draft_sess */
+    int32_t shortlist_size;        /* 0 => draft outputs full vocab directly */
+} KiriSpeculativeConfig;
+
+typedef struct KiriSpeculativeStats {
+    int32_t generated_tokens;
+    int32_t verify_calls;
+    int32_t draft_calls;
+    int32_t ngram_hits;
+    int32_t total_proposed;
+    int32_t total_accepted;
+} KiriSpeculativeStats;
+
+KIRI_RT_API void kiri_speculative_config_default(KiriSpeculativeConfig* cfg);
+
+KIRI_RT_API int kiri_session_generate_speculative(
+    KiriSession* target_sess,
+    KiriSession* draft_sess,
+    const int64_t* prompt_ids,
+    int prompt_len,
+    const KiriSpeculativeConfig* cfg,
+    int64_t* out_tokens,
+    int* out_num_tokens,
+    KiriSpeculativeStats* out_stats
+);
 
 KIRI_RT_API int kiri_session_generate(
     KiriSession* sess,

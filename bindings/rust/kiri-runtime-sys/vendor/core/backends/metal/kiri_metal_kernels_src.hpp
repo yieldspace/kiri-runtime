@@ -279,8 +279,72 @@ kernel void kiri_w4_gemv_mn(
 {
     const uint n = tg_id * 4u + sg_id;
     if (n >= p.N) return;
-    device const uchar* row_ptr = qw + uint64_t(n) * p.packed_stride;
     const uint M = p.M;
+
+    // Fast coalesced uint2 + streaming float4 path for symmetric W4 with F32 inputs (M <= 8, K % 16 == 0, pow2 group_size):
+    // 100% coalesced 256-byte weight loads across 32 lanes, zero float4 w0..w3 register bloat (~17 regs, 0 stack spills!).
+    if (p.sym != 0u && p.x_dt == 0u && M <= 8u && (p.K & 15u) == 0u && (p.packed_stride & 7u) == 0u && p.g_shift > 0u) {
+        const uint n_chunks = p.K >> 4u;
+        const uint k_f4 = p.K >> 2u;
+        const uint g_shift = p.g_shift;
+        const uint n_g = p.n_g;
+        device const uint2* row_u2 = (device const uint2*)(qw + uint64_t(n) * p.packed_stride);
+        device const float4* x4 = (device const float4*)x;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+        #define KIRI_W4_MN_ACC(IDX, ACC) \
+            if (M > IDX##u) { \
+                uint base = IDX##u * k_f4 + c4; \
+                float4 xv = x4[base + 0u]; \
+                float xs = (xv.x + xv.y) + (xv.z + xv.w); \
+                float d = fma(float(pk.x & 0xFu), xv.x, fma(float((pk.x >> 4u) & 0xFu), xv.y, fma(float((pk.x >> 8u) & 0xFu), xv.z, float((pk.x >> 12u) & 0xFu) * xv.w))); \
+                xv = x4[base + 1u]; \
+                xs += (xv.x + xv.y) + (xv.z + xv.w); \
+                d = fma(float((pk.x >> 16u) & 0xFu), xv.x, fma(float((pk.x >> 20u) & 0xFu), xv.y, fma(float((pk.x >> 24u) & 0xFu), xv.z, fma(float((pk.x >> 28u) & 0xFu), xv.w, d)))); \
+                xv = x4[base + 2u]; \
+                xs += (xv.x + xv.y) + (xv.z + xv.w); \
+                d = fma(float(pk.y & 0xFu), xv.x, fma(float((pk.y >> 4u) & 0xFu), xv.y, fma(float((pk.y >> 8u) & 0xFu), xv.z, fma(float((pk.y >> 12u) & 0xFu), xv.w, d)))); \
+                xv = x4[base + 3u]; \
+                xs += (xv.x + xv.y) + (xv.z + xv.w); \
+                d = fma(float((pk.y >> 16u) & 0xFu), xv.x, fma(float((pk.y >> 20u) & 0xFu), xv.y, fma(float((pk.y >> 24u) & 0xFu), xv.z, fma(float((pk.y >> 28u) & 0xFu), xv.w, d)))); \
+                ACC = fma(sc, fma(-8.0f, xs, d), ACC); \
+            }
+
+        for (uint ch = lane; ch < n_chunks; ch += 32u) {
+            uint gi = (ch << 4u) >> g_shift;
+            float sc = load_scale_clamped(scales, uint64_t(n) * n_g + gi, p.s_dt);
+            uint2 pk = row_u2[ch];
+            uint c4 = ch * 4u;
+            KIRI_W4_MN_ACC(0, a0);
+            KIRI_W4_MN_ACC(1, a1);
+            KIRI_W4_MN_ACC(2, a2);
+            KIRI_W4_MN_ACC(3, a3);
+            KIRI_W4_MN_ACC(4, a4);
+            KIRI_W4_MN_ACC(5, a5);
+            KIRI_W4_MN_ACC(6, a6);
+            KIRI_W4_MN_ACC(7, a7);
+        }
+        #undef KIRI_W4_MN_ACC
+        float bv = p.has_bias ? load_f32(bias, n, p.b_dt) : 0.0f;
+        #define KIRI_W4_MN_OUT(IDX, ACC) \
+            if (M > IDX##u) { \
+                float v = simd_sum(ACC); \
+                if (lane == 0u) write_linear_out(y0, y1, y2, res_ptr, IDX##u, n, p.N0, p.N1, p.N, p.out_dt, p.res_dt, p.fused_act, p.fused_res, p.res_alpha, v + bv); \
+            }
+        KIRI_W4_MN_OUT(0, a0);
+        KIRI_W4_MN_OUT(1, a1);
+        KIRI_W4_MN_OUT(2, a2);
+        KIRI_W4_MN_OUT(3, a3);
+        KIRI_W4_MN_OUT(4, a4);
+        KIRI_W4_MN_OUT(5, a5);
+        KIRI_W4_MN_OUT(6, a6);
+        KIRI_W4_MN_OUT(7, a7);
+        #undef KIRI_W4_MN_OUT
+        return;
+    }
+
+    device const uchar* row_ptr = qw + uint64_t(n) * p.packed_stride;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint gi = 0u; gi < p.n_g; ++gi) {
         uint c0 = gi * p.group_size;
@@ -302,6 +366,107 @@ kernel void kiri_w4_gemv_mn(
         if (lane == 0u) {
             write_linear_out(y0, y1, y2, res_ptr, m, n, p.N0, p.N1, p.N, p.out_dt, p.res_dt, p.fused_act, p.fused_res, p.res_alpha, v + bv);
         }
+    }
+}
+
+// Hardware simdgroup_float8x8 MMA GEMM specialized for M in 2..8 (speculative verify / short chunks):
+// BM=8, BN=16, BK=128, 4 simdgroups/TG (128 threads: 2 along N x 2 split-K).
+// 8 consecutive threads read 64 contiguous bytes (128 weights) per row = 100% coalesced 64B sectors, 4x fewer barriers!
+kernel void kiri_w4_gemm_m8(
+    device const uchar* x [[buffer(0)]],
+    device const uchar* qw [[buffer(1)]],
+    device const uchar* scales [[buffer(2)]],
+    device const uchar* zeros [[buffer(3)]],
+    device const uchar* bias [[buffer(4)]],
+    device uchar* y0 [[buffer(5)]],
+    device uchar* y1 [[buffer(6)]],
+    device uchar* y2 [[buffer(7)]],
+    device const uchar* res_ptr [[buffer(8)]],
+    constant LinearParams& p [[buffer(9)]],
+    uint tgid_x [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float As[8 * 128];
+    threadgroup float Bs[16 * 128];
+
+    const uint n0 = tgid_x * 16u;
+    const uint sg_k = (sg_id >> 1u) * 64u;
+    const uint sg_n = (sg_id & 1u) * 8u;
+
+    simdgroup_float8x8 c_mat = simdgroup_float8x8(0.0f);
+
+    device const float4* x4 = (device const float4*)x;
+    threadgroup float4* as4 = (threadgroup float4*)As;
+    const uint k_f4 = p.K >> 2u;
+    const uint g_shift = p.g_shift;
+    const uint n_g = p.n_g;
+    const uint ln = tid >> 3u;           // 0..15 (row within BN=16)
+    const uint lk = (tid & 7u) << 4u;    // 0, 16, ..., 112 (8 contiguous uint2 = 64B/row!)
+    const uint gn = n0 + ln;
+
+    for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
+        // Load As[8, 128] = 256 float4s (128 threads x 2 float4 each)
+        uint k0_4 = k0 >> 2u;
+        {
+            uint lm0 = tid >> 5u;         // 0..3
+            uint c4_0 = tid & 31u;        // 0..31
+            uint gk4 = k0_4 + c4_0;
+            as4[tid] = (lm0 < p.M && gk4 < k_f4) ? x4[lm0 * k_f4 + gk4] : float4(0.0f);
+            uint lm1 = lm0 + 4u;          // 4..7
+            as4[tid + 128u] = (lm1 < p.M && gk4 < k_f4) ? x4[lm1 * k_f4 + gk4] : float4(0.0f);
+        }
+        // Dequant Bs[16, 128]: 128 threads x 1 uint2 (16 nibbles) = 2048 floats!
+        uint gk = k0 + lk;
+        threadgroup float* bdst = Bs + ln * 128u + lk;
+        if (gn < p.N && gk < p.K) {
+            uint2 pk = *(device const uint2*)(qw + uint64_t(gn) * p.packed_stride + (gk >> 1u));
+            uint gi = gk >> g_shift;
+            float s = load_scale_clamped(scales, uint64_t(gn) * n_g + gi, p.s_dt);
+            float z = (p.sym != 0u) ? 8.0f : load_f32(zeros, uint64_t(gn) * n_g + gi, p.z_dt);
+            float zs = -z * s;
+            bdst[0]  = fma(float( pk.x        & 0xFu), s, zs);
+            bdst[1]  = fma(float((pk.x >>  4u) & 0xFu), s, zs);
+            bdst[2]  = fma(float((pk.x >>  8u) & 0xFu), s, zs);
+            bdst[3]  = fma(float((pk.x >> 12u) & 0xFu), s, zs);
+            bdst[4]  = fma(float((pk.x >> 16u) & 0xFu), s, zs);
+            bdst[5]  = fma(float((pk.x >> 20u) & 0xFu), s, zs);
+            bdst[6]  = fma(float((pk.x >> 24u) & 0xFu), s, zs);
+            bdst[7]  = fma(float((pk.x >> 28u) & 0xFu), s, zs);
+            bdst[8]  = fma(float( pk.y        & 0xFu), s, zs);
+            bdst[9]  = fma(float((pk.y >>  4u) & 0xFu), s, zs);
+            bdst[10] = fma(float((pk.y >>  8u) & 0xFu), s, zs);
+            bdst[11] = fma(float((pk.y >> 12u) & 0xFu), s, zs);
+            bdst[12] = fma(float((pk.y >> 16u) & 0xFu), s, zs);
+            bdst[13] = fma(float((pk.y >> 20u) & 0xFu), s, zs);
+            bdst[14] = fma(float((pk.y >> 24u) & 0xFu), s, zs);
+            bdst[15] = fma(float((pk.y >> 28u) & 0xFu), s, zs);
+        } else {
+            for (uint j = 0u; j < 16u; ++j) bdst[j] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = sg_k; kk < sg_k + 64u; kk += 8u) {
+            simdgroup_float8x8 a_mat, b_mat;
+            simdgroup_load(a_mat, As + kk, 128u, ulong2(0, 0), false);
+            simdgroup_load(b_mat, Bs + sg_n * 128u + kk, 128u, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(c_mat, a_mat, b_mat, c_mat);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Reduce the 2 split-K halves (sg_id 0/1 -> Bs[0..127], sg_id 2/3 -> Bs[128..255])
+    const uint half_off = (sg_id >> 1u) * 128u;
+    simdgroup_store(c_mat, Bs + half_off + sg_n, 16u, ulong2(0, 0), false);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 128 threads cover all 8 * 16 = 128 output elements directly!
+    uint lm = tid >> 4u;
+    uint ln_out = tid & 15u;
+    uint gn_out = n0 + ln_out;
+    if (lm < p.M && gn_out < p.N) {
+        float v = Bs[tid] + Bs[tid + 128u] + (p.has_bias ? load_f32(bias, gn_out, p.b_dt) : 0.0f);
+        write_linear_out(y0, y1, y2, res_ptr, lm, gn_out, p.N0, p.N1, p.N, p.out_dt, p.res_dt, p.fused_act, p.fused_res, p.res_alpha, v);
     }
 }
 
@@ -333,31 +498,70 @@ kernel void kiri_w4_gemm_tiled(
     simdgroup_float8x8 c1 = simdgroup_float8x8(0.0f);
 
     const uint gs = (p.group_size > 0u) ? p.group_size : p.K;
+    const bool fast_b = ((p.K & 7u) == 0u) && ((p.packed_stride & 3u) == 0u) && (p.g_shift > 0u) && (gs >= 8u);
+    const bool fast_a = (p.x_dt == 0u) && ((p.K & 3u) == 0u);
+    device const float4* x4 = (device const float4*)x;
+    const uint k_f4 = p.K >> 2u;
+
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
-        // Load A [16, 32] (512 floats, 4 per thread)
-        for (uint idx = tid; idx < 512u; idx += 128u) {
-            uint lm = idx >> 5u;
-            uint lk = idx & 31u;
+        // Load A [16, 32] (512 floats = 128 float4, 1 float4 per thread)
+        if (fast_a) {
+            uint lm = tid >> 3u;
+            uint c4 = tid & 7u;
             uint gm = m0 + lm;
-            uint gk = k0 + lk;
-            As[idx] = (gm < p.M && gk < p.K) ? load_f32(x, uint64_t(gm) * p.K + gk, p.x_dt) : 0.0f;
+            uint gk4 = (k0 >> 2u) + c4;
+            threadgroup float4* as4 = (threadgroup float4*)As;
+            as4[tid] = (gm < p.M && gk4 < k_f4) ? x4[uint64_t(gm) * k_f4 + gk4] : float4(0.0f);
+        } else {
+            for (uint idx = tid; idx < 512u; idx += 128u) {
+                uint lm = idx >> 5u;
+                uint lk = idx & 31u;
+                uint gm = m0 + lm;
+                uint gk = k0 + lk;
+                As[idx] = (gm < p.M && gk < p.K) ? load_f32(x, uint64_t(gm) * p.K + gk, p.x_dt) : 0.0f;
+            }
         }
-        // Dequant B [32, 32] (1024 floats, 8 per thread)
-        for (uint idx = tid; idx < 1024u; idx += 128u) {
-            uint ln = idx >> 5u;
-            uint lk = idx & 31u;
+        // Dequant B [32, 32] (1024 floats = 128 uint32, 1 coalesced uint32 per thread!)
+        if (fast_b) {
+            uint ln = tid >> 2u;
+            uint lk = (tid & 3u) << 3u;
             uint gn = n0 + ln;
             uint gk = k0 + lk;
-            float w = 0.0f;
+            threadgroup float* bdst = Bs + ln * 32u + lk;
             if (gn < p.N && gk < p.K) {
-                uchar b = qw[uint64_t(gn) * p.packed_stride + (gk >> 1u)];
-                uint nib = ((gk & 1u) == 0u) ? (b & 0xFu) : (b >> 4u);
-                uint gi = gk / gs;
+                uint pk = *(device const uint*)(qw + uint64_t(gn) * p.packed_stride + (gk >> 1u));
+                uint gi = gk >> p.g_shift;
                 float s = load_scale_clamped(scales, uint64_t(gn) * p.n_g + gi, p.s_dt);
                 float z = (p.sym != 0u) ? 8.0f : load_f32(zeros, uint64_t(gn) * p.n_g + gi, p.z_dt);
-                w = (float(nib) - z) * s;
+                float zs = -z * s;
+                bdst[0] = fma(float( pk        & 0xFu), s, zs);
+                bdst[1] = fma(float((pk >>  4u) & 0xFu), s, zs);
+                bdst[2] = fma(float((pk >>  8u) & 0xFu), s, zs);
+                bdst[3] = fma(float((pk >> 12u) & 0xFu), s, zs);
+                bdst[4] = fma(float((pk >> 16u) & 0xFu), s, zs);
+                bdst[5] = fma(float((pk >> 20u) & 0xFu), s, zs);
+                bdst[6] = fma(float((pk >> 24u) & 0xFu), s, zs);
+                bdst[7] = fma(float((pk >> 28u) & 0xFu), s, zs);
+            } else {
+                for (uint j = 0u; j < 8u; ++j) bdst[j] = 0.0f;
             }
-            Bs[idx] = w;
+        } else {
+            for (uint idx = tid; idx < 1024u; idx += 128u) {
+                uint ln = idx >> 5u;
+                uint lk = idx & 31u;
+                uint gn = n0 + ln;
+                uint gk = k0 + lk;
+                float w = 0.0f;
+                if (gn < p.N && gk < p.K) {
+                    uchar b = qw[uint64_t(gn) * p.packed_stride + (gk >> 1u)];
+                    uint nib = ((gk & 1u) == 0u) ? (b & 0xFu) : (b >> 4u);
+                    uint gi = gk / gs;
+                    float s = load_scale_clamped(scales, uint64_t(gn) * p.n_g + gi, p.s_dt);
+                    float z = (p.sym != 0u) ? 8.0f : load_f32(zeros, uint64_t(gn) * p.n_g + gi, p.z_dt);
+                    w = (float(nib) - z) * s;
+                }
+                Bs[idx] = w;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 

@@ -1232,6 +1232,42 @@ def test_bundle_device_stats_and_generate() -> None:
             assert toks_gen == toks_pipe, f"Bundle generate mismatch: {toks_gen} vs {toks_pipe}"
 
 
+def test_bundle_strips_stale_subgraph_version() -> None:
+    """Graph IR v2 bundles whose function subgraphs carry legacy `"version": 1` must load cleanly."""
+    from safetensors.numpy import save_file
+
+    w = np.eye(4, dtype=np.float32)
+    bundle = {
+        "format": "kiri_graph_ir",
+        "version": 2,
+        "name": "stale_subgraph_ver",
+        "default_function": "main",
+        "functions": {
+            "main": {
+                "format": "kiri_graph_ir",
+                "version": 1,
+                "name": "main",
+                "inputs": [0],
+                "outputs": [1],
+                "tensors": [
+                    {"id": 0, "name": "x", "dtype": "f32", "shape": [1, 4]},
+                    {"id": 1, "name": "y", "dtype": "f32", "shape": [1, 4]},
+                ],
+                "ops": [
+                    {"op": "linear", "inputs": [0], "outputs": [1], "weights": {"weight": "w"}, "attrs": {}},
+                ],
+            }
+        },
+    }
+    with tempfile.TemporaryDirectory() as td:
+        st_path = Path(td) / "model.safetensors"
+        save_file({"w": w}, str(st_path))
+        with Session.from_memory(bundle, st_path.read_bytes(), copy_weights=True, device="cpu") as sess:
+            x = np.array([[1.0, -2.0, 3.5, 0.25]], dtype=np.float32)
+            out = sess.call("main", {"x": x})["y"]
+            np.testing.assert_allclose(out, x, atol=1e-5)
+
+
 if __name__ == "__main__":
     tests = [
         test_weight_dedup_and_duck_typing,
@@ -1242,6 +1278,7 @@ if __name__ == "__main__":
         test_tied_w4_embedding_and_lm_head_dedup,
         test_autoregressive_streaming_callback_stop_ids_pos_input,
         test_bundle_device_stats_and_generate,
+        test_bundle_strips_stale_subgraph_version,
     ]
     for fn in tests:
         fn()

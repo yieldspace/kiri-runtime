@@ -4431,6 +4431,57 @@ KIRI_INLINE void panel_dot_accum(
             }
         }
     }
+    if (nb == 4) {
+        for (; mr + 2 <= mb; mr += 2) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + mr + 0) * K + c0;
+            const float* x1 = x_f32 + static_cast<size_t>(m0 + mr + 1) * K + c0;
+            float32x4_t v00 = vdupq_n_f32(0.0f), v01 = vdupq_n_f32(0.0f), v02 = vdupq_n_f32(0.0f), v03 = vdupq_n_f32(0.0f);
+            float32x4_t v10 = vdupq_n_f32(0.0f), v11 = vdupq_n_f32(0.0f), v12 = vdupq_n_f32(0.0f), v13 = vdupq_n_f32(0.0f);
+            int j = 0;
+            for (; j + 4 <= len; j += 4) {
+                float32x4_t w0 = vld1q_f32(w_tile[0] + j);
+                float32x4_t w1 = vld1q_f32(w_tile[1] + j);
+                float32x4_t w2 = vld1q_f32(w_tile[2] + j);
+                float32x4_t w3 = vld1q_f32(w_tile[3] + j);
+                float32x4_t xv0 = vld1q_f32(x0 + j);
+                v00 = vfmaq_f32(v00, w0, xv0); v01 = vfmaq_f32(v01, w1, xv0);
+                v02 = vfmaq_f32(v02, w2, xv0); v03 = vfmaq_f32(v03, w3, xv0);
+                float32x4_t xv1 = vld1q_f32(x1 + j);
+                v10 = vfmaq_f32(v10, w0, xv1); v11 = vfmaq_f32(v11, w1, xv1);
+                v12 = vfmaq_f32(v12, w2, xv1); v13 = vfmaq_f32(v13, w3, xv1);
+            }
+            acc[mr + 0][0] += hsum_f32x4(v00); acc[mr + 0][1] += hsum_f32x4(v01);
+            acc[mr + 0][2] += hsum_f32x4(v02); acc[mr + 0][3] += hsum_f32x4(v03);
+            acc[mr + 1][0] += hsum_f32x4(v10); acc[mr + 1][1] += hsum_f32x4(v11);
+            acc[mr + 1][2] += hsum_f32x4(v12); acc[mr + 1][3] += hsum_f32x4(v13);
+            for (; j < len; ++j) {
+                float a = x0[j], b = x1[j];
+                for (int c = 0; c < 4; ++c) {
+                    acc[mr + 0][c] += w_tile[c][j] * a;
+                    acc[mr + 1][c] += w_tile[c][j] * b;
+                }
+            }
+        }
+        if (mr < mb) {
+            const float* x0 = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
+            float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f), v2 = vdupq_n_f32(0.0f), v3 = vdupq_n_f32(0.0f);
+            int j = 0;
+            for (; j + 4 <= len; j += 4) {
+                float32x4_t xv0 = vld1q_f32(x0 + j);
+                v0 = vfmaq_f32(v0, vld1q_f32(w_tile[0] + j), xv0);
+                v1 = vfmaq_f32(v1, vld1q_f32(w_tile[1] + j), xv0);
+                v2 = vfmaq_f32(v2, vld1q_f32(w_tile[2] + j), xv0);
+                v3 = vfmaq_f32(v3, vld1q_f32(w_tile[3] + j), xv0);
+            }
+            acc[mr][0] += hsum_f32x4(v0); acc[mr][1] += hsum_f32x4(v1);
+            acc[mr][2] += hsum_f32x4(v2); acc[mr][3] += hsum_f32x4(v3);
+            for (; j < len; ++j) {
+                float a = x0[j];
+                for (int c = 0; c < 4; ++c) acc[mr][c] += w_tile[c][j] * a;
+            }
+            mr++;
+        }
+    }
     for (; mr < mb; ++mr) {
         const float* xr = x_f32 + static_cast<size_t>(m0 + mr) * K + c0;
         for (int nr = 0; nr < nb; ++nr) {
@@ -4504,6 +4555,28 @@ KIRI_INLINE void unpack_w4_tile(const uint8_t* src, float* dst, int first, int c
     if (use_avx2 && !(first & 1) && count >= 16) {
         t = count & ~15;
         unpack_w4_avx2<SYM>(src + first / 2, dst, t);
+    }
+#elif KIRI_NEON
+    if ((first & 1) && count > 0) {
+        dst[t++] = static_cast<float>((src[first >> 1] >> 4) - (SYM ? 8 : 0));
+    }
+    if (t + 16 <= count) {
+        const uint8x8_t mask0f = vdup_n_u8(0x0F);
+        const int8x16_t eight = vdupq_n_s8(8);
+        for (; t + 16 <= count; t += 16) {
+            uint8x8_t raw = vld1_u8(src + ((first + t) >> 1));
+            uint8x8_t lo = vand_u8(raw, mask0f);
+            uint8x8_t hi = vshr_n_u8(raw, 4);
+            uint8x8x2_t zipped = vzip_u8(lo, hi);
+            int8x16_t q_s8 = vreinterpretq_s8_u8(vcombine_u8(zipped.val[0], zipped.val[1]));
+            if constexpr (SYM) q_s8 = vsubq_s8(q_s8, eight);
+            int16x8_t q_lo = vmovl_s8(vget_low_s8(q_s8));
+            int16x8_t q_hi = vmovl_s8(vget_high_s8(q_s8));
+            vst1q_f32(dst + t +  0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q_lo))));
+            vst1q_f32(dst + t +  4, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q_lo))));
+            vst1q_f32(dst + t +  8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(q_hi))));
+            vst1q_f32(dst + t + 12, vcvtq_f32_s32(vmovl_s16(vget_high_s16(q_hi))));
+        }
     }
 #elif KIRI_WASM_SIMD128
     if ((first & 1) && count > 0) {
@@ -6000,6 +6073,66 @@ static int kiri_cpu_w4_linear_impl(
             }
             out_f32[n] = tot;
         }
+        if (x_dtype != DT_F32) {
+            store_out_from_f32(out_f32, out, x_dtype, static_cast<size_t>(M) * N);
+        }
+        return 0;
+    }
+#endif
+
+#if KIRI_NEON
+    // Inline-scale symmetric W4 GEMM for M in 2..15: avoids single-threaded load_params_f32 (39 MB scale copy!)
+    if (M > 1 && sym) {
+        for_each_quant_tile(M, N, [&](size_t start, int rows, int n0, int nb) {
+            float* out_base = out_f32 + start * N;
+            const float* x_base = x_f32_ptr + start * K;
+            for (int m = 0; m < rows; ++m) {
+                float* o = out_base + static_cast<size_t>(m) * N + n0;
+                for (int nr = 0; nr < nb; ++nr) {
+                    o[nr] = bias ? read_val_f32(bias, b_dtype, static_cast<size_t>(n0 + nr)) : 0.0f;
+                }
+            }
+            float w_tile[4][128];
+            for (int gi = 0; gi < n_g; ++gi) {
+                int c0 = gi * g;
+                int c1 = kiri_min(K, c0 + g);
+                int g_len = c1 - c0;
+                if (g_len <= 128 && rows <= 32) {
+                    for (int nr = 0; nr < nb; ++nr) {
+                        const uint8_t* rp = qweight_packed + static_cast<size_t>(n0 + nr) * K_packed;
+                        unpack_w4_tile<true>(rp, w_tile[nr], c0, g_len);
+                    }
+                    float acc[32][4] = {};
+                    panel_dot_accum(w_tile, nb, g_len, x_base, 0, rows, K, c0, acc);
+                    for (int nr = 0; nr < nb; ++nr) {
+                        float s = load_scale_clamped(scales, s_dtype, static_cast<size_t>(n0 + nr) * n_g + gi, min_s);
+                        for (int m = 0; m < rows; ++m) {
+                            out_base[static_cast<size_t>(m) * N + n0 + nr] += s * acc[m][nr];
+                        }
+                    }
+                } else {
+                    for (int m0 = 0; m0 < rows; m0 += 32) {
+                        int mb = kiri_min(32, rows - m0);
+                        float acc[32][4] = {};
+                        for (int kc0 = c0; kc0 < c1; kc0 += 128) {
+                            int kc1 = kiri_min(c1, kc0 + 128);
+                            int len = kc1 - kc0;
+                            for (int nr = 0; nr < nb; ++nr) {
+                                const uint8_t* rp = qweight_packed + static_cast<size_t>(n0 + nr) * K_packed;
+                                unpack_w4_tile<true>(rp, w_tile[nr], kc0, len);
+                            }
+                            panel_dot_accum(w_tile, nb, len, x_base, m0, mb, K, kc0, acc);
+                        }
+                        for (int nr = 0; nr < nb; ++nr) {
+                            float s = load_scale_clamped(scales, s_dtype, static_cast<size_t>(n0 + nr) * n_g + gi, min_s);
+                            for (int mr = 0; mr < mb; ++mr) {
+                                out_base[static_cast<size_t>(m0 + mr) * N + n0 + nr] += s * acc[mr][nr];
+                            }
+                        }
+                    }
+                }
+            }
+        });
         if (x_dtype != DT_F32) {
             store_out_from_f32(out_f32, out, x_dtype, static_cast<size_t>(M) * N);
         }

@@ -230,6 +230,7 @@ export declare class KiriWasmRuntime {
   numThreads(): number;
   setNumThreads(n: number): void;
   sessionResetState(sessPtr: number): number;
+  sessionKvTruncate(sessPtr: number, newLen: number | bigint): number;
   sessionGetOutputI64(
     sessPtr: number,
     namePtr: number,

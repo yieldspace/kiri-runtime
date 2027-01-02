@@ -224,6 +224,7 @@ struct MetalContext {
     id<MTLComputePipelineState> pso_copy_bytes = nil;
     id<MTLComputePipelineState> pso_w4_gemv_m1_sym_f32 = nil;
     id<MTLComputePipelineState> pso_w4_gemv_mn = nil;
+    id<MTLComputePipelineState> pso_w4_gemm_m8 = nil;
     id<MTLComputePipelineState> pso_w4_gemm_tiled = nil;
     id<MTLComputePipelineState> pso_w8_gemv_m1 = nil;
     id<MTLComputePipelineState> pso_w8_gemv_mn = nil;
@@ -369,6 +370,7 @@ struct MetalContext {
                 pso_copy_bytes        = make_pso("kiri_copy_bytes");
                 pso_w4_gemv_m1_sym_f32= make_pso("kiri_w4_gemv_m1_sym_f32");
                 pso_w4_gemv_mn        = make_pso("kiri_w4_gemv_mn");
+                pso_w4_gemm_m8        = make_pso("kiri_w4_gemm_m8");
                 pso_w4_gemm_tiled     = make_pso("kiri_w4_gemm_tiled");
                 pso_w8_gemv_m1        = make_pso("kiri_w8_gemv_m1");
                 pso_w8_gemv_mn        = make_pso("kiri_w8_gemv_mn");
@@ -1021,9 +1023,16 @@ private:
                         [enc dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                 } else if (p.M <= 8u) {
-                    [enc setComputePipelineState:is_w4 ? ctx.pso_w4_gemv_mn : ctx.pso_w8_gemv_mn];
-                    const NSUInteger tg = static_cast<NSUInteger>((p.N + 3u) / 4u);
-                    [enc dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (is_w4 && p.x_dt == 0u && ((p.K & 15u) == 0u) && ((p.packed_stride & 7u) == 0u)
+                        && p.g_shift > 0u && p.group_size >= 16u && ctx.pso_w4_gemm_m8 != nil) {
+                        [enc setComputePipelineState:ctx.pso_w4_gemm_m8];
+                        const NSUInteger gx = static_cast<NSUInteger>((p.N + 15u) / 16u);
+                        [enc dispatchThreadgroups:MTLSizeMake(gx, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:is_w4 ? ctx.pso_w4_gemv_mn : ctx.pso_w8_gemv_mn];
+                        const NSUInteger tg = static_cast<NSUInteger>((p.N + 3u) / 4u);
+                        [enc dispatchThreadgroups:MTLSizeMake(tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
                 } else {
                     [enc setComputePipelineState:is_w4 ? ctx.pso_w4_gemm_tiled : ctx.pso_w8_gemm_tiled];
                     const NSUInteger gx = static_cast<NSUInteger>((p.N + 31u) / 32u);

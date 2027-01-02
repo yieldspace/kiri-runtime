@@ -17,7 +17,7 @@ from __future__ import annotations
 import importlib
 from typing import Any, Dict, Tuple
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 from kiri_runtime.ir.arena import plan_static_arena
 from kiri_runtime.ir.session import Session

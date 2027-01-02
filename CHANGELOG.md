@@ -5,21 +5,31 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2027-01-02
 
 ### Added
 
+- **5-Backend Lossless Self-Speculative Decoding (CPU, Metal, CUDA, WASM, WebGPU)**:
+  - Hardware-accelerated batched verification (`M=2..8`) across Apple Metal (`simdgroup_float8x8` AMX `kiri_w4_gemm_m8`), ARM64 NEON CPU (`unpack_w4_tile` + inline scale loading), NVIDIA CUDA (`uint4`-packed `kiri_cuda_w4_vector_gemv_mn`), freestanding WASM32+SIMD128 (`kiri_session_generate_speculative` + `kiri_session_kv_truncate`), and Core WebGPU (`_kvTruncateWebGPU` + `_generateSpeculativeAsync`).
+  - Adaptive N-gram gating and rolling neural draft EMA/cooldown controller in `core/kiri_graph_executor.cpp` and `bindings/web/src/graph_session.mjs`.
+- **4K Context & Quantized Paged KV Cache Across Samples & Python `Session`**:
+  - Added `max_context_length` and `prefill_chunk_size` runtime context rewriting to `Session.load` / `Session.from_memory`, upgraded `examples/qwen3/run_qwen3.py` and the interactive Web demo (`site/`) to 4,096 context (up to 3,072 generated tokens) with INT8/INT4 Paged KV selector.
 - Export `ZipfMixedEmbedding` as two compressed `zipf_embedding` lookups with a shared row map. Fuse their sum when the partial results are private.
 - Support optional `KIRI_TRELLIS_INT8=1` activation quantization for single-row ih4 projections on compatible native CPUs.
 
 ### Changed
 
+- **Fast Single-Slab WebGPU Paged / Quantized KV (`bindings/web/src/paged_kv.mjs`, `webgpu_graph.mjs`)**:
+  - Replaced per-page `GPUBuffer` fragmentation with power-of-two growing single-slab KV pools (1 SDPA dispatch per layer at all context lengths up to 4K+).
+  - Vectorized `u32`-word coalesced INT8 (4 elems/word) and INT4 (16-elem group per lane) KV decoding in `sdpa_decode_op` with zero per-element divisions.
+  - Enabled full `DECODE_INLINE` fusion (`Q/K RMSNorm + RoPE + INT8/INT4 KV Commit + SDPA` in one kernel) up to 4,032 tokens, making 2,000-token Chrome WebGPU decoding **1.20×–1.27× faster than FP32 Dense** (`63.8 tok/s` INT8 / `60.0 tok/s` INT4 vs `50.2 tok/s` FP32) while using **7.8×–10.7× less VRAM**.
 - Share Trellis rotations and group compatible projections. Pack code streams for coalesced CUDA loads, specialize Metal kernels by bit width and vectorize CPU and WASM decoding.
 - Keep Trellis rotations in FP32. Apply embedded low-rank and sparse corrections before the activation and residual on CPU and CUDA.
 - Run ih4 Trellis projections on WebGPU and split weights and temporary buffers at device binding limits. Reduce WASM code size by optimizing graph loading for size.
 
 ### Fixed
 
+- Normalized function subgraphs inside Graph IR v2 bundles (`bindings/web/src/bundle_session.mjs`, `bindings/python/kiri_runtime/ir/session.py`) so stale inner `version: 1` stamps no longer fail WASM/C++ loading, and updated the Web site Self-Test graph to `version: 2` and Laya demo to the new `147 MB` (5.5×) bundle.
 - Export low-rank corrections with FP16 factors and FP32 inputs using the same dtype conversion as the layer.
 
 ## [0.4.0] - 2027-01-02

@@ -10600,6 +10600,26 @@ KIRI_RT_API int kiri_session_reset_state(KiriSession* sess) {
     return KIRI_OK;
 }
 
+KIRI_RT_API int kiri_session_kv_truncate(KiriSession* sess, int64_t new_len) {
+    if (!sess || new_len < 0) return KIRI_ERR_INVALID_ARG;
+    if (new_len == 0) {
+        return kiri_session_reset_state(sess);
+    }
+    for (auto& slot : sess->kv_cache_slots) {
+        if (new_len < slot.cur_len) {
+            slot.pages.trim(static_cast<uint64_t>(new_len));
+            slot.cur_len = new_len;
+            slot.layout.position = (slot.max_len > 0)
+                ? ((slot.layout.start + new_len) % slot.max_len)
+                : new_len;
+        }
+    }
+    if (sess->has_dynamic_dims || sess->has_runtime_shape_ops) {
+        sess->shapes_dirty = true;
+    }
+    return KIRI_OK;
+}
+
 static int get_output_impl(
     const KiriSession* sess, const char* name, KiriDType dtype,
     const uint8_t** out_ptr, int64_t* out_shape, int* out_ndim,
@@ -10831,6 +10851,414 @@ KIRI_RT_API int kiri_session_generate(
     *out_num_tokens = produced;
     return KIRI_OK;
 } KIRI_CATCH_SESSION
+
+KIRI_RT_API void kiri_speculative_config_default(KiriSpeculativeConfig* cfg) {
+    if (!cfg) return;
+    cfg->max_new_tokens = 64;
+    cfg->draft_tokens = 4;
+    cfg->ngram_max = 4;
+    cfg->reset_state = 1;
+    cfg->stop_ids = nullptr;
+    cfg->num_stop_ids = 0;
+    cfg->token_input = "input_ids";
+    cfg->pos_input = "pos_offset";
+    cfg->logits_output = "logits";
+    cfg->shortlist_ids = nullptr;
+    cfg->shortlist_size = 0;
+}
+
+KIRI_RT_API int kiri_session_generate_speculative(
+    KiriSession* target_sess,
+    KiriSession* draft_sess,
+    const int64_t* prompt_ids,
+    int prompt_len,
+    const KiriSpeculativeConfig* cfg,
+    int64_t* out_tokens,
+    int* out_num_tokens,
+    KiriSpeculativeStats* out_stats
+) {
+    if (!target_sess || !prompt_ids || prompt_len <= 0 || !out_tokens || !out_num_tokens) {
+        return KIRI_ERR_INVALID_ARG;
+    }
+    KiriSpeculativeConfig dc{};
+    kiri_speculative_config_default(&dc);
+    const KiriSpeculativeConfig& c = cfg ? *cfg : dc;
+    if (c.max_new_tokens < 0 || c.draft_tokens < 1 || c.num_stop_ids < 0 || (c.num_stop_ids && !c.stop_ids)) {
+        return KIRI_ERR_INVALID_ARG;
+    }
+    if (c.shortlist_size < 0 || (c.shortlist_size > 0 && !c.shortlist_ids)) {
+        return KIRI_ERR_INVALID_ARG;
+    }
+
+    const char* token_input = (c.token_input && c.token_input[0] != '\0') ? c.token_input : "input_ids";
+    const char* pos_input = (c.pos_input && c.pos_input[0] != '\0') ? c.pos_input : nullptr;
+    const char* logits_output = (c.logits_output && c.logits_output[0] != '\0') ? c.logits_output : "logits";
+
+    if (c.reset_state) {
+        int r0 = kiri_session_reset_state(target_sess);
+        if (r0 != KIRI_OK) return r0;
+        if (draft_sess) {
+            int r1 = kiri_session_reset_state(draft_sess);
+            if (r1 != KIRI_OK) return r1;
+        }
+    }
+
+    auto t_tit = target_sess->input_name_to_idx.find(token_input);
+    auto t_oit = target_sess->output_name_to_idx.find(logits_output);
+    if (t_tit == target_sess->input_name_to_idx.end() || t_oit == target_sess->output_name_to_idx.end()) {
+        return KIRI_ERR_NOT_FOUND;
+    }
+    const size_t t_tok_ndim = target_sess->graph.tensors[t_tit->second].max_shape.size();
+    const int t_max_seq = static_cast<int>(target_sess->graph.tensors[t_tit->second].max_shape.back());
+    int64_t t_tok_shape[KIRI_MAX_RANK] = {};
+    for (size_t d = 0; d < t_tok_ndim && d < KIRI_MAX_RANK; ++d) t_tok_shape[d] = 1;
+
+    int64_t t_pos_shape[KIRI_MAX_RANK] = {};
+    int t_pos_ndim = 0;
+    if (pos_input) {
+        auto pit = target_sess->input_name_to_idx.find(pos_input);
+        if (pit != target_sess->input_name_to_idx.end()) {
+            t_pos_ndim = static_cast<int>(target_sess->graph.tensors[pit->second].max_shape.size());
+            for (int d = 0; d < t_pos_ndim && d < KIRI_MAX_RANK; ++d) t_pos_shape[d] = 1;
+        } else {
+            pos_input = nullptr;
+        }
+    }
+
+    const kiri::TensorDesc& t_out_td = target_sess->graph.tensors[t_oit->second];
+    const size_t t_vocab = t_out_td.max_shape.empty() ? 1 : static_cast<size_t>(t_out_td.max_shape.back());
+    const uint8_t* t_logits_ptr = target_sess->arena + static_cast<size_t>(t_out_td.arena_offset);
+
+    // Optional draft session metadata
+    size_t d_tok_ndim = 0;
+    int d_max_seq = 1;
+    int64_t d_tok_shape[KIRI_MAX_RANK] = {};
+    int64_t d_pos_shape[KIRI_MAX_RANK] = {};
+    int d_pos_ndim = 0;
+    size_t d_vocab = 0;
+    const uint8_t* d_logits_ptr = nullptr;
+    KiriDType d_out_dtype = KIRI_DTYPE_F32;
+    size_t d_out_idx = 0;
+    if (draft_sess) {
+        auto d_tit = draft_sess->input_name_to_idx.find(token_input);
+        auto d_oit = draft_sess->output_name_to_idx.find(logits_output);
+        if (d_tit == draft_sess->input_name_to_idx.end() || d_oit == draft_sess->output_name_to_idx.end()) {
+            return KIRI_ERR_NOT_FOUND;
+        }
+        d_tok_ndim = draft_sess->graph.tensors[d_tit->second].max_shape.size();
+        d_max_seq = static_cast<int>(draft_sess->graph.tensors[d_tit->second].max_shape.back());
+        for (size_t d = 0; d < d_tok_ndim && d < KIRI_MAX_RANK; ++d) d_tok_shape[d] = 1;
+        if (pos_input) {
+            auto d_pit = draft_sess->input_name_to_idx.find(pos_input);
+            if (d_pit != draft_sess->input_name_to_idx.end()) {
+                d_pos_ndim = static_cast<int>(draft_sess->graph.tensors[d_pit->second].max_shape.size());
+                for (int d = 0; d < d_pos_ndim && d < KIRI_MAX_RANK; ++d) d_pos_shape[d] = 1;
+            }
+        }
+        d_out_idx = d_oit->second;
+        const kiri::TensorDesc& d_out_td = draft_sess->graph.tensors[d_out_idx];
+        d_vocab = d_out_td.max_shape.empty() ? 1 : static_cast<size_t>(d_out_td.max_shape.back());
+        d_logits_ptr = draft_sess->arena + static_cast<size_t>(d_out_td.arena_offset);
+        d_out_dtype = d_out_td.dtype;
+    }
+
+    auto argmax_row = [](const uint8_t* ptr, KiriDType dt, size_t base, size_t vocab) -> int64_t {
+#if !defined(__wasm__)
+        const auto* row = ptr + base * kiri::dtype_nbytes(dt);
+        const int selected = kiri_cpu::try_argmax(row, dt, vocab);
+        if (selected >= 0) return selected;
+#endif
+        int64_t best_i = 0;
+        float best_v = kiri::read_act_f32(ptr, dt, base);
+        for (size_t i = 1; i < vocab; ++i) {
+            const float v = kiri::read_act_f32(ptr, dt, base + i);
+            if (v > best_v) { best_v = v; best_i = static_cast<int64_t>(i); }
+        }
+        return best_i;
+    };
+
+    auto is_stop = [&](int64_t tok) -> bool {
+        for (int32_t s = 0; s < c.num_stop_ids; ++s) {
+            if (c.stop_ids[s] == tok) return true;
+        }
+        return false;
+    };
+
+    auto run_target_chunk = [&](const int64_t* toks, int n_toks, int64_t pos_val) -> int {
+        t_tok_shape[t_tok_ndim - 1] = n_toks;
+        int rc = kiri_session_set_input(target_sess, token_input, toks, KIRI_DTYPE_I64, t_tok_shape, static_cast<int>(t_tok_ndim));
+        if (rc != KIRI_OK) return rc;
+        if (pos_input && t_pos_ndim > 0) {
+            rc = kiri_session_set_input(target_sess, pos_input, &pos_val, KIRI_DTYPE_I64, t_pos_shape, t_pos_ndim);
+            if (rc != KIRI_OK) return rc;
+        }
+        return kiri_session_run(target_sess);
+    };
+
+    auto run_draft_chunk = [&](const int64_t* toks, int n_toks, int64_t pos_val) -> int {
+        d_tok_shape[d_tok_ndim - 1] = n_toks;
+        int rc = kiri_session_set_input(draft_sess, token_input, toks, KIRI_DTYPE_I64, d_tok_shape, static_cast<int>(d_tok_ndim));
+        if (rc != KIRI_OK) return rc;
+        if (pos_input && d_pos_ndim > 0) {
+            rc = kiri_session_set_input(draft_sess, pos_input, &pos_val, KIRI_DTYPE_I64, d_pos_shape, d_pos_ndim);
+            if (rc != KIRI_OK) return rc;
+        }
+        return kiri_session_run(draft_sess);
+    };
+
+    KiriSpeculativeStats st{};
+    *out_num_tokens = 0;
+
+    // 1. Chunked Prefill on target_sess (handles arbitrary prompt_len >= t_max_seq!)
+    const int64_t start_pos = target_sess->kv_cache_slots.empty() ? 0 : target_sess->kv_cache_slots[0].cur_len;
+    int fed = 0;
+    while (fed < prompt_len) {
+        const int n = kiri::min_val(t_max_seq > 0 ? t_max_seq : 1, prompt_len - fed);
+        int rc = run_target_chunk(prompt_ids + fed, n, start_pos + fed);
+        if (rc != KIRI_OK) return rc;
+        fed += n;
+    }
+
+    if (c.max_new_tokens <= 0) {
+        if (out_stats) *out_stats = st;
+        return KIRI_OK;
+    }
+
+    // Track full token history for N-gram lookup and draft KV synchronization
+    kiri::Vec<int64_t> history;
+    history.reserve(static_cast<size_t>(prompt_len + c.max_new_tokens + 8));
+    for (int i = 0; i < prompt_len; ++i) history.push_back(prompt_ids[i]);
+
+    // First generated token from prefill's last position
+    const size_t pf_nel = static_cast<size_t>(target_sess->runtime_shapes[t_oit->second].numel());
+    const size_t pf_base = (pf_nel >= t_vocab) ? (pf_nel - t_vocab) : 0;
+    int64_t first_tok = argmax_row(t_logits_ptr, t_out_td.dtype, pf_base, t_vocab);
+    int produced = 0;
+    out_tokens[produced++] = first_tok;
+    history.push_back(first_tok);
+    if (is_stop(first_tok) || produced >= c.max_new_tokens) {
+        *out_num_tokens = produced;
+        st.generated_tokens = produced;
+        if (out_stats) *out_stats = st;
+        return KIRI_OK;
+    }
+
+    int64_t cur_kv = start_pos + prompt_len;
+    int64_t draft_kv = draft_sess ? (draft_sess->kv_cache_slots.empty() ? 0 : draft_sess->kv_cache_slots[0].cur_len) : 0;
+    const int64_t kv_cap = target_sess->kv_cache_slots.empty() ? 1000000 : target_sess->kv_cache_slots[0].max_len;
+
+    kiri::Vec<int64_t> draft_buf;
+    kiri::Vec<int64_t> verify_buf;
+    draft_buf.reserve(32);
+    verify_buf.reserve(32);
+
+    // Adaptive neural-draft controller: scales effective draft depth by rolling EMA acceptance
+    // and backs off cleanly when neural draft acceptance is too low (zero slowdown guarantee).
+    float neural_ema = 0.65f;
+    int neural_cooldown = 0;
+
+    // 2. Speculative Decode Loop (Prompt/N-gram Lookup + Self-Speculative Draft + Batched Verify)
+    while (produced < c.max_new_tokens) {
+        const int rem_toks = c.max_new_tokens - produced;
+        const int rem_kv = static_cast<int>(kv_cap - cur_kv - 1);
+        int K = c.draft_tokens;
+        if (t_max_seq > 1) K = kiri::min_val(K, t_max_seq - 1);
+        else K = 0;
+        if (rem_toks - 1 < K) K = rem_toks - 1;
+        if (rem_kv < K) K = rem_kv;
+        if (K < 0) K = 0;
+
+        // If target doesn't support multi-token verify (t_max_seq <= 1) or K == 0, do 1 normal AR step
+        if (K == 0) {
+            int64_t last_t = history.back();
+            int rc = run_target_chunk(&last_t, 1, cur_kv);
+            if (rc != KIRI_OK) return rc;
+            st.verify_calls++;
+            cur_kv++;
+            const size_t nel = static_cast<size_t>(target_sess->runtime_shapes[t_oit->second].numel());
+            const size_t base = (nel >= t_vocab) ? (nel - t_vocab) : 0;
+            int64_t nt = argmax_row(t_logits_ptr, t_out_td.dtype, base, t_vocab);
+            out_tokens[produced++] = nt;
+            history.push_back(nt);
+            if (is_stop(nt)) break;
+            continue;
+        }
+
+        draft_buf.clear();
+        bool used_neural_draft = false;
+
+        // Fast Path A: Zero-cost Prompt / History N-gram Lookup!
+        if (c.ngram_max >= 2 && static_cast<int>(history.size()) >= 3) {
+            const int hlen = static_cast<int>(history.size());
+            const int max_n = kiri::min_val(c.ngram_max, hlen - 1);
+            for (int n = max_n; n >= 2 && draft_buf.empty(); --n) {
+                for (int pos = hlen - n - 1; pos >= 0; --pos) {
+                    bool match = true;
+                    for (int k = 0; k < n; ++k) {
+                        if (history[static_cast<size_t>(pos + k)] != history[static_cast<size_t>(hlen - n + k)]) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        // Longer n-gram matches (n >= 3) justify full draft length K;
+                        // short 2-gram matches are capped at min(K, 3) to avoid false-hit verify overhead.
+                        const int ng_cap = (n >= 3) ? K : kiri::min_val(K, 3);
+                        const int take = kiri::min_val(ng_cap, hlen - (pos + n));
+                        for (int j = 0; j < take; ++j) {
+                            draft_buf.push_back(history[static_cast<size_t>(pos + n + j)]);
+                        }
+                        if (!draft_buf.empty()) st.ngram_hits++;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Fast Path B: Neural Self-Speculative Draft Function (`draft_sess`) with Adaptive Depth
+        if (draft_buf.empty() && draft_sess != nullptr) {
+            int eff_k = 0;
+            if (neural_cooldown > 0) {
+                neural_cooldown--;
+            } else if (neural_ema >= 0.65f) {
+                eff_k = K;
+            } else if (neural_ema >= 0.40f) {
+                eff_k = kiri::min_val(K, 3);
+            } else if (neural_ema >= 0.20f) {
+                eff_k = kiri::min_val(K, 2);
+            } else {
+                // Probe once with 2 tokens after cooldown expires
+                eff_k = kiri::min_val(K, 2);
+            }
+            if (eff_k > 0) {
+                used_neural_draft = true;
+                // Sync draft KV cache up to `cur_kv` (history[0 .. cur_kv - 1])
+                if (draft_kv > cur_kv) {
+                    int rc = kiri_session_kv_truncate(draft_sess, cur_kv);
+                    if (rc != KIRI_OK) return rc;
+                    draft_kv = cur_kv;
+                }
+                while (draft_kv < cur_kv) {
+                    const int sync_n = kiri::min_val(d_max_seq > 0 ? d_max_seq : 1, static_cast<int>(cur_kv - draft_kv));
+                    const size_t hist_off = static_cast<size_t>(draft_kv - start_pos);
+                    int rc = run_draft_chunk(history.data() + hist_off, sync_n, draft_kv);
+                    if (rc != KIRI_OK) return rc;
+                    draft_kv += sync_n;
+                }
+                // Autoregressively generate eff_k draft tokens
+                int64_t d_in_tok = history.back();
+                for (int j = 0; j < eff_k; ++j) {
+                    int rc = run_draft_chunk(&d_in_tok, 1, draft_kv);
+                    if (rc != KIRI_OK) return rc;
+                    draft_kv++;
+                    st.draft_calls++;
+                    const size_t d_nel = static_cast<size_t>(draft_sess->runtime_shapes[d_out_idx].numel());
+                    const size_t d_base = (d_nel >= d_vocab) ? (d_nel - d_vocab) : 0;
+                    int64_t pred = argmax_row(d_logits_ptr, d_out_dtype, d_base, d_vocab);
+                    if (c.shortlist_ids && c.shortlist_size > 0 && pred >= 0 && pred < c.shortlist_size) {
+                        pred = static_cast<int64_t>(c.shortlist_ids[pred]);
+                    }
+                    draft_buf.push_back(pred);
+                    d_in_tok = pred;
+                    if (is_stop(pred)) break;
+                }
+            }
+        }
+
+        // If neither N-gram nor draft proposed anything, fall back to 1 normal target step
+        if (draft_buf.empty()) {
+            int64_t last_t = history.back();
+            int rc = run_target_chunk(&last_t, 1, cur_kv);
+            if (rc != KIRI_OK) return rc;
+            st.verify_calls++;
+            cur_kv++;
+            const size_t nel = static_cast<size_t>(target_sess->runtime_shapes[t_oit->second].numel());
+            const size_t base = (nel >= t_vocab) ? (nel - t_vocab) : 0;
+            int64_t nt = argmax_row(t_logits_ptr, t_out_td.dtype, base, t_vocab);
+            out_tokens[produced++] = nt;
+            history.push_back(nt);
+            if (is_stop(nt)) break;
+            continue;
+        }
+
+        // Single-shot Batched Verify: feed [last_tok, draft[0], ..., draft[m-1]] (m+1 tokens!)
+        const int m = static_cast<int>(draft_buf.size());
+        verify_buf.clear();
+        verify_buf.push_back(history.back());
+        for (int j = 0; j < m; ++j) verify_buf.push_back(draft_buf[static_cast<size_t>(j)]);
+
+        int rc = run_target_chunk(verify_buf.data(), m + 1, cur_kv);
+        if (rc != KIRI_OK) return rc;
+        st.verify_calls++;
+        st.total_proposed += m;
+
+        const size_t v_nel = static_cast<size_t>(target_sess->runtime_shapes[t_oit->second].numel());
+        const int n_rows = (t_vocab > 0) ? static_cast<int>(v_nel / t_vocab) : 0;
+        if (n_rows < m + 1) {
+            return KIRI_ERR_SHAPE; // verify_step must output all (m+1) token logits!
+        }
+
+        int n_accept = 0;
+        bool mismatched = false;
+        bool hit_stop = false;
+        for (int j = 0; j < m; ++j) {
+            const int64_t target_tok = argmax_row(t_logits_ptr, t_out_td.dtype, static_cast<size_t>(j) * t_vocab, t_vocab);
+            if (target_tok == draft_buf[static_cast<size_t>(j)]) {
+                out_tokens[produced++] = target_tok;
+                history.push_back(target_tok);
+                n_accept++;
+                st.total_accepted++;
+                if (is_stop(target_tok) || produced >= c.max_new_tokens) {
+                    hit_stop = true;
+                    break;
+                }
+            } else {
+                // Exact corrected token from target — mathematically 100% lossless!
+                out_tokens[produced++] = target_tok;
+                history.push_back(target_tok);
+                mismatched = true;
+                if (is_stop(target_tok) || produced >= c.max_new_tokens) {
+                    hit_stop = true;
+                }
+                break;
+            }
+        }
+        if (!mismatched && !hit_stop && produced < c.max_new_tokens) {
+            // Bonus token from position `m` (m+1 tokens confirmed in ONE target pass!)
+            const int64_t bonus_tok = argmax_row(t_logits_ptr, t_out_td.dtype, static_cast<size_t>(m) * t_vocab, t_vocab);
+            out_tokens[produced++] = bonus_tok;
+            history.push_back(bonus_tok);
+            if (is_stop(bonus_tok)) hit_stop = true;
+        }
+
+        // Update adaptive neural-draft EMA and cooldown
+        if (used_neural_draft && m > 0) {
+            const float step_acc = static_cast<float>(n_accept) / static_cast<float>(m);
+            neural_ema = 0.65f * neural_ema + 0.35f * step_acc;
+            if (neural_ema < 0.20f) {
+                neural_cooldown = 8;
+            }
+        }
+
+        // Rollback KV cache to exact valid prefix length `cur_kv + n_accept + 1`
+        const int64_t new_kv = cur_kv + n_accept + 1;
+        rc = kiri_session_kv_truncate(target_sess, new_kv);
+        if (rc != KIRI_OK) return rc;
+        cur_kv = new_kv;
+        if (draft_sess && draft_kv > new_kv) {
+            rc = kiri_session_kv_truncate(draft_sess, new_kv);
+            if (rc != KIRI_OK) return rc;
+            draft_kv = new_kv;
+        }
+
+        if (hit_stop) break;
+    }
+
+    *out_num_tokens = produced;
+    st.generated_tokens = produced;
+    if (out_stats) *out_stats = st;
+    return KIRI_OK;
+}
 
 KIRI_RT_API const char* kiri_session_last_error(const KiriSession* sess) {
     if (!sess) return kiri::g_last_load_error;

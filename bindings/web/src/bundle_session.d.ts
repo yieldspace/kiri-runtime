@@ -4,10 +4,14 @@
 
 import type {
   KiriTypedArray, KiriWebArenaStats, KiriWebBackend, KiriWebGenerateOptions,
+  KiriWebSpeculativeOptions, KiriSpeculativeStats, KiriSpeculativeResult,
   KiriWebRunOptions, KiriWebSession, KiriWebSessionOptions, KiriWebStats,
 } from "./graph_session.js";
 
-export type { KiriTypedArray, KiriWebGenerateOptions, KiriWebRunOptions } from "./graph_session.js";
+export type {
+  KiriTypedArray, KiriWebGenerateOptions, KiriWebSpeculativeOptions,
+  KiriSpeculativeStats, KiriSpeculativeResult, KiriWebRunOptions,
+} from "./graph_session.js";
 
 export type KiriShapedArray<T extends KiriTypedArray = Float32Array> = T & {
   shape: number[];
@@ -144,8 +148,17 @@ export declare class KiriBundleSession {
   arenaStats(): KiriBundleArenaStats;
   call(fnName: string, inputs: KiriBundleInputs, options?: KiriWebRunOptions): Promise<KiriBundleOutputs>;
   resetState(): void;
+  kvTruncate(newLen: number, fnName?: string | null): void;
   destroy(): void;
   generate(promptIds: readonly number[], options?: KiriWebGenerateOptions & { repetitionPenalty?: number }): Promise<number[]>;
+  generateSpeculative(
+    promptIds: readonly number[],
+    options?: Omit<KiriWebSpeculativeOptions, "draftSession"> & {
+      verifyFn?: string;
+      draftFn?: string | null;
+      useDraft?: boolean;
+    },
+  ): Promise<KiriSpeculativeResult>;
 
   initTdtState(config?: Record<string, unknown> | null): Promise<KiriTdtState>;
   tdtDecodeFrames(

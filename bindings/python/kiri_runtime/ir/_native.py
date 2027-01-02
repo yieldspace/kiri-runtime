@@ -86,6 +86,33 @@ class _KiriSessionStats(ctypes.Structure):
     ]
 
 
+class _KiriSpeculativeConfig(ctypes.Structure):
+    _fields_ = [
+        ("max_new_tokens", ctypes.c_int32),
+        ("draft_tokens", ctypes.c_int32),
+        ("ngram_max", ctypes.c_int32),
+        ("reset_state", ctypes.c_int32),
+        ("stop_ids", ctypes.POINTER(ctypes.c_int64)),
+        ("num_stop_ids", ctypes.c_int32),
+        ("token_input", ctypes.c_char_p),
+        ("pos_input", ctypes.c_char_p),
+        ("logits_output", ctypes.c_char_p),
+        ("shortlist_ids", ctypes.POINTER(ctypes.c_int32)),
+        ("shortlist_size", ctypes.c_int32),
+    ]
+
+
+class _KiriSpeculativeStats(ctypes.Structure):
+    _fields_ = [
+        ("generated_tokens", ctypes.c_int32),
+        ("verify_calls", ctypes.c_int32),
+        ("draft_calls", ctypes.c_int32),
+        ("ngram_hits", ctypes.c_int32),
+        ("total_proposed", ctypes.c_int32),
+        ("total_accepted", ctypes.c_int32),
+    ]
+
+
 class _KiriGenerateConfig(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
@@ -189,6 +216,25 @@ def _load_native_lib(lib_path: Optional[Union[str, Path]] = None) -> ctypes.CDLL
 
     lib.kiri_session_reset_state.argtypes = [ctypes.c_void_p]
     lib.kiri_session_reset_state.restype = ctypes.c_int
+
+    if hasattr(lib, "kiri_session_kv_truncate"):
+        lib.kiri_session_kv_truncate.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+        lib.kiri_session_kv_truncate.restype = ctypes.c_int
+
+    if hasattr(lib, "kiri_speculative_config_default"):
+        lib.kiri_speculative_config_default.argtypes = [ctypes.POINTER(_KiriSpeculativeConfig)]
+        lib.kiri_speculative_config_default.restype = None
+
+    if hasattr(lib, "kiri_session_generate_speculative"):
+        lib.kiri_session_generate_speculative.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int,
+            ctypes.POINTER(_KiriSpeculativeConfig),
+            ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(_KiriSpeculativeStats),
+        ]
+        lib.kiri_session_generate_speculative.restype = ctypes.c_int
 
     lib.kiri_session_generate.argtypes = [
         ctypes.c_void_p,
@@ -644,6 +690,87 @@ class _NativeSession:
         rc = int(self._lib.kiri_session_reset_state(h))
         if rc != KIRI_OK:
             raise RuntimeError(f"kiri_session_reset_state failed (rc={rc}): {self._last_error()}")
+
+    @_exclusive
+    def kv_truncate(self, new_len: int) -> None:
+        h = self._require_handle()
+        self._can_reuse_inputs = False
+        fn = getattr(self._lib, "kiri_session_kv_truncate", None)
+        if fn is None:
+            raise RuntimeError("kiri_session_kv_truncate requires a rebuilt libkiri_runtime")
+        rc = int(fn(h, int(new_len)))
+        if rc != KIRI_OK:
+            raise RuntimeError(f"kiri_session_kv_truncate failed (rc={rc}): {self._last_error()}")
+
+    def generate_speculative(
+        self,
+        draft_session: Optional["_NativeSession"],
+        prompt_ids: List[int],
+        *,
+        max_new_tokens: int = 64,
+        draft_tokens: int = 4,
+        ngram_max: int = 4,
+        reset_state: bool = True,
+        stop_ids: Optional[List[int]] = None,
+        token_input: str = "input_ids",
+        pos_input: Optional[str] = "pos_offset",
+        logits_output: str = "logits",
+        shortlist_ids: Optional[np.ndarray] = None,
+    ) -> Tuple[List[int], Dict[str, Any]]:
+        h_tgt = self._require_handle()
+        h_drf = draft_session._require_handle() if draft_session is not None else None
+        fn = getattr(self._lib, "kiri_session_generate_speculative", None)
+        if fn is None:
+            raise RuntimeError("kiri_session_generate_speculative requires a rebuilt libkiri_runtime")
+        cfg = _KiriSpeculativeConfig()
+        self._lib.kiri_speculative_config_default(ctypes.byref(cfg))
+        cfg.max_new_tokens = int(max_new_tokens)
+        cfg.draft_tokens = int(draft_tokens)
+        cfg.ngram_max = int(ngram_max)
+        cfg.reset_state = 1 if reset_state else 0
+        s_list = list(stop_ids or ())
+        s_arr = np.ascontiguousarray(s_list, dtype=np.int64) if s_list else None
+        cfg.stop_ids = s_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)) if s_arr is not None else None
+        cfg.num_stop_ids = int(len(s_list))
+        cfg.token_input = token_input.encode("utf-8")
+        cfg.pos_input = pos_input.encode("utf-8") if pos_input else None
+        cfg.logits_output = logits_output.encode("utf-8")
+        sl_arr = np.ascontiguousarray(shortlist_ids, dtype=np.int32) if shortlist_ids is not None else None
+        cfg.shortlist_ids = sl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if sl_arr is not None else None
+        cfg.shortlist_size = int(sl_arr.size) if sl_arr is not None else 0
+
+        p_arr = np.ascontiguousarray(prompt_ids, dtype=np.int64)
+        out_arr = np.empty((max(1, int(max_new_tokens)),), dtype=np.int64)
+        out_n = ctypes.c_int(0)
+        stats = _KiriSpeculativeStats()
+        rc = int(
+            fn(
+                h_tgt,
+                h_drf,
+                p_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                int(p_arr.size),
+                ctypes.byref(cfg),
+                out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+                ctypes.byref(out_n),
+                ctypes.byref(stats),
+            )
+        )
+        if rc != KIRI_OK:
+            raise RuntimeError(f"kiri_session_generate_speculative failed (rc={rc}): {self._last_error()}")
+        tokens = [int(x) for x in out_arr[: int(out_n.value)]]
+        proposed = int(stats.total_proposed)
+        accepted = int(stats.total_accepted)
+        verify_calls = int(stats.verify_calls)
+        return tokens, {
+            "generated_tokens": int(stats.generated_tokens),
+            "verify_calls": verify_calls,
+            "draft_calls": int(stats.draft_calls),
+            "ngram_hits": int(stats.ngram_hits),
+            "total_proposed": proposed,
+            "total_accepted": accepted,
+            "acceptance_rate": round(accepted / proposed, 4) if proposed > 0 else 0.0,
+            "tokens_per_verify": round(int(stats.generated_tokens) / max(1, verify_calls), 3),
+        }
 
     @_exclusive
     def run(

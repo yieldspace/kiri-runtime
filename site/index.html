@@ -66,7 +66,7 @@
               aria-controls="demo-laya"
               data-demo="laya"
             >
-              Laya Typed-Decisions <span class="seg-meta">218 MB</span>
+              Laya Typed-Decisions <span class="seg-meta">147 MB</span>
             </button>
           </div>
 
@@ -120,6 +120,11 @@
               <option value="webgpu">WebGPU only</option>
               <option value="wasm">WASM SIMD128</option>
             </select>
+            <select id="kv-cache-select" class="select" aria-label="KV Cache Quantization">
+              <option value="int8" selected>KV: INT8 Paged (4K)</option>
+              <option value="int4">KV: INT4 Paged (4K)</option>
+              <option value="auto">KV: FP32 Paged (4K)</option>
+            </select>
             <span class="loader-note">1.2 GB FP16 → <strong>309 MB</strong> (3.9× smaller)</span>
 
             <details class="advanced-menu">
@@ -166,8 +171,8 @@
                 </select>
               </label>
               <label class="inline-ctrl">
-                <span>Max <strong id="max-tokens-val">160</strong> tok</span>
-                <input id="max-tokens-slider" type="range" min="32" max="384" step="32" value="160" />
+                <span>Max <strong id="max-tokens-val">512</strong> tok</span>
+                <input id="max-tokens-slider" type="range" min="64" max="3072" step="64" value="512" />
               </label>
             </div>
             <div class="controls-right">
@@ -231,7 +236,7 @@
             <div class="t-item">
               <span class="t-label">Cache</span>
               <span id="laya-badge-offline" class="t-value muted">Not cached</span>
-              <span id="laya-hud-weights" class="t-sub">218.1 MB</span>
+              <span id="laya-hud-weights" class="t-sub">146.7 MB</span>
             </div>
           </div>
 
@@ -242,7 +247,7 @@
               <option value="webgpu">WebGPU only</option>
               <option value="wasm">WASM SIMD128</option>
             </select>
-            <span class="loader-note">804 MB FP16 → <strong>218 MB</strong> (3.7× smaller) · <span id="laya-hud-vocab">50,368 vocab</span></span>
+            <span class="loader-note">804 MB FP16 → <strong>147 MB</strong> (5.5× smaller) · <span id="laya-hud-vocab">50,368 vocab</span></span>
 
             <details class="advanced-menu">
               <summary>Custom URL / Local Folder / Cache</summary>
@@ -386,9 +391,9 @@
                   <strong>Laya Typed-Decisions (421M)</strong>
                   <div class="cell-sub">ModernBERT-large · choice / score / noul</div>
                 </td>
-                <td class="mono">804 MB → <strong>218 MB</strong> <span class="muted">(3.7×)</span></td>
-                <td class="mono">53.3 MB <span class="muted">(4.5 GB naive)</span></td>
-                <td class="mono ok">106–161 ms</td>
+                <td class="mono">804 MB → <strong>147 MB</strong> <span class="muted">(5.5×)</span></td>
+                <td class="mono">43.0 MB <span class="muted">(4.5 GB naive)</span></td>
+                <td class="mono ok">251–562 ms</td>
                 <td class="mono ok">0</td>
                 <td class="cell-action"><button class="link-btn" type="button" data-jump-demo="laya">Try ↑</button></td>
               </tr>
@@ -453,10 +458,10 @@ const bundle = await KiriBundleSession.load(
 
           <pre class="code-pane" data-lang-pane="python"><code>pip install kiri-runtime  # NumPy only (no PyTorch required)
 
-from kiri_runtime import BundleSession
+from kiri_runtime import Session
 import numpy as np
 
-with BundleSession.load("kiri_graph.json") as sess:
+with Session.load("kiri_graph.json") as sess:
     out = sess.call("main", {"x": np.random.randn(1, 16, 64).astype(np.float32)})</code></pre>
 
           <pre class="code-pane" data-lang-pane="rust"><code>use kiri_runtime::Session;

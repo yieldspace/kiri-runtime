@@ -65,6 +65,9 @@ _EXPECTED_EXPORTS = (
     "kiri_session_copy_output",
     "kiri_session_run",
     "kiri_session_reset_state",
+    "kiri_session_kv_truncate",
+    "kiri_speculative_config_default",
+    "kiri_session_generate_speculative",
     "kiri_session_generate",
     "kiri_session_last_error",
 )

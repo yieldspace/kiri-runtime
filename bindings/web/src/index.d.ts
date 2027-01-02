@@ -116,6 +116,9 @@ export type {
   KiriWebStats,
   KiriKvCacheStats,
   KiriWebGenerateOptions,
+  KiriWebSpeculativeOptions,
+  KiriSpeculativeStats,
+  KiriSpeculativeResult,
   KiriWebSessionOptions,
   KiriWebRunOptions,
 } from "./graph_session.js";

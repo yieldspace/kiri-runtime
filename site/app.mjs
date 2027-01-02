@@ -9,6 +9,8 @@ import {
 } from "./laya.mjs";
 
 const DEFAULT_MODEL_URL = "https://huggingface.co/yieldspace/qwen3-0.6b-kiri/resolve/main";
+const QWEN_MAX_CONTEXT_LENGTH = 4096;
+const QWEN_PREFILL_CHUNK_SIZE = 64;
 
 // The browser shares ES modules by URL. Load only the requested session
 // and let it import the WebGPU backend when needed.
@@ -43,6 +45,7 @@ const hudVocab = $("hud-vocab");
 
 const urlInput = $("model-url-input");
 const backendSelect = $("backend-select");
+const kvCacheSelect = $("kv-cache-select");
 const btnLoad = $("btn-load-model");
 const localFolderInput = $("local-folder-input");
 const btnClearCache = $("btn-clear-cache");
@@ -111,6 +114,8 @@ const state = {
   tokenizer: null,
   source: null, // URL + cache version or local Files, never a second weights buffer
   requestedBackend: null,
+  requestedKvCache: "int8",
+  maxContextLength: QWEN_MAX_CONTEXT_LENGTH,
   busy: null,
   abortController: null,
   messages: [], // { role: "user" | "assistant", content: string }
@@ -129,8 +134,8 @@ let hasWebGpuAdapter = false;
 
 function setBusy(operation) {
   state.busy = operation;
-  for (const el of [btnLoad, urlInput, backendSelect, localFolderInput, btnClearCache, btnResetChat]) {
-    el.disabled = Boolean(operation);
+  for (const el of [btnLoad, urlInput, backendSelect, kvCacheSelect, localFolderInput, btnClearCache, btnResetChat]) {
+    if (el) el.disabled = Boolean(operation);
   }
   btnSend.disabled = Boolean(operation) || !state.bundle;
   btnStopGen.disabled = operation !== "generating";
@@ -270,24 +275,31 @@ async function loadModel(source) {
   if (state.busy) return;
   setBusy("loading");
   const requested = backendSelect.value || "auto";
+  const kvDtype = kvCacheSelect?.value || "int8";
   let pending;
   try {
     const data = await readModel(source);
     const tokenizer = ByteLevelBPETokenizer.fromJSON(data.tokenizer);
     const { mod, wasmUrl } = await loadRuntimeModule("bundle");
-    setProgress(`Initializing ${requested.toUpperCase()} Static Arena…`, 96, "Compiling pipelines");
+    setProgress(`Initializing ${requested.toUpperCase()} (${kvDtype.toUpperCase()} 4K KV)…`, 96, "Compiling pipelines");
     destroyOtherBundle("qwen");
     const t0 = performance.now();
+    const effectiveCtx = Math.max(QWEN_MAX_CONTEXT_LENGTH, Number(data.graph?.metadata?.max_seq_len || 0));
     pending = await mod.KiriBundleSession.load(data.graph, data.weights, {
       backend: requested,
       overridePreferredBackend: requested !== "auto",
       strictBackend: requested === "webgpu",
+      maxContextLength: effectiveCtx,
+      prefillChunkSize: QWEN_PREFILL_CHUNK_SIZE,
+      kvCache: { paged: true, dtype: kvDtype, pageTokens: 64 },
       wasmUrl,
     });
     const initMs = performance.now() - t0;
     const step = pending.defaultFunction || pending.functionNames[0];
-    const backend = pending.getSession(step)?.backend || requested;
+    const stepSess = pending.getSession(step);
+    const backend = stepSess?.backend || requested;
     const stats = pending.arenaStats();
+    const kvStats = typeof stepSess?.kvCacheStats === "function" ? stepSess.kvCacheStats() : null;
 
     // Keep the current session usable through a failed load or backend switch.
     const cacheVersion = await data.cache?.().catch(() => null);
@@ -297,25 +309,29 @@ async function loadModel(source) {
     state.tokenizer = tokenizer;
     state.source = { ...source, cacheVersion };
     state.requestedBackend = requested;
+    state.requestedKvCache = kvDtype;
+    state.maxContextLength = effectiveCtx;
     try {
       previous?.destroy();
     } catch (err) {
       console.warn(err);
     }
 
+    const kvLabel = kvStats?.dtype ? kvStats.dtype.toUpperCase() : kvDtype.toUpperCase();
     setOfflineBadge(Boolean(cacheVersion));
     hudBackend.textContent = backend === "webgpu" ? "WebGPU" : "WASM SIMD128";
-    hudBackendSub.textContent = `Init: ${initMs.toFixed(0)} ms`;
+    hudBackendSub.textContent = `${kvLabel} KV · ${effectiveCtx} ctx · ${initMs.toFixed(0)} ms`;
     hudArena.textContent = fmtMB(stats.total_arena_bytes);
     hudOps.textContent = `${stats.total_num_ops} ops compiled`;
     hudAllocs.textContent = String(stats.total_run_alloc_count ?? 0);
     hudWeights.textContent = fmtMB(data.weights.byteLength);
     hudVocab.textContent = `${tokenizer.vocabSize.toLocaleString()} vocab`;
-    setProgress(`Model ready on ${hudBackend.textContent} (${initMs.toFixed(0)} ms)`, 100, "Ready");
+    setProgress(`Model ready on ${hudBackend.textContent} (${kvLabel} KV, ${effectiveCtx} ctx, ${initMs.toFixed(0)} ms)`, 100, "Ready");
     progressTimer = setTimeout(hideProgress, 1800);
   } catch (err) {
     console.error(err);
     if (state.requestedBackend) backendSelect.value = state.requestedBackend;
+    if (kvCacheSelect && state.requestedKvCache) kvCacheSelect.value = state.requestedKvCache;
     setProgress(`Load failed: ${err?.message || err}`, 0, "Error");
   } finally {
     setBusy(null);
@@ -425,8 +441,8 @@ function splitThinkingText(rawText, thinkingEnabled) {
 }
 
 function fitPrompt(user, enableThinking) {
-  const limit = Number(state.bundle.metadata?.max_seq_len ?? 512);
-  const requested = Number(maxTokensSlider.value || 160);
+  const limit = Number(state.maxContextLength || state.bundle.metadata?.max_seq_len || QWEN_MAX_CONTEXT_LENGTH);
+  const requested = Number(maxTokensSlider.value || 512);
   if (!Number.isSafeInteger(limit) || limit <= 0 || !Number.isSafeInteger(requested) || requested <= 0) {
     throw new Error("Invalid context size or generation length");
   }
@@ -620,7 +636,7 @@ async function runBrowserSelfTest() {
 
     const graph = {
       format: "kiri_graph_ir",
-      version: 1,
+      version: 2,
       name: "selftest_linear_silu",
       arena_bytes: 65536,
       inputs: [0],
@@ -715,6 +731,10 @@ maxTokensSlider.addEventListener("input", () => {
 btnLoad.addEventListener("click", () => loadFromUrl(urlInput.value));
 
 backendSelect.addEventListener("change", async () => {
+  if (state.source && !state.busy) await loadModel(state.source);
+});
+
+kvCacheSelect?.addEventListener("change", async () => {
   if (state.source && !state.busy) await loadModel(state.source);
 });
 
@@ -913,6 +933,10 @@ async function loadLayaModel(source) {
     layaHudWeights.textContent = fmtMB(data.weights.byteLength);
     layaHudVocab.textContent = `${tokenizer.vocabSize.toLocaleString()} vocab`;
     layaRunStatus.textContent = `Ready on ${layaHudBackend.textContent}.`;
+    const emptyHint = layaOutput.querySelector(".empty-state .muted");
+    if (emptyHint) {
+      emptyHint.innerHTML = `Model ready on <strong>${escapeHtml(layaHudBackend.textContent)}</strong> — click <strong>Run Decision</strong> or choose a preset above.`;
+    }
     setLayaProgress(`Model ready on ${layaHudBackend.textContent} (${initMs.toFixed(0)} ms)`, 100, "Ready");
     layaProgressTimer = setTimeout(hideLayaProgress, 1800);
   } catch (err) {

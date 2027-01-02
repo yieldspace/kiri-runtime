@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import mmap
+import struct
 import threading
 import time
 from pathlib import Path
@@ -45,7 +46,12 @@ def _normalize_bundle_doc(doc: Mapping[str, Any]) -> Dict[str, Any]:
     raw_fns = doc.get("functions")
     if not isinstance(raw_fns, Mapping) or not raw_fns:
         raise ValueError("Graph IR document must contain a non-empty 'functions' mapping")
-    functions = {str(k): dict(v) for k, v in raw_fns.items()}
+    functions: Dict[str, Dict[str, Any]] = {}
+    for k, v in raw_fns.items():
+        fn_copy = dict(v)
+        if "version" in fn_copy and fn_copy["version"] != 2:
+            fn_copy.pop("version", None)
+        functions[str(k)] = fn_copy
     default_fn = str(doc.get("default_function") or next(iter(functions.keys())))
     if default_fn not in functions:
         raise ValueError(
@@ -240,6 +246,202 @@ def _slice_leading_frames(enc_frames: np.ndarray, count: int) -> np.ndarray:
     return enc_frames[:count]
 
 
+def _configure_context_doc(
+    bundle_doc: Dict[str, Any],
+    *,
+    max_context_length: Optional[int] = None,
+    prefill_chunk_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Rewrite KV cache capacity (`max_context_length`) and dynamic working sequence
+    (`prefill_chunk_size`) in-memory, matching `bindings/web/src/context.mjs`."""
+    if max_context_length is None and prefill_chunk_size is None:
+        return bundle_doc
+    if max_context_length is not None and int(max_context_length) < 1:
+        raise ValueError(f"max_context_length must be >= 1, got {max_context_length}")
+    if prefill_chunk_size is not None and int(prefill_chunk_size) < 1:
+        raise ValueError(f"prefill_chunk_size must be >= 1, got {prefill_chunk_size}")
+
+    dtype_bytes = {
+        "f32": 4, "float32": 4, "f16": 2, "float16": 2, "bf16": 2, "bfloat16": 2,
+        "i8": 1, "int8": 1, "u8": 1, "uint8": 1, "i16": 2, "u16": 2,
+        "i32": 4, "int32": 4, "i64": 8, "int64": 8,
+    }
+
+    def _eval_sym_expr(expr: Any, dims: Mapping[str, int]) -> Optional[int]:
+        if isinstance(expr, int):
+            return expr
+        if not isinstance(expr, str):
+            return None
+        s = expr.strip()
+        if s in dims:
+            return int(dims[s])
+        try:
+            return int(s)
+        except ValueError:
+            pass
+        # Simple safe integer arithmetic (e.g. "S", "S+1", "2*S")
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_+\-*/() ]+", s):
+            return None
+        env = {k: int(v) for k, v in dims.items()}
+        try:
+            val = eval(s, {"__builtins__": {}}, env)
+            return int(val)
+        except Exception:
+            return None
+
+    new_funcs: Dict[str, Any] = {}
+    for fn_name, fn_doc in bundle_doc["functions"].items():
+        if not isinstance(fn_doc, Mapping):
+            new_funcs[fn_name] = fn_doc
+            continue
+        ops = fn_doc.get("ops") or []
+        kv_ops = [op for op in ops if isinstance(op, Mapping) and op.get("op") == "kv_cache_update"]
+        if not kv_ops:
+            new_funcs[fn_name] = fn_doc
+            continue
+
+        tensors_raw = fn_doc.get("tensors")
+        is_list = isinstance(tensors_raw, list)
+        by_id: Dict[int, Dict[str, Any]] = {}
+        by_name: Dict[str, Dict[str, Any]] = {}
+        if is_list:
+            tensors_copy = [dict(t) if isinstance(t, Mapping) else t for t in tensors_raw]
+            for idx, t in enumerate(tensors_copy):
+                if isinstance(t, dict):
+                    tid = t.get("id", idx)
+                    by_id[int(tid)] = t
+                    if t.get("name"):
+                        by_name[str(t["name"])] = t
+        elif isinstance(tensors_raw, Mapping):
+            tensors_copy = {k: (dict(v) if isinstance(v, Mapping) else v) for k, v in tensors_raw.items()}
+            for k, t in tensors_copy.items():
+                if isinstance(t, dict):
+                    by_name[str(k)] = t
+                    if "id" in t:
+                        by_id[int(t["id"])] = t
+        else:
+            new_funcs[fn_name] = fn_doc
+            continue
+
+        def _resolve_t(ref: Any) -> Optional[Dict[str, Any]]:
+            if isinstance(ref, int):
+                return by_id.get(ref)
+            if isinstance(ref, str):
+                return by_name.get(ref)
+            if isinstance(ref, Mapping):
+                if "id" in ref and int(ref["id"]) in by_id:
+                    return by_id[int(ref["id"])]
+                if ref.get("name") and str(ref["name"]) in by_name:
+                    return by_name[str(ref["name"])]
+            return None
+
+        kv_axes: Dict[int, int] = {}
+        kv_names: Dict[str, int] = {}
+        for op in kv_ops:
+            outs = op.get("outputs") or []
+            if not outs:
+                continue
+            t = _resolve_t(outs[0])
+            if t is None:
+                continue
+            sh = t.get("shape") or t.get("max_shape") or []
+            attrs = op.get("attrs") or {}
+            ax = int(attrs.get("axis", op.get("axis", 2)))
+            if ax < 0:
+                ax += len(sh)
+            if 0 <= ax < len(sh):
+                if "id" in t:
+                    kv_axes[int(t["id"])] = ax
+                if t.get("name"):
+                    kv_names[str(t["name"])] = ax
+
+        max_dims = dict(fn_doc.get("max_dims") or {})
+        seq_sym: Optional[str] = None
+        if prefill_chunk_size is not None:
+            for ref in fn_doc.get("inputs") or []:
+                t = _resolve_t(ref)
+                if not t:
+                    continue
+                dt = str(t.get("dtype", "")).lower()
+                sh = t.get("shape") or t.get("max_shape") or []
+                ss = t.get("sym_shape") or []
+                if dt in ("i64", "int64", "i32", "int32") and sh and len(ss) == len(sh):
+                    if isinstance(ss[-1], str) and ss[-1].isidentifier() and int(sh[-1]) > int(prefill_chunk_size):
+                        seq_sym = ss[-1]
+                        max_dims[seq_sym] = int(prefill_chunk_size)
+                        break
+
+        new_ops = []
+        for op in ops:
+            if isinstance(op, Mapping) and op.get("op") == "kv_cache_update" and max_context_length is not None:
+                op_c = dict(op)
+                attrs_c = dict(op_c.get("attrs") or {})
+                attrs_c["max_len"] = int(max_context_length)
+                op_c["attrs"] = attrs_c
+                new_ops.append(op_c)
+            else:
+                new_ops.append(op)
+
+        def _resize_tensor_dict(t: Dict[str, Any]) -> None:
+            sh = t.get("shape") or t.get("max_shape")
+            if not isinstance(sh, list):
+                return
+            ss = t.get("sym_shape")
+            ax = kv_axes.get(int(t["id"])) if "id" in t else None
+            if ax is None and t.get("name"):
+                ax = kv_names.get(str(t["name"]))
+            new_sh = list(sh)
+            new_ss = list(ss) if isinstance(ss, list) else None
+            changed = False
+            for i, dim in enumerate(sh):
+                if ax is not None and i == ax and max_context_length is not None:
+                    new_sh[i] = int(max_context_length)
+                    if new_ss is not None and i < len(new_ss):
+                        new_ss[i] = int(max_context_length)
+                    changed = True
+                elif seq_sym is not None and new_ss is not None and i < len(new_ss) and isinstance(new_ss[i], str):
+                    if seq_sym in new_ss[i]:
+                        val = _eval_sym_expr(new_ss[i], max_dims)
+                        if val is not None and val > 0:
+                            new_sh[i] = val
+                            changed = True
+            if changed:
+                if "shape" in t:
+                    t["shape"] = new_sh
+                if "max_shape" in t:
+                    t["max_shape"] = new_sh
+                if new_ss is not None:
+                    t["sym_shape"] = new_ss
+                t.pop("arena_offset", None)
+                eb = dtype_bytes.get(str(t.get("dtype", "f32")).lower(), 4)
+                numel = 1
+                for d in new_sh:
+                    numel *= int(d)
+                t["bytes"] = numel * eb
+
+        for t in (tensors_copy if is_list else tensors_copy.values()):
+            if isinstance(t, dict):
+                _resize_tensor_dict(t)
+
+        fn_copy = dict(fn_doc)
+        fn_copy["ops"] = new_ops
+        fn_copy["tensors"] = tensors_copy
+        fn_copy["max_dims"] = max_dims
+        fn_copy["arena_bytes"] = 0
+        fn_copy["naive_bytes"] = 0
+        fn_copy["num_slots"] = 0
+        new_funcs[fn_name] = fn_copy
+
+    out_doc = dict(bundle_doc)
+    out_doc["functions"] = new_funcs
+    if max_context_length is not None:
+        meta = dict(out_doc.get("metadata") or {})
+        meta["max_seq_len"] = int(max_context_length)
+        out_doc["metadata"] = meta
+    return out_doc
+
+
 class Session:
     """Zero-PyTorch Unified Graph IR execution session (single-function v1 & multi-function v2).
 
@@ -302,6 +504,8 @@ class Session:
         enable_graph_capture: bool = True,
         enable_l2_pin: bool = True,
         kv_cache_dtype: Optional[Union[str, int]] = None,
+        max_context_length: Optional[int] = None,
+        prefill_chunk_size: Optional[int] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "Session":
@@ -319,7 +523,11 @@ class Session:
             raise FileNotFoundError(f"Missing model.safetensors: {wp}")
 
         raw_doc = json.loads(gp.read_text(encoding="utf-8"))
-        bundle_doc = _normalize_bundle_doc(raw_doc)
+        bundle_doc = _configure_context_doc(
+            _normalize_bundle_doc(raw_doc),
+            max_context_length=max_context_length,
+            prefill_chunk_size=prefill_chunk_size,
+        )
 
         file_obj = open(wp, "rb")
         mmap_obj: Optional[mmap.mmap] = None
@@ -370,6 +578,8 @@ class Session:
         enable_graph_capture: bool = True,
         enable_l2_pin: bool = True,
         kv_cache_dtype: Optional[Union[str, int]] = None,
+        max_context_length: Optional[int] = None,
+        prefill_chunk_size: Optional[int] = None,
         num_threads: int = 0,
         lib_path: Optional[Union[str, Path]] = None,
     ) -> "Session":
@@ -381,7 +591,11 @@ class Session:
         else:
             raw_doc = json.loads(bytes(graph_json).decode("utf-8"))
 
-        bundle_doc = _normalize_bundle_doc(raw_doc)
+        bundle_doc = _configure_context_doc(
+            _normalize_bundle_doc(raw_doc),
+            max_context_length=max_context_length,
+            prefill_chunk_size=prefill_chunk_size,
+        )
         sessions: Dict[str, _NativeSession] = {}
         try:
             for fn_name, fn_doc in bundle_doc["functions"].items():
@@ -641,6 +855,30 @@ class Session:
         self._streaming_states = None
         self._streaming_tdt_state = None
         self._decode_state.clear()
+
+    @_exclusive
+    def kv_truncate(self, new_len: int, *, fn_name: Optional[str] = None) -> None:
+        """Truncate KV-cache length to `new_len` (zero-alloc rollback for speculative decoding)."""
+        if fn_name is not None:
+            self.get_session(fn_name).kv_truncate(int(new_len))
+        else:
+            for sess in self._sessions.values():
+                sess.kv_truncate(int(new_len))
+
+    def _read_safetensors_i32(self, key: str) -> Optional[np.ndarray]:
+        buf = self._mmap
+        if buf is None or len(buf) < 8:
+            return None
+        hdr_len = struct.unpack_from("<Q", buf, 0)[0]
+        if 8 + hdr_len > len(buf):
+            return None
+        hdr = json.loads(bytes(buf[8 : 8 + hdr_len]).decode("utf-8"))
+        meta = hdr.get(key)
+        if not isinstance(meta, dict):
+            return None
+        off0, off1 = meta["data_offsets"]
+        raw = bytes(buf[8 + hdr_len + off0 : 8 + hdr_len + off1])
+        return np.frombuffer(raw, dtype=np.int32).copy()
 
     # ------------------------------------------------------------------
     # TDT / RNN-T Incremental Greedy Decoder Helpers
@@ -993,24 +1231,33 @@ class Session:
             pf_out = self.call(pf_name, pf_in)
             last_logits = _consume(pf_out, len(prompt_ids))
         else:
-            # Determine if step_fn accepts multi-token prompt in one shot
-            can_batch_prefill = False
+            # Determine chunk capacity for multi-token prompt prefill
+            chunk_cap = 1
             if len(prompt_ids) == 1:
-                can_batch_prefill = True
+                chunk_cap = 1
             elif step_tok_spec is not None:
                 sym_shape = step_tok_spec.get("sym_shape")
                 has_sym = sym_shape and isinstance(sym_shape[-1], str) and sym_shape[-1]
                 max_seq = int(step_tok_spec["shape"][-1]) if step_tok_spec["shape"] else 1
-                if has_sym and max_seq >= len(prompt_ids):
-                    can_batch_prefill = True
+                if has_sym and max_seq > 1:
+                    chunk_cap = max_seq
 
-            if can_batch_prefill:
+            if chunk_cap >= len(prompt_ids):
                 p_arr = _format_prompt_array(prompt_ids, step_tok_spec)
                 base_in: Dict[str, Any] = {**extra_inputs, **states, token_input: p_arr}
                 if pos_input is not None:
                     base_in[pos_input] = _format_pos_array(start_pos, step_pos_spec)
                 out = self.call(step_fn, _filter_inputs_for(step_fn, base_in))
                 last_logits = _consume(out, len(prompt_ids))
+            elif chunk_cap > 1:
+                for p_idx in range(0, len(prompt_ids), chunk_cap):
+                    chunk = prompt_ids[p_idx : p_idx + chunk_cap]
+                    p_arr = _format_prompt_array(chunk, step_tok_spec)
+                    base_in = {**extra_inputs, **states, token_input: p_arr}
+                    if pos_input is not None:
+                        base_in[pos_input] = _format_pos_array(start_pos + p_idx, step_pos_spec)
+                    out = self.call(step_fn, _filter_inputs_for(step_fn, base_in))
+                    last_logits = _consume(out, p_idx + len(chunk))
             else:
                 for p_idx, tok in enumerate(prompt_ids):
                     tok_arr = _format_token_array(tok, step_tok_spec)
@@ -1190,6 +1437,73 @@ class Session:
             temperature=0.0,
             reset=reset,
         )
+
+    @_exclusive
+    def generate_speculative(
+        self,
+        prompt_ids: Sequence[int],
+        *,
+        max_new_tokens: int = 64,
+        draft_tokens: int = 4,
+        ngram_max: int = 4,
+        stop_ids: Optional[Sequence[int]] = None,
+        verify_fn: Optional[str] = None,
+        draft_fn: Optional[str] = None,
+        use_draft: bool = True,
+        token_input: Optional[str] = None,
+        pos_input: Optional[str] = None,
+        logits_output: Optional[str] = None,
+        shortlist_ids: Optional[np.ndarray] = None,
+        reset: bool = True,
+    ) -> Dict[str, Any]:
+        """Lossless C++20 native speculative decoding (Prompt/N-gram Lookup + Self-Speculative Draft + Batched Verify).
+
+        Guaranteed bit-identical greedy output to `generate_greedy(...)`.
+        """
+        pipe = self._doc["pipeline"]
+        spec_meta = pipe.get("speculative") if isinstance(pipe.get("speculative"), Mapping) else {}
+        eff_verify = verify_fn or spec_meta.get("verify_function") or pipe.get("step_function") or self.default_function
+        eff_draft = (
+            (draft_fn or spec_meta.get("draft_function"))
+            if use_draft
+            else None
+        )
+        if eff_draft is not None and eff_draft not in self._sessions:
+            eff_draft = None
+
+        eff_tok_in = token_input or str(pipe.get("token_input", "input_ids"))
+        eff_pos_in = pos_input if pos_input is not None else pipe.get("pos_input", "pos_offset")
+        eff_log_out = logits_output or str(pipe.get("logits_output", "logits"))
+        if stop_ids is None:
+            raw_stop = list(pipe.get("stop_ids") or ())
+            if pipe.get("eos_id") is not None and int(pipe["eos_id"]) not in raw_stop:
+                raw_stop.append(int(pipe["eos_id"]))
+            eff_stop = [int(x) for x in raw_stop]
+        else:
+            eff_stop = [int(x) for x in stop_ids]
+
+        eff_shortlist = shortlist_ids
+        if eff_shortlist is None and eff_draft is not None:
+            sl_key = spec_meta.get("shortlist_ids_weight")
+            if isinstance(sl_key, str) and sl_key:
+                eff_shortlist = self._read_safetensors_i32(sl_key)
+
+        target_s = self.get_session(str(eff_verify))
+        draft_s = self.get_session(str(eff_draft)) if eff_draft is not None else None
+        tokens, stats = target_s.generate_speculative(
+            draft_s,
+            [int(t) for t in prompt_ids],
+            max_new_tokens=int(max_new_tokens),
+            draft_tokens=int(draft_tokens),
+            ngram_max=int(ngram_max),
+            reset_state=bool(reset),
+            stop_ids=eff_stop,
+            token_input=eff_tok_in,
+            pos_input=str(eff_pos_in) if eff_pos_in else None,
+            logits_output=eff_log_out,
+            shortlist_ids=eff_shortlist,
+        )
+        return {"tokens": tokens, "stats": stats}
 
     @_exclusive
     def run_pipeline(

@@ -1345,19 +1345,36 @@ function planAttentionCaches(graph, producers, consumers, views, limit) {
     if (use?.op !== "sdpa" || (use.inputs[1] !== dst && use.inputs[2] !== dst) ||
         use.attrs.layout?.toLowerCase() === "bthd" || normalizeAxis(op.attrs.axis ?? 2, rank) !== rank - 2) continue;
     op.gpuCacheOnly = true;
-    if (op.gpuPage) continue;
     if (use.inputs[1] !== dst || op.gpuTransposeInput || consumers.get(src) !== op ||
         consumers.get(use.inputs[0]) !== use) continue;
     const q = normalized.get(use.inputs[0]), k = normalized.get(src);
     if (!q || !k || !shapesEqual(signature(q), signature(k))) continue;
+    const v = producers.get(use.inputs[2]);
+    const out = tensorMeta.get(dst);
+    const capacity = Number(op.attrs.max_len ?? out.shape[2]);
+    if (op.gpuPage) {
+      const halfBytes = alignUp(capacity * op.gpuPage.bytes, WEBGPU_ALIGN);
+      if (v?.op === "kv_cache_update" && v.gpuPage && v.gpuPage.bits === op.gpuPage.bits &&
+          v.index > op.index && consumers.get(v.outputs[0]) === use &&
+          (producers.get(v.inputs[0])?.index ?? -1) < op.index && normalizeAxis(v.attrs.axis ?? 2, 4) === 2 &&
+          tensorMeta.get(v.outputs[0]).dtype === "F32" && shapesEqual(tensorMeta.get(v.outputs[0]).shape, out.shape) &&
+          Number(v.attrs.max_len ?? out.shape[2]) === capacity && Boolean(v.attrs.ring) === Boolean(op.attrs.ring) &&
+          out.shape[3] <= 128 && !(out.shape[3] % 64) && use.inputs.length === 3 &&
+          !use.weights.attn_mask && tensorMeta.get(use.outputs[0]).dtype === "F32" &&
+          2 * halfBytes <= limit) {
+        v.gpuValueFor = op.index;
+        q.gpuInlineSkipSlot = op.index;
+        k.gpuInlineSkipSlot = op.index;
+        use.gpuInlineKV = { q, k, v };
+        pairs++;
+      }
+      continue;
+    }
     q.gpuPairSkip = true;
     views.set(k.outputs[0], k.inputs[0]);
     op.gpuRopePair = { q, k };
     // Pack a compatible value ring in the second half of this binding.
     // Keep its normal commit for active shapes or cursors that diverge.
-    const v = producers.get(use.inputs[2]);
-    const out = tensorMeta.get(dst);
-    const capacity = Number(op.attrs.max_len ?? out.shape[2]);
     const bytes = alignUp(out.shape[0] * out.shape[1] * capacity * out.shape[3] * 4, WEBGPU_ALIGN);
     if (v?.op === "kv_cache_update" && v.index > op.index && consumers.get(v.outputs[0]) === use &&
         (producers.get(v.inputs[0])?.index ?? -1) < op.index && normalizeAxis(v.attrs.axis ?? 2, 4) === 2 &&
@@ -3442,15 +3459,13 @@ fn decode_squares(i: u32) -> vec4<f32> {
 }
 
 // Each stripe prepares both heads in shared memory. The first stripe of
-// one query per GQA group writes the new cache row. All stripes read that
-// row locally, so no workgroup waits for a cache write from another.
-fn decode_prepare(head: u32, kv: u32, last: u32, tid: u32, shard: u32) {
+// one query per GQA group writes the new cache row (FP32, INT8, or INT4).
+// All stripes read that row locally, so no workgroup waits on another.
+fn decode_prepare(head: u32, kv: u32, last_row: u32, tid: u32, shard: u32) {
     let save = shard == 0u && head % (U.p1 / U.p2) == 0u;
     let key = tid >= 64u;
     let lane = tid & 63u;
     let d = U.p5;
-    // Each query element is read by the same invocation that may later
-    // overwrite it. Keep rotary pairs in shared memory through the fold.
     if (tid < d) {
         wg_q[tid] = bitcast<f32>(arena_read(U.p7 + head * d + tid));
         wg_q[tid + 128u] = bitcast<f32>(arena_read(U.p8 + kv * d + tid));
@@ -3488,10 +3503,143 @@ fn decode_prepare(head: u32, kv: u32, last: u32, tid: u32, shard: u32) {
         }
     }
     workgroupBarrier();
-    if (save && tid < d) {
-        scratch_out[last + tid] = bitcast<u32>(wg_q[128u + tid]);
-        scratch_out[arrayLength(&scratch_out) / 2u + last + tid] = arena_read(U.p9 + kv * d + tid);
+    if (save) {
+        let v_half = arrayLength(&scratch_out) / 2u;
+        if (KV_BITS == 0u) {
+            if (tid < d) {
+                let last = last_row * d;
+                scratch_out[last + tid] = bitcast<u32>(wg_q[128u + tid]);
+                scratch_out[v_half + last + tid] = arena_read(U.p9 + kv * d + tid);
+            }
+        } else if (KV_BITS == 8u) {
+            if (tid < d) {
+                sdpa_tile[tid] = bitcast<f32>(arena_read(U.p9 + kv * d + tid));
+            }
+            workgroupBarrier();
+            if (tid < 64u) {
+                var kp = 0.0;
+                var vp = 0.0;
+                for (var i = tid; i < d; i += 64u) {
+                    kp = max(kp, abs(wg_q[128u + i]));
+                    vp = max(vp, abs(sdpa_tile[i]));
+                }
+                sdpa_weight[tid] = kp;
+                sdpa_weight[64u + tid] = vp;
+            }
+            workgroupBarrier();
+            for (var n = 32u; n > 0u; n >>= 1u) {
+                if (tid < n) {
+                    sdpa_weight[tid] = max(sdpa_weight[tid], sdpa_weight[tid + n]);
+                    sdpa_weight[64u + tid] = max(sdpa_weight[64u + tid], sdpa_weight[64u + tid + n]);
+                }
+                workgroupBarrier();
+            }
+            let k_scale = sdpa_weight[0] / 127.0;
+            let v_scale = sdpa_weight[64u] / 127.0;
+            let row_words = 1u + (KV_K_STRIDE + 3u) / 4u;
+            let k_dst = last_row * row_words;
+            let v_dst = v_half + k_dst;
+            let first = tid * 4u;
+            if (first < d) {
+                if (tid == 0u) {
+                    scratch_out[k_dst] = bitcast<u32>(k_scale);
+                    scratch_out[v_dst] = bitcast<u32>(v_scale);
+                }
+                var k_pack = 0u;
+                var v_pack = 0u;
+                for (var j = 0u; j < 4u && first + j < d; j++) {
+                    let kx = wg_q[128u + first + j];
+                    let kv_f = select(0.0, abs(kx) / k_scale, k_scale > 0.0);
+                    let klo = floor(kv_f);
+                    let kq = i32(sign(kx) * min(127.0, klo + select(0.0, 1.0, kv_f - klo >= 0.5)));
+                    k_pack |= (bitcast<u32>(kq) & 255u) << (j * 8u);
+
+                    let vx = sdpa_tile[first + j];
+                    let vv_f = select(0.0, abs(vx) / v_scale, v_scale > 0.0);
+                    let vlo = floor(vv_f);
+                    let vq = i32(sign(vx) * min(127.0, vlo + select(0.0, 1.0, vv_f - vlo >= 0.5)));
+                    v_pack |= (bitcast<u32>(vq) & 255u) << (j * 8u);
+                }
+                scratch_out[k_dst + 1u + tid] = k_pack;
+                scratch_out[v_dst + 1u + tid] = v_pack;
+            }
+        } else {
+            // KV_BITS == 4u: 16-component groups with BF16 (scale, outlier) header and -8 outlier code.
+            if (tid < d) {
+                sdpa_tile[tid] = bitcast<f32>(arena_read(U.p9 + kv * d + tid));
+            }
+            workgroupBarrier();
+            let first = tid * 8u;
+            let groups = (KV_K_STRIDE + 15u) / 16u;
+            let row_words = groups + (KV_K_STRIDE + 7u) / 8u;
+            let k_dst = last_row * row_words;
+            let v_dst = v_half + k_dst;
+            if (first < d) {
+                let begin = first & ~15u;
+                let end_g = min(d, begin + 16u);
+                var k_peak = 0.0;
+                var k_outl = 0.0;
+                var k_spec = begin;
+                var v_peak = 0.0;
+                var v_outl = 0.0;
+                var v_spec = begin;
+                for (var j = begin; j < end_g; j++) {
+                    let kx = wg_q[128u + j];
+                    if (abs(kx) > abs(k_outl)) { k_peak = abs(k_outl); k_outl = kx; k_spec = j; }
+                    else { k_peak = max(k_peak, abs(kx)); }
+                    let vx = sdpa_tile[j];
+                    if (abs(vx) > abs(v_outl)) { v_peak = abs(v_outl); v_outl = vx; v_spec = j; }
+                    else { v_peak = max(v_peak, abs(vx)); }
+                }
+                let k_scale = k_peak / 7.0;
+                let v_scale = v_peak / 7.0;
+                if ((first & 15u) == 0u) {
+                    scratch_out[k_dst + (first >> 4u)] = as_bf16(k_scale) | (as_bf16(k_outl) << 16u);
+                    scratch_out[v_dst + (first >> 4u)] = as_bf16(v_scale) | (as_bf16(v_outl) << 16u);
+                }
+                var k_pack = 0u;
+                var v_pack = 0u;
+                for (var j = 0u; j < 8u && first + j < d; j++) {
+                    let kx = wg_q[128u + first + j];
+                    let kv_f = select(0.0, abs(kx) / k_scale, k_scale > 0.0);
+                    let klo = floor(kv_f);
+                    var kq = i32(sign(kx) * min(7.0, klo + select(0.0, 1.0, kv_f - klo >= 0.5)));
+                    if (k_spec == first + j && k_outl != 0.0) { kq = -8; }
+                    k_pack |= (bitcast<u32>(kq) & 15u) << (j * 4u);
+
+                    let vx = sdpa_tile[first + j];
+                    let vv_f = select(0.0, abs(vx) / v_scale, v_scale > 0.0);
+                    let vlo = floor(vv_f);
+                    var vq = i32(sign(vx) * min(7.0, vlo + select(0.0, 1.0, vv_f - vlo >= 0.5)));
+                    if (v_spec == first + j && v_outl != 0.0) { vq = -8; }
+                    v_pack |= (bitcast<u32>(vq) & 15u) << (j * 4u);
+                }
+                scratch_out[k_dst + groups + tid] = k_pack;
+                scratch_out[v_dst + groups + tid] = v_pack;
+            }
+        }
     }
+}
+
+fn kv_read_k(word_idx: u32) -> u32 {
+    if (DECODE_INLINE) { return scratch_out[word_idx]; }
+    return w1[word_idx];
+}
+
+fn kv_read_v(word_idx: u32) -> u32 {
+    if (DECODE_INLINE) { return scratch_out[arrayLength(&scratch_out) / 2u + word_idx]; }
+    return w2[word_idx];
+}
+
+fn decode_v_quant(row_idx: u32, row_words: u32, hdr_off: u32, word_off: u32, shift: u32) -> f32 {
+    let base = row_idx * row_words;
+    let hdr = kv_read_v(base + hdr_off);
+    let word = kv_read_v(base + word_off);
+    let code = extractBits(bitcast<i32>(word), shift, KV_BITS);
+    if (KV_BITS == 4u) {
+        return select(bitcast<f32>(hdr << 16u) * f32(code), bitcast<f32>(hdr & 0xffff0000u), code == -8);
+    }
+    return bitcast<f32>(hdr) * f32(code);
 }
 
 fn decode_q(i: u32) -> f32 {
@@ -3533,8 +3681,9 @@ fn save_partial(i: u32, value: f32) {
     else { scratch_out[i] = bitcast<u32>(value); }
 }
 
-// One query and contiguous F32 keys and values permit direct addressing.
-// Merge 16-key stripes in local memory before spilling partial results.
+// One query and contiguous keys/values (FP32, INT8, or INT4) permit direct
+// addressing. Vectorized u32-word INT8/INT4 unpacking eliminates per-element
+// divisions and redundant header loads.
 @compute @workgroup_size(DECODE_THREADS)
 fn sdpa_decode_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) tid: u32) {
     if (wg.y >= U.p0 * U.p1) { return; }
@@ -3545,7 +3694,7 @@ fn sdpa_decode_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
         kbase = bhkv * U.p13 * U.p5;
         vbase = kbase;
     }
-    let last = kbase + (U.p4 - 1u) * U.p5;
+    let last_row = bhkv * U.p13 + (U.p4 - 1u);
     let dim = U.p5;
     let width = U.p6;
     let first = wg.z * (DECODE_THREADS / 8u);
@@ -3560,12 +3709,31 @@ fn sdpa_decode_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let raw = U.p9 + bhkv * width + col;
     var v: array<vec4<f32>, 4>;
     if (col < width && stripe_first + select(0u, 1u, DECODE_INLINE) < U.p4) {
-        for (var i = 0u; i < 4u; i++) {
-            let j = 4u * i;
-            v[i] = vec4<f32>(
-                decode_v(row + min(j, limit) * width), decode_v(row + min(j + 1u, limit) * width),
-                decode_v(row + min(j + 2u, limit) * width), decode_v(row + min(j + 3u, limit) * width)
-            );
+        if (KV_BITS != 0u) {
+            let v_row_base = select(bhkv * U.p14 + U.p9, bhkv * U.p13, DECODE_INLINE) + stripe_row;
+            let v_elems = select(4u, 8u, KV_BITS == 4u);
+            let v_groups = select(1u, (KV_V_STRIDE + 15u) / 16u, KV_BITS == 4u);
+            let v_row_words = v_groups + (KV_V_STRIDE + v_elems - 1u) / v_elems;
+            let v_hdr_off = select(0u, col >> 4u, KV_BITS == 4u);
+            let v_word_off = v_groups + select(col >> 2u, col >> 3u, KV_BITS == 4u);
+            let v_shift = select((col & 3u) * 8u, (col & 7u) * 4u, KV_BITS == 4u);
+            for (var i = 0u; i < 4u; i++) {
+                let j = 4u * i;
+                v[i] = vec4<f32>(
+                    decode_v_quant(v_row_base + min(j, limit), v_row_words, v_hdr_off, v_word_off, v_shift),
+                    decode_v_quant(v_row_base + min(j + 1u, limit), v_row_words, v_hdr_off, v_word_off, v_shift),
+                    decode_v_quant(v_row_base + min(j + 2u, limit), v_row_words, v_hdr_off, v_word_off, v_shift),
+                    decode_v_quant(v_row_base + min(j + 3u, limit), v_row_words, v_hdr_off, v_word_off, v_shift)
+                );
+            }
+        } else {
+            for (var i = 0u; i < 4u; i++) {
+                let j = 4u * i;
+                v[i] = vec4<f32>(
+                    decode_v(row + min(j, limit) * width), decode_v(row + min(j + 1u, limit) * width),
+                    decode_v(row + min(j + 2u, limit) * width), decode_v(row + min(j + 3u, limit) * width)
+                );
+            }
         }
     }
     if (DECODE_INLINE) {
@@ -3576,40 +3744,117 @@ fn sdpa_decode_op(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
                 v[i] = select(v[i], y, j == vec4<u32>(tail));
             }
         }
-        decode_prepare(wg.y, bhkv, last, tid, wg.z);
+        decode_prepare(wg.y, bhkv, last_row, tid, wg.z);
     }
-    var lo = vec4<f32>(0.0);
-    var hi = vec4<f32>(0.0);
+    var lane_sum = 0.0;
     if (tk < U.p4) {
-        let packed = select(dim, dim & ~63u, SDPA_TAIL);
-        for (var j = tid & 7u; j < packed; j += 64u) {
-            let q = select(U.p7 + wg.y * dim, 0u, DECODE_INLINE) + j;
-            let k = kbase + tk * dim + j;
-            let q0 = vec4<f32>(decode_q(q), decode_q(q + 8u), decode_q(q + 16u), decode_q(q + 24u));
-            let q1 = vec4<f32>(decode_q(q + 32u), decode_q(q + 40u), decode_q(q + 48u), decode_q(q + 56u));
-            var k0: vec4<f32>;
-            var k1: vec4<f32>;
-            if (DECODE_INLINE && tk + 1u == U.p4) {
-                let z = 128u + j;
-                k0 = vec4<f32>(wg_q[z], wg_q[z + 8u], wg_q[z + 16u], wg_q[z + 24u]);
-                k1 = vec4<f32>(wg_q[z + 32u], wg_q[z + 40u], wg_q[z + 48u], wg_q[z + 56u]);
+        let q_base = select(U.p7 + wg.y * dim, 0u, DECODE_INLINE);
+        let lane = tid & 7u;
+        if (KV_BITS != 0u && !(DECODE_INLINE && tk + 1u == U.p4)) {
+            let k_row_idx = select(bhkv * U.p13 + U.p8, bhkv * U.p13, DECODE_INLINE) + tk;
+            if (KV_BITS == 8u) {
+                let k_words = (KV_K_STRIDE + 3u) / 4u;
+                let k_base = k_row_idx * (1u + k_words);
+                let k_scale = bitcast<f32>(kv_read_k(k_base));
+                var acc_q = 0.0;
+                for (var w = lane; w < k_words; w += 8u) {
+                    let word = bitcast<i32>(kv_read_k(k_base + 1u + w));
+                    let c0 = w * 4u;
+                    if (!SDPA_TAIL || c0 + 3u < dim) {
+                        let qv = vec4<f32>(decode_q(q_base + c0), decode_q(q_base + c0 + 1u),
+                                           decode_q(q_base + c0 + 2u), decode_q(q_base + c0 + 3u));
+                        let kv = vec4<f32>(
+                            f32(extractBits(word, 0u, 8u)), f32(extractBits(word, 8u, 8u)),
+                            f32(extractBits(word, 16u, 8u)), f32(extractBits(word, 24u, 8u))
+                        );
+                        acc_q += dot(qv, kv);
+                    } else {
+                        for (var b = 0u; b < 4u && c0 + b < dim; b++) {
+                            acc_q = fma(decode_q(q_base + c0 + b), f32(extractBits(word, b * 8u, 8u)), acc_q);
+                        }
+                    }
+                }
+                lane_sum = acc_q * k_scale;
             } else {
-                k0 = vec4<f32>(decode_k(k), decode_k(k + 8u), decode_k(k + 16u), decode_k(k + 24u));
-                k1 = vec4<f32>(decode_k(k + 32u), decode_k(k + 40u), decode_k(k + 48u), decode_k(k + 56u));
+                // KV_BITS == 4u: 16-element groups (1 header + 2 packed u32 words per group).
+                let k_groups = (KV_K_STRIDE + 15u) / 16u;
+                let k_row_words = k_groups + (KV_K_STRIDE + 7u) / 8u;
+                let k_base = k_row_idx * k_row_words;
+                var acc_q = 0.0;
+                for (var g = lane; g < k_groups; g += 8u) {
+                    let hdr = kv_read_k(k_base + g);
+                    let sc = bitcast<f32>(hdr << 16u);
+                    let outl = bitcast<f32>(hdr & 0xffff0000u);
+                    let c0 = g * 16u;
+                    let w0 = bitcast<i32>(kv_read_k(k_base + k_groups + g * 2u));
+                    if (!SDPA_TAIL || c0 + 15u < dim) {
+                        let w1 = bitcast<i32>(kv_read_k(k_base + k_groups + g * 2u + 1u));
+                        let i0 = vec4<i32>(extractBits(w0, 0u, 4u), extractBits(w0, 4u, 4u), extractBits(w0, 8u, 4u), extractBits(w0, 12u, 4u));
+                        let i1 = vec4<i32>(extractBits(w0, 16u, 4u), extractBits(w0, 20u, 4u), extractBits(w0, 24u, 4u), extractBits(w0, 28u, 4u));
+                        let i2 = vec4<i32>(extractBits(w1, 0u, 4u), extractBits(w1, 4u, 4u), extractBits(w1, 8u, 4u), extractBits(w1, 12u, 4u));
+                        let i3 = vec4<i32>(extractBits(w1, 16u, 4u), extractBits(w1, 20u, 4u), extractBits(w1, 24u, 4u), extractBits(w1, 28u, 4u));
+                        let v_sc = vec4<f32>(sc);
+                        let v_ol = vec4<f32>(outl);
+                        let neg8 = vec4<i32>(-8);
+                        let kv0 = select(vec4<f32>(i0) * v_sc, v_ol, i0 == neg8);
+                        let kv1 = select(vec4<f32>(i1) * v_sc, v_ol, i1 == neg8);
+                        let kv2 = select(vec4<f32>(i2) * v_sc, v_ol, i2 == neg8);
+                        let kv3 = select(vec4<f32>(i3) * v_sc, v_ol, i3 == neg8);
+                        let q0 = vec4<f32>(decode_q(q_base + c0), decode_q(q_base + c0 + 1u), decode_q(q_base + c0 + 2u), decode_q(q_base + c0 + 3u));
+                        let q1 = vec4<f32>(decode_q(q_base + c0 + 4u), decode_q(q_base + c0 + 5u), decode_q(q_base + c0 + 6u), decode_q(q_base + c0 + 7u));
+                        let q2 = vec4<f32>(decode_q(q_base + c0 + 8u), decode_q(q_base + c0 + 9u), decode_q(q_base + c0 + 10u), decode_q(q_base + c0 + 11u));
+                        let q3 = vec4<f32>(decode_q(q_base + c0 + 12u), decode_q(q_base + c0 + 13u), decode_q(q_base + c0 + 14u), decode_q(q_base + c0 + 15u));
+                        acc_q += (dot(q0, kv0) + dot(q1, kv1)) + (dot(q2, kv2) + dot(q3, kv3));
+                    } else {
+                        for (var b = 0u; b < 8u && c0 + b < dim; b++) {
+                            let code = extractBits(w0, b * 4u, 4u);
+                            acc_q = fma(decode_q(q_base + c0 + b), select(sc * f32(code), outl, code == -8), acc_q);
+                        }
+                        if (c0 + 8u < dim) {
+                            let w1 = bitcast<i32>(kv_read_k(k_base + k_groups + g * 2u + 1u));
+                            for (var b = 0u; b < 8u && c0 + 8u + b < dim; b++) {
+                                let code = extractBits(w1, b * 4u, 4u);
+                                acc_q = fma(decode_q(q_base + c0 + 8u + b), select(sc * f32(code), outl, code == -8), acc_q);
+                            }
+                        }
+                    }
+                }
+                lane_sum = acc_q;
             }
-            lo = fma(q0, k0, lo);
-            hi = fma(q1, k1, hi);
-        }
-        if (SDPA_TAIL) {
-            for (var j = packed + (tid & 7u); j < dim; j += 8u) {
-                let q = U.p7 + wg.y * dim + j;
-                lo.x = fma(decode_q(q), decode_k(kbase + tk * dim + j), lo.x);
+        } else {
+            var lo = vec4<f32>(0.0);
+            var hi = vec4<f32>(0.0);
+            let packed = select(dim, dim & ~63u, SDPA_TAIL);
+            for (var j = lane; j < packed; j += 64u) {
+                let q = q_base + j;
+                let k = kbase + tk * dim + j;
+                let q0 = vec4<f32>(decode_q(q), decode_q(q + 8u), decode_q(q + 16u), decode_q(q + 24u));
+                let q1 = vec4<f32>(decode_q(q + 32u), decode_q(q + 40u), decode_q(q + 48u), decode_q(q + 56u));
+                var k0: vec4<f32>;
+                var k1: vec4<f32>;
+                if (DECODE_INLINE && tk + 1u == U.p4) {
+                    let z = 128u + j;
+                    k0 = vec4<f32>(wg_q[z], wg_q[z + 8u], wg_q[z + 16u], wg_q[z + 24u]);
+                    k1 = vec4<f32>(wg_q[z + 32u], wg_q[z + 40u], wg_q[z + 48u], wg_q[z + 56u]);
+                } else {
+                    k0 = vec4<f32>(decode_k(k), decode_k(k + 8u), decode_k(k + 16u), decode_k(k + 24u));
+                    k1 = vec4<f32>(decode_k(k + 32u), decode_k(k + 40u), decode_k(k + 48u), decode_k(k + 56u));
+                }
+                lo = fma(q0, k0, lo);
+                hi = fma(q1, k1, hi);
             }
+            if (SDPA_TAIL) {
+                for (var j = packed + lane; j < dim; j += 8u) {
+                    let q = q_base + j;
+                    lo.x = fma(decode_q(q), decode_k(kbase + tk * dim + j), lo.x);
+                }
+            }
+            let four = lo + hi;
+            let two = four.xy + four.zw;
+            lane_sum = two.x + two.y;
         }
     }
-    let four = lo + hi;
-    let two = four.xy + four.zw;
-    decode_sums[tid] = two.x + two.y;
+    decode_sums[tid] = lane_sum;
     workgroupBarrier();
     if (tid < DECODE_THREADS / 8u) {
         let i = tid * 8u;
@@ -5288,6 +5533,8 @@ export class WebGpuGraphSession extends KiriWebSession {
     this._gpuPrepared = null;
     this._gpuTransfers = null;
     this._kvConsumers = [];
+    this._kvCopyEnc = null;
+    this._kvRetiredBufs = [];
   }
 
   static async create(rawGraph, safetensorsBuffer, options, resources) {
@@ -5977,7 +6224,7 @@ export class WebGpuGraphSession extends KiriWebSession {
         { binding: 1, resource: whole ? this._arenaBindings[0]
           : arenaBuf.buffer ? this._directSlice(arenaBuf) : { buffer: arenaBuf } },
         { binding: 2, resource: { buffer: w0Buf || this._gpuDummyBuf } },
-        { binding: 3, resource: { buffer: w1Buf || this._gpuDummyBuf } },
+        { binding: 3, resource: w1Buf?.buffer ? w1Buf : { buffer: w1Buf || this._gpuDummyBuf } },
         { binding: 4, resource: w2Buf?.buffer ? w2Buf : { buffer: w2Buf || this._gpuDummyBuf } },
         { binding: 5, resource: scratchOutBuf?.buffer ? this._directSlice(scratchOutBuf)
           : scratchOutBuf ? { buffer: scratchOutBuf } : { buffer: this._gpuDummyRwBuf, size: 4 } },
@@ -6502,7 +6749,9 @@ export class WebGpuGraphSession extends KiriWebSession {
         const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wBuf, rope?.cosBuf, rope?.freqBuf ?? rope?.sinBuf, outScratchBuf);
         const step = {
           kind: "graph",
-          skip: op.gpuPreRms ? () => op.gpuPreRms.enabled : null,
+          skip: op.gpuInlineSkipSlot != null
+            ? () => Boolean(op.gpuPreRms?.enabled || this._gpuKvSlotByOp.get(op.gpuInlineSkipSlot)?.inline)
+            : (op.gpuPreRms ? () => op.gpuPreRms.enabled : null),
           pipeline: null,
           bindGroup: bg,
           gx: 1,
@@ -7390,7 +7639,7 @@ export class WebGpuGraphSession extends KiriWebSession {
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
         if (!parent && slotBuf) this._gpuOwnedBufs.push(slotBuf);
-        const binding = parent ? { buffer: slotBuf, offset: slotBuf.size / 2, size: slotBuf.size / 2 } : slotBuf;
+        const binding = parent && slotBuf ? { buffer: slotBuf, offset: slotBuf.size / 2, size: slotBuf.size / 2 } : slotBuf;
 
         const dtMode = out0.dtype === "F16" ? 1 : out0.dtype === "I64" ? 2 : 0;
         const slot = {
@@ -7646,15 +7895,18 @@ export class WebGpuGraphSession extends KiriWebSession {
         const uRec = this._allocGraphUniform(keySlot || valueSlot);
         const pair = op.gpuInlineKV;
         let inline;
-        if (pair && keySlot && valueSlot && keySlot.buf === valueSlot.buf) {
+        if (pair && keySlot && valueSlot && (keySlot.buf === valueSlot.buf || keySlot.pairedChild === valueSlot)) {
           const { q, k, v } = pair;
           const rope = this._ropeParams(q.gpuRope);
           const weight = n => this._getGpuWeightF32(n.weights.weight || n.weights.gamma);
           const offset = n => allocs.get(n.inputs[0]).offset >>> 2;
+          const wq = weight(q), wk = weight(k);
           inline = {
-            q: offset(q), k: offset(k), v: offset(v),
+            q: offset(q), k: offset(k), v: offset(v), wq, wk,
             eps: Number(q.attrs.eps ?? 1e-6), rot: q.gpuRope.attrs.rotary_dim, rope,
-            bindGroup: this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, weight(q), weight(k), rope.freqBuf, keySlot.buf),
+            bindGroup: keySlot.buf
+              ? this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, wq, wk, rope.freqBuf, keySlot.buf)
+              : null,
             merge: this._makeGraphBindGroup(uRec.uBuf, this._kernelArenaSlice(out0), null, null, null, this._kernelArenaSlice(in0)),
           };
         }
@@ -7740,8 +7992,15 @@ export class WebGpuGraphSession extends KiriWebSession {
 
             step.queryRows = Tq;
             if (op.gpuPage) {
-              this._pages.attention(this, op, step, merge, keySlot, valueSlot, maskBuf, uRec,
-                [B, Hq, Hkv, Tq, Tkv, Dh, Dv, in0W, dstW], flags, maskAlloc ? maskAlloc.offset >>> 2 : 0, scale);
+              const infoInline = this._pages.attention(this, op, step, merge, keySlot, valueSlot, maskBuf, uRec,
+                [B, Hq, Hkv, Tq, Tkv, Dh, Dv, in0W, dstW], flags, maskAlloc ? maskAlloc.offset >>> 2 : 0, scale,
+                inline, in0);
+              if (infoInline?.inline) {
+                decodeKeys = infoInline.stripe;
+                replayLimit = infoInline.cap;
+              } else {
+                replayLimit = 0;
+              }
               return;
             }
             const tiled = supportsAttentionTile(Dh, Dv);
@@ -7775,7 +8034,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             // the live, private query allocation for the partial rows.
             const rows = B * Hq;
             const inlineCapacity = !inline || rows > 32 ? 1
-              : Math.max(1, Math.floor(Math.min(256, in0.size / (4 * (Dv + 2))) / rows));
+              : Math.max(1, Math.min(128, Math.floor(in0.size / (4 * (Dv + 2) * rows))));
             const commit = inline && decode && !tail && shards <= inlineCapacity && Dh === Dv && Dh <= 128 &&
               keySlot.valuesWritten && keySlot.tNew === 1 && valueSlot.tNew === 1 &&
               !keySlot.start && !valueSlot.start && keySlot.writePos + 1 === Tkv;
@@ -7837,8 +8096,36 @@ export class WebGpuGraphSession extends KiriWebSession {
           },
         };
         if (keySlot || valueSlot) this._kvConsumers.push(() => {
-          // Before a ring wraps, only the number of keys and its split
-          // count change. Reuse the shape checks and pipeline from update.
+          // Before a ring wraps or a paged slab doubles, only Tkv and shards
+          // change. Reuse the compiled pipeline and bind groups in O(1).
+          if (op.gpuPage) {
+            if (!replayLimit || !keySlot.inline || keySlot.start || valueSlot.start ||
+                keySlot.curLen !== valueSlot.curLen || !keySlot.curLen ||
+                keySlot.curLen > replayLimit || keySlot.blocks.length !== 1 ||
+                !keySlot.blocks[0].inlineRec || decodeKeys !== stripeSize(keySlot.curLen, step.gy)) {
+              const pipeline = step.pipeline, shards = step.gz, direct = step.direct, wasInline = keySlot.inline;
+              step.update();
+              if (wasInline && !keySlot.inline) {
+                keySlot.commitPage?.();
+                valueSlot?.commitPage?.();
+              }
+              if (pipeline !== step.pipeline || shards !== step.gz || direct !== step.direct || wasInline !== keySlot.inline) {
+                this._gpuPrepared = null;
+              }
+              return;
+            }
+            uRec.dv.setUint32(4 * 4, keySlot.curLen, true);
+            const shards = ceilDiv(keySlot.curLen, decodeKeys);
+            const direct = shards === 1;
+            if (step.gz !== shards || step.direct !== direct) {
+              this._gpuPrepared = null;
+              step.gz = step.grid[2] = shards;
+              step.direct = direct;
+              keySlot.blocks[0].inlineRec.gz = shards;
+              uRec.dv.setUint32(12 * 4, shards, true);
+            }
+            return;
+          }
           if (!replayLimit || keySlot.start || valueSlot.start || keySlot.curLen !== valueSlot.curLen ||
               !keySlot.curLen || keySlot.curLen > replayLimit || decodeKeys !== stripeSize(keySlot.curLen, step.gy)) {
             const pipeline = step.pipeline, shards = step.gz;
@@ -8692,6 +8979,21 @@ export class WebGpuGraphSession extends KiriWebSession {
   // Dynamic Shape Propagation (Zero Arena Reallocation)
   // --------------------------------------------------------------------------
 
+  _kvCopyEncoder() {
+    return this._kvCopyEnc ??= this._webgpu.device.createCommandEncoder({ label: "kiri_kv_grow" });
+  }
+
+  _flushKvCopies() {
+    if (!this._kvCopyEnc) return;
+    const enc = this._kvCopyEnc;
+    this._kvCopyEnc = null;
+    this._webgpu.device.queue.submit([enc.finish()]);
+    for (const buf of this._kvRetiredBufs) {
+      try { buf.destroy(); } catch {}
+    }
+    this._kvRetiredBufs.length = 0;
+  }
+
   _kvStats() {
     let live = 0, capacity = 0, count = 0, total = 0;
     for (const slot of this._gpuKvSlots) {
@@ -8699,7 +9001,9 @@ export class WebGpuGraphSession extends KiriWebSession {
         total += ceilDiv(slot.maxLen, this._pages.size);
         capacity += slot.maxLen * slot.pageBytes;
         count += slot.pages.length;
-        for (const block of slot.blocks) live += block.buffer.size;
+        for (const block of slot.blocks) {
+          live += (slot.pairedChild || slot.parentSlot) ? block.halfBytes : block.buffer.size;
+        }
       } else if (slot.binding === slot.buf) {
         capacity += slot.buf.size;
         live += slot.buf.size;
@@ -8731,9 +9035,13 @@ export class WebGpuGraphSession extends KiriWebSession {
         this._advanceKvSlot(slot, slot.tNew);
         this._activeShapes.get(slot.outputName)[slot.axis] = slot.curLen || slot.tNew;
         // Commit grid and input extents are unchanged. Only p6 moves.
-        if (slot.pages) slot.commitPage();
-        else slot.commit.dv.setUint32(6 * 4, slot.writePos, true);
+        if (slot.pages) {
+          if (!slot.inline && !slot.parentSlot?.inline) slot.commitPage();
+        } else {
+          slot.commit.dv.setUint32(6 * 4, slot.writePos, true);
+        }
       }
+      this._flushKvCopies();
       for (const advance of this._kvConsumers) advance();
       this._flushGraphUniforms(true);
       return;
@@ -8808,6 +9116,7 @@ export class WebGpuGraphSession extends KiriWebSession {
 
     // 3. Update pre-allocated WebGPU uniforms & dispatch grid sizes in-place (ZERO allocations!)
     if (this.backend === "webgpu") {
+      this._flushKvCopies();
       for (const step of this._gpuCompiledOps) {
         if (typeof step.update === "function") {
           step.update();
@@ -8939,7 +9248,43 @@ export class WebGpuGraphSession extends KiriWebSession {
       slot.start = 0;
       slot.writePos = 0;
     }
+    this._kvReplayReady = false;
     this._shapesDirty = true;
+  }
+
+  _kvTruncateWebGPU(newLen) {
+    const target = Math.trunc(Number(newLen));
+    if (!Number.isFinite(target) || target < 0) {
+      throw new RangeError(`kvTruncate requires a non-negative integer, got ${newLen}`);
+    }
+    if (target === 0) {
+      this._resetWebGPU();
+      return;
+    }
+    let changed = false;
+    for (const slot of this._gpuKvSlots) {
+      if (target < slot.curLen) {
+        const delta = slot.curLen - target;
+        slot.curLen = target;
+        slot.newLen = target;
+        slot.position = Math.max(0, slot.position - delta);
+        slot.writePos = slot.maxLen > 0 ? ((slot.start + target) % slot.maxLen) : target;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this._kvReplayReady = false;
+      this._gpuPrepared = this._gpuTransfers = null;
+      this._shapesDirty = true;
+    }
+  }
+
+  _kvLengthWebGPU() {
+    return this._gpuKvSlots.length > 0 ? this._gpuKvSlots[0].curLen : 0;
+  }
+
+  _kvCapacityWebGPU() {
+    return this._gpuKvSlots.length > 0 ? this._gpuKvSlots[0].maxLen : 1000000;
   }
 
   _gpuDecoder(tokenInput, posInput, logitsOutput) {
@@ -9103,6 +9448,9 @@ export class WebGpuGraphSession extends KiriWebSession {
   }
 
   _destroyWebGPU() {
+    this._kvCopyEnc = null;
+    for (const buf of this._kvRetiredBufs) { try { buf.destroy(); } catch {} }
+    this._kvRetiredBufs.length = 0;
     this._releaseReadbacks();
     this._pages?.reset(this);
     for (const buf of this._gpuOwnedBufs) {
@@ -9291,7 +9639,9 @@ export class WebGpuGraphSession extends KiriWebSession {
   // No commands are submitted and no positions advance until the next
   // run. Dynamic shape or attention grid changes discard the recording.
   _prepareNextGraph(tiles) {
-    if (this._destroyPending || this._pages) return;
+    if (this._destroyPending) return;
+    if (this._pages && this._gpuKvSlots.some(s =>
+        !s.blocks || s.blocks.length !== 1 || s.start || s.curLen >= s.blocks[0].rows)) return;
     if (this._hasKvCacheOps) {
       if (!this._kvReplayReady || this._gpuKvSlots.some(s => s.tNew !== 1)) return;
     } else if (this._gpuCompiledOps.length < 8) return;
