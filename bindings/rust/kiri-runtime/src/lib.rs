@@ -1265,7 +1265,9 @@ pub fn trellis_dequant_rows_f32(
     codebook_mode: i32,
     seed: u32,
 ) -> Result<Vec<f32>, KiriError> {
-    check_trellis(codes, scales, None, n, k, l_bits, k_bits, tile_n, group_size)?;
+    check_trellis(
+        codes, scales, None, n, k, l_bits, k_bits, tile_n, group_size,
+    )?;
     if chunk_n == 0 || n_start + chunk_n > n {
         return Err(KiriError::new(
             -1,
@@ -1322,7 +1324,9 @@ pub fn trellis_linear_f32(
             "trellis_linear_f32: x slice smaller than M*K",
         ));
     }
-    check_trellis(codes, scales, bias, n, k, l_bits, k_bits, tile_n, group_size)?;
+    check_trellis(
+        codes, scales, bias, n, k, l_bits, k_bits, tile_n, group_size,
+    )?;
     let (b_ptr, b_dt) = match bias {
         Some(b) => (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int),
         None => (ptr::null(), sys::KIRI_DTYPE_NONE),
@@ -1382,7 +1386,9 @@ pub fn fwht_trellis_linear_f32(
             "fwht_trellis_linear_f32: x slice smaller than M*K",
         ));
     }
-    check_trellis(codes, scales, bias, n, k, l_bits, k_bits, tile_n, group_size)?;
+    check_trellis(
+        codes, scales, bias, n, k, l_bits, k_bits, tile_n, group_size,
+    )?;
     check_fwht(signs, k, block_size)?;
     let (b_ptr, b_dt) = match bias {
         Some(b) => (b.as_ptr() as *const c_void, sys::KiriDType::F32 as c_int),
