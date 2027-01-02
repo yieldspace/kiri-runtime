@@ -5,6 +5,23 @@ All notable changes to `kiri-runtime` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2027-01-02
+
+### Breaking Changes
+
+- **Single Canonical `Session` & Graph IR**: Unified `NativeSession` and `BundleSession` into a single `kiri_runtime.Session`, removed legacy `kiri_structure.json` / `io/checkpoint.py` / `io/vault.py`, and retired single-function Graph IR v1 in favor of the canonical multi-function Graph IR format (`kiri_graph.json` + `model.safetensors`).
+
+### Added
+
+- **Native Graph IR Export for Loop-Folded Models (`kiri_runtime.ir.exporter`)**:
+  - Added first-class leaf tracing for `QuantizedLowRankLinear` (packed INT4 → `w4_linear`, INT8 → `w8_linear`, single or causal 2-anchor multi-base) and `DiagonalAdaptedLoopLinear` (`mul`/`add` double-sided diagonal scaling), plus seamless tracing of `SharedLoopBlock` / `SharedLoopSubBlock`.
+  - Uses existing runtime ops with zero new opcodes and automatic pointer-based base weight deduplication in `model.safetensors`.
+
+### Fixed
+
+- **`CrossResidualLinear.dequantize_weight()`**: Preserved `base` weight device when dequantizing on CUDA/MPS instead of raising a `cuda:0` vs `cpu` device mismatch error.
+- **Versioned Naming Cleanup**: Renamed `test_bundle_v2.py` → `test_bundle.py` and cleaned versioned identifiers across C++ core, Rust vendor sync, Python tests, and docs.
+
 ## [0.3.1] - 2027-01-01
 
 ### Added
