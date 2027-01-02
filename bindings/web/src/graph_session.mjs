@@ -55,6 +55,7 @@ const WEBGPU_SUPPORTED_OPS = new Set([
   "rel_shift",
   "embedding",
   "e8_embedding",
+  "zipf_embedding",
   "snake1d",
   "pad",
   "constant",
@@ -173,11 +174,9 @@ function canExecuteOnWebGPU(rawGraph) {
       if (axes.size > 4) return false;
     }
     if (opName === "trellis_linear") {
-      const cbMode = String(attrs.codebook_mode ?? "ih4").toLowerCase();
-      const w = op.weights || {};
-      if (cbMode !== "ih4" || w.col_perm || w.sp_row_ptr || w.sp_col_idx || w.sp_vals) {
-        return false;
-      }
+      const cbMode = String(attrs.codebook_mode ?? op.codebook_mode ?? "ih4").toLowerCase();
+      const w = op.weights || op.params || {};
+      if (cbMode !== "ih4" || w.col_perm || w.lrq_u || w.lrq_v) return false;
     }
     if (opName === "sdpa" && ![3, 4].includes(rank(inputs[0]))) return false;
     if (opName === "div" && (attrs.rounding_mode || inputs.length !== 2 ||
@@ -196,7 +195,7 @@ function canExecuteOnWebGPU(rawGraph) {
         [attrs.dilation, attrs.dil_h, attrs.dil_w].flat().some(d => d != null && Number(d) !== 1))) return false;
     // Floating-point GPU kernels cannot preserve wide integral values.
     if (["I32", "I64"].includes(normalizeDtypeStr(inputs[0]?.dtype)) &&
-        !["reshape", "embedding", "e8_embedding", "where", "cast", "transpose", "permute", "slice", "concat", "gather", "kv_cache_update"].includes(opName)) {
+        !["reshape", "embedding", "e8_embedding", "zipf_embedding", "where", "cast", "transpose", "permute", "slice", "concat", "gather", "kv_cache_update"].includes(opName)) {
       return false;
     }
   }

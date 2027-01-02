@@ -3,7 +3,7 @@ import { KIRI_DT, KIRI_U_MODE, KiriWebSession } from "./graph_session.mjs";
 import {
   SAFETENSORS_DTYPE_BYTES, RAW_ARRAYS, alignUp, align4, ceilDiv, numelOf, shapesEqual, evalSymDim, evalSymShape,
   countWeightUses, normalizeDtypeStr, planArena, parseSafetensors, drawSample, sampleOrder, sampleScores,
-  f16BitsToF32, floatValues, typedInput, resolveInputShape,
+  f16BitsToF32, f32ToF16Bits, floatValues, typedInput, resolveInputShape,
 } from "./graph_common.mjs";
 import { checkedGPU, kernelGrid, loadKiriWebGPU, useCachedTile } from "./webgpu_runtime.mjs";
 
@@ -27,7 +27,7 @@ const GRAPH_PROGRAMS = new WeakMap();
 const FLAT_GRAPH_KERNELS = new Set([
   "unary_op", "binary_op", "gate_op", "cast_op", "transpose_op", "glu_op",
   "rel_shift_op", "batch_norm_op", "concat_copy_op", "concat_spans", "slice_op", "gather_take_op",
-  "gather_torch_op", "where_op", "embedding_op", "e8_embedding_op", "snake1d_op", "pad_op", "constant_op", "fill_bias_op",
+  "gather_torch_op", "where_op", "snake1d_op", "pad_op", "constant_op", "fill_bias_op",
   "accum_x_op", "kv_cache_assemble_op", "kv_cache_commit_op", "dense_short_op",
 ]);
 
@@ -140,11 +140,7 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
   const prefix = in0.slice(0, -1);
 
   if (op === "trellis_linear") {
-    let outF = attrs.out_features;
-    if (!outF && weights.scales) {
-      const s = weightTensors.get(weights.scales);
-      if (s && s.shape.length >= 1) outF = s.shape[0];
-    }
+    const outF = attrs.out_features || weightTensors.get(weights.scales || weights.weight_scales)?.shape[0];
     if (!outF) throw new Error(`Cannot infer out_features for op '${op}'`);
     return [...prefix, Number(outF)];
   }
@@ -249,20 +245,11 @@ function inferOpOutputShape(op, inputShapes, weights, attrs, weightTensors, symB
     const wKey = weights.weight || weights.qweight_packed || weights.qweight;
     const w = wKey ? weightTensors.get(wKey) : null;
     if (!w || w.shape.length !== 2) throw new Error("embedding requires 2D weight [V, D]");
-    let D = w.shape[1];
-    if (w.dtype === "U8") {
-      if (attrs.embedding_dim !== undefined) D = Number(attrs.embedding_dim);
-      else if (existingOutShape && existingOutShape.length > 0) D = Number(existingOutShape[existingOutShape.length - 1]);
-      else D = w.shape[1] * 2;
-    }
+    const D = w.dtype === "U8" ? Number(attrs.embedding_dim ?? existingOutShape?.at(-1) ?? w.shape[1] * 2) : w.shape[1];
     return [...in0, D];
   }
   if (op === "e8_embedding") {
-    const D = Number(
-      attrs.embedding_dim ??
-      (existingOutShape && existingOutShape.length > 0 ? existingOutShape[existingOutShape.length - 1] : 0)
-    );
-    return [...in0, D];
+    return [...in0, Number(attrs.embedding_dim ?? existingOutShape?.at(-1) ?? 0)];
   }
   if (op === "snake1d") {
     return in0.slice();
@@ -606,7 +593,7 @@ function normalizeGraph(graphInput, weightTensors) {
 
   const rawOps = raw.ops || raw.nodes || [];
   const ops = rawOps.map((node, index) => {
-    const op = String(node.op || node.type || "").toLowerCase();
+    let op = String(node.op || node.type || "").toLowerCase();
     const opInputs = Array.isArray(node.inputs) ? node.inputs.map(resolveRef) : [];
     const opOutputs = Array.isArray(node.outputs)
       ? node.outputs.map(resolveRef)
@@ -615,6 +602,10 @@ function normalizeGraph(graphInput, weightTensors) {
         : [];
     const attrs = { ...(node.attrs || {}) };
     const weights = { ...(node.weights || node.params || {}) };
+    if (op === "zipf_embedding") {
+      if (!weights.row_map) throw new Error("zipf_embedding requires a row_map");
+      op = weights.codes ? "e8_embedding" : "embedding";
+    }
 
     // Copy convenience top-level attributes if present
     for (const key of [
@@ -623,6 +614,13 @@ function normalizeGraph(graphInput, weightTensors) {
       "k_level",
       "group_blocks",
       "group_size",
+      "embedding_dim",
+      "zipf_part",
+      "L",
+      "V",
+      "k_bits",
+      "tile_n",
+      "trellis_seed",
       "symmetric",
       "block_size",
       "inverse",
@@ -1436,7 +1434,7 @@ function projectionShapes({ inputs, ops, tensorMeta }, weights) {
     const x = args[0];
     if (!x) continue;
     let out;
-    if (["w4_linear", "w8_linear", "e8_linear", "linear", "embedding", "transpose", "permute"].includes(op) ||
+    if (["w4_linear", "w8_linear", "e8_linear", "trellis_linear", "linear", "embedding", "e8_embedding", "transpose", "permute"].includes(op) ||
         (op === "sdpa" && args[2])) {
       out = inferOpOutputShape(op, args, node.weights, attrs, weights, null, tensorMeta.get(dst).shape);
     } else if (op === "reshape") {
@@ -1698,6 +1696,22 @@ function planWebGpuArena(graph, weights, uses, limit, rt) {
     const op = ops[i];
     const src = op.inputs[0], dst = op.outputs[0];
     if (views.has(dst)) continue;
+    // Zipf partitions cover disjoint rows. Decode the second arm first,
+    // then fill the other rows or accumulate its inverse FWHT in place.
+    if (op.weights.row_map && (op.op === "embedding" || op.op === "e8_embedding")) {
+      const peer = ops[i + 1], add = ops[i + 2];
+      const same = name => !views.has(name) && tensorMeta.get(name).dtype === tensorMeta.get(dst).dtype &&
+        shapesEqual(tensorMeta.get(name).shape, tensorMeta.get(dst).shape);
+      if (add?.op === "add" && add.inputs.length === 2 && (add.attrs.alpha ?? 1) === 1 &&
+          (peer.op === "embedding" || peer.op === "e8_embedding") && peer.inputs[0] === src &&
+          peer.weights.row_map === op.weights.row_map && peer.attrs.zipf_part !== op.attrs.zipf_part &&
+          consumers.get(dst) === add && consumers.get(peer.outputs[0]) === add &&
+          same(peer.outputs[0]) && same(add.outputs[0])) {
+        op.gpuZipf = { ...peer, outputs: op.outputs, gpuZipfFirst: true };
+        views.set(peer.outputs[0], dst);
+        views.set(add.outputs[0], dst);
+      }
+    }
     if (op.op === "concat") planConcat(op, tensorMeta, producers, consumers, views);
     if (op.op === "sdpa") planAttentionJoin(op, tensorMeta, producers, consumers, views, dynamic);
     if (op.op === "matmul") {
@@ -1725,7 +1739,7 @@ function planWebGpuArena(graph, weights, uses, limit, rt) {
         }
       }
     }
-    if (op.op === "linear" || op.op === "e8_linear" || op.op === "w4_linear" || op.op === "w8_linear") {
+    if (op.op === "linear" || op.op === "e8_linear" || op.op === "trellis_linear" || op.op === "w4_linear" || op.op === "w8_linear") {
       const act = op.attrs.fused_act || "none";
       const residual = Boolean(op.attrs.fused_residual);
       if (act !== "none" || residual) {
@@ -4497,54 +4511,6 @@ fn where_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     }
 }
 
-// A sharded embedding writes each token once, in its owning dispatch.
-// Invalid token IDs are cleared by the first dispatch alone.
-fn embedding_row(idx: u32) -> u32 {
-    let id = u32(load_index_i32(U.p2, idx / U.p1, U.p4, 0u));
-    if (U.p9 == 0u && id >= U.p11) { arena_store_f32(U.p3, idx, 0.0); }
-    return id - U.p9;
-}
-
-// 24. embedding_op: Lookup table supporting F32, F16, I8+scales, and U8 packed symmetric 4-bit+scales weights with I32/I64 indices
-//     p0=M*D, p1=D, p2=in_wOff, p3=out_wOff, p4=idx_dt (2=I32, 3=I64),
-//     p5=w_mode (0=F32, 1=F16, 2=I8+scales, 4=U8 W4 symmetric+scales), p6=n_g, p7=group_size, p8=k_packed
-@compute @workgroup_size(64)
-fn embedding_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
-    let idx = gid.y * grid.x * 64u + gid.x;
-    if (idx >= U.p0) { return; }
-    let D = U.p1;
-    let d = idx % D;
-    let tok = embedding_row(idx);
-    if (tok >= U.p10) { return; }
-    let elem = tok * D + d;
-    var val: f32 = 0.0;
-    if (U.p5 == 0u) {
-        val = ld_w0_f32(elem);
-    } else if (U.p5 == 1u) {
-        let p = unpack2x16float(w0[elem >> 1u]);
-        val = select(p.x, p.y, (elem & 1u) != 0u);
-    } else if (U.p5 == 4u) {
-        let byte_idx = tok * U.p8 + (d >> 1u);
-        let word = w0[byte_idx >> 2u];
-        let shift = ((byte_idx & 3u) * 8u) + ((d & 1u) * 4u);
-        let nib = (word >> shift) & 0xFu;
-        let q = f32(i32(nib) - 8);
-        let n_g = U.p6;
-        let g = U.p7;
-        let gi = min(n_g - 1u, d / g);
-        let sc = ld_w1_f32(tok * n_g + gi);
-        val = q * sc;
-    } else {
-        let q = f32(extractBits(bitcast<i32>(w0[elem >> 2u]), (elem & 3u) * 8u, 8u));
-        let n_g = U.p6;
-        let g = U.p7;
-        let gi = min(n_g - 1u, d / g);
-        let sc = ld_w1_f32(tok * n_g + gi);
-        val = q * sc;
-    }
-    arena_store_f32(U.p3, idx, val);
-}
-
 // 25. reduce_op: reduce_sum (p5=0) / reduce_mean (p5=1) along arbitrary axis
 //     p0=total_slices, p1=D, p2=inner, p3=in_wOff, p4=out_wOff, p5=is_mean, p6=in_f16, p7=gridX
 @compute @workgroup_size(64)
@@ -5054,50 +5020,6 @@ fn pad_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     arena_store_f32(U.p3, idx, val);
 }
 
-// 38. e8_embedding_op: E8 lattice embedding lookup (k=2..4 LUT in w2, pre-expanded F32 scales in w1)
-//     p0=M*D, p1=D, p2=in_wOff, p3=out_wOff, p4=idx_dt (2=I32, 3=I64),
-//     p5=k_level, p6=n_g, p7=g_blk, p8=row_bytes
-fn e8_emb_u8(byte_off: u32) -> u32 {
-    return (w0[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xFFu;
-}
-
-fn e8_emb_code(row_byte_off: u32, b: u32, k_level: u32) -> u32 {
-    if (k_level == 4u) {
-        let o = row_byte_off + b * 2u;
-        return e8_emb_u8(o) | (e8_emb_u8(o + 1u) << 8u);
-    }
-    if (k_level == 2u) {
-        return e8_emb_u8(row_byte_off + b);
-    }
-    let o = row_byte_off + (b >> 1u) * 3u;
-    let b0 = e8_emb_u8(o);
-    let b1 = e8_emb_u8(o + 1u);
-    let b2 = e8_emb_u8(o + 2u);
-    if ((b & 1u) == 0u) {
-        return b0 | ((b1 & 0x0Fu) << 8u);
-    }
-    return (b1 >> 4u) | (b2 << 4u);
-}
-
-@compute @workgroup_size(64)
-fn e8_embedding_op(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) grid: vec3<u32>) {
-    let idx = gid.y * grid.x * 64u + gid.x;
-    if (idx >= U.p0) { return; }
-    let D = U.p1;
-    let d = idx % D;
-    let tok = embedding_row(idx);
-    if (tok >= U.p10) { return; }
-    let b = d >> 3u;
-    let lane = d & 7u;
-    let k_level = U.p5;
-    let code = e8_emb_code(tok * U.p8, b, k_level);
-    let gi = b / U.p7;
-    let sc = ld_w1_f32(tok * U.p6 + gi);
-    let lut_word = w2[code * 2u + (lane >> 2u)];
-    let q_i8 = extractBits(bitcast<i32>(lut_word), (lane & 3u) * 8u, 8u);
-    let coord = f32(q_i8) * select(0.25, 0.20439045214515642, k_level == 2u);
-    arena_store_f32(U.p3, idx, coord * sc);
-}
 `;
 
 // Bound each tail bucket's softmax mass by the probabilities of its
@@ -5246,10 +5168,10 @@ function promptCapacity({ inputs, ops, tensorMeta }, tokenInput, posInput) {
       if (normalizeAxis(a.axis ?? a.dim ?? -1, shape.length) !== axis ||
           Number(a.start) !== -1 || a.end != null) return 1;
       next = -1;
-    } else if (op === "embedding") {
+    } else if (op === "embedding" || op === "e8_embedding") {
       if (src !== tokenInput) return 1;
     } else {
-      if (!["w4_linear", "w8_linear", "e8_linear", "linear", "rms_norm", "layer_norm", "shared_fwht",
+      if (!["w4_linear", "w8_linear", "e8_linear", "trellis_linear", "linear", "rms_norm", "layer_norm", "shared_fwht",
             "fwht_block", "add", "sub", "residual_add", "mul", "div", "silu", "gelu", "relu",
             "sigmoid", "tanh", "scale", "cast"].includes(op) || axis === shape.length - 1 ||
           names.some(n => axes.get(n) !== axis || tensorMeta.get(n).shape.length !== shape.length)) return 1;
@@ -5548,6 +5470,8 @@ export class WebGpuGraphSession extends KiriWebSession {
     let maxProjectionFloats = 0;
     let maxF16OutFloats = 0;
     let maxAttentionBytes = 0;
+    const stagesHalf = (op, out) => out?.dtype === "F16" &&
+      op.op !== "cast" && op.op !== "reshape" && op.op !== "kv_cache_update";
 
     for (const op of this._graph.ops) {
       const outAlloc = this._plan.allocations.get(op.outputs[0]);
@@ -5573,15 +5497,7 @@ export class WebGpuGraphSession extends KiriWebSession {
           maxAttentionBytes = Math.max(maxAttentionBytes, stripes * (dv + 2) * 4);
         }
       }
-      if (
-        outAlloc &&
-        outAlloc.dtype === "F16" &&
-        op.op !== "cast" &&
-        op.op !== "reshape" &&
-        op.op !== "kv_cache_update"
-      ) {
-        if (outAlloc.numel > maxF16OutFloats) maxF16OutFloats = outAlloc.numel;
-      }
+      if (stagesHalf(op, outAlloc)) maxF16OutFloats = Math.max(maxF16OutFloats, outAlloc.numel);
 
       if (op.op === "e8_linear") {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
@@ -5594,7 +5510,7 @@ export class WebGpuGraphSession extends KiriWebSession {
         }
       } else if (op.op === "e8_embedding") {
         if ((op.weights.fwht_signs || op.weights.signs) && outAlloc.numel > maxProjectionFloats) {
-          maxProjectionFloats = outAlloc.numel;
+          maxProjectionFloats = Math.min(outAlloc.numel, this._bindingLimit / 4);
         }
       } else if (op.op === "shared_basis_linear") {
         const inAlloc = this._plan.allocations.get(op.inputs[0]);
@@ -5690,9 +5606,8 @@ export class WebGpuGraphSession extends KiriWebSession {
       this._gpuOwnedBufs.push(this._gpuProjectionTmpBuf);
     }
 
-    if (maxF16OutFloats * 4 > this._bindingLimit) {
-      throw new RangeError("WebGPU F16 conversion scratch exceeds storage binding limit");
-    }
+    // A split projection converts each tile before reusing the same F32 workspace.
+    maxF16OutFloats = Math.min(maxF16OutFloats, Math.floor(this._bindingLimit / 4));
     if (maxF16OutFloats > 0) {
       this._gpuScratchOutFloats = maxF16OutFloats;
       this._gpuScratchOutBuf = device.createBuffer({
@@ -5744,8 +5659,13 @@ export class WebGpuGraphSession extends KiriWebSession {
           biasBuf: bias ? this._uploadJoinedWeights(bias) : null,
         };
       }
-      const allocs = this._plan.allocations;
-      if (this._pageCount === 1 || !this._splitProjection(op, allocs.get(op.inputs[0]), allocs.get(dst))) {
+      const allocs = this._plan.allocations, out = allocs.get(dst);
+      // F32 rotation or conversion workspace can exceed one binding even
+      // when the entire F16 arena fits in a single storage page.
+      if (!this._splitProjection(op, allocs.get(op.inputs[0]), out)) {
+        if (stagesHalf(op, out) && out.numel > maxF16OutFloats) {
+          throw new RangeError("WebGPU F16 conversion scratch exceeds storage binding limit");
+        }
         this._compileWebGpuOp(op);
       }
       if (op.gpuEpilogue) this._appendProjectionEpilogue(op);
@@ -5917,21 +5837,32 @@ export class WebGpuGraphSession extends KiriWebSession {
     return buf;
   }
 
-  _getGpuExpandedE8Scales(sKey, srKey, nG, part) {
+  _getGpuExpandedE8Scales(sKey, srKey, nG, part, zipf = false) {
     const first = part?.first ?? 0;
-    const cacheKey = JSON.stringify([sKey, srKey, nG, first, part?.count]);
-    if (this._gpuWeightF32Bufs.has(cacheKey)) return this._gpuWeightF32Bufs.get(cacheKey);
     const sEntry = this._safetensors.tensors.get(sKey);
-    const srArr = this._safetensors.tensors.get(srKey).asFloat32();
+    const srEntry = this._safetensors.tensors.get(srKey);
+    if (!srEntry || srEntry.kiriDtype > KIRI_DT.BF16 || numelOf(srEntry.shape) * nG !== sEntry.byteLength) {
+      throw new Error("Invalid E8 row scales");
+    }
+    const ranges = sEntry.ranges ??= new Map();
+    const id = JSON.stringify([srKey, nG, first, part?.count, zipf]);
+    if (!ranges.has(id)) ranges.set(id, {});
+    const cacheKey = ranges.get(id);
+    if (this._gpuWeightF32Bufs.has(cacheKey)) return this._gpuWeightF32Bufs.get(cacheKey);
+    const srArr = srEntry.asFloat32();
     const sq = sEntry.bytes.subarray(first * nG);
     const rows = part?.count ?? srArr.length;
-    const expanded = new Float32Array(rows * nG);
+    // Only Zipf rounds the reconstructed scale to half precision.
+    const expanded = zipf ? new Uint16Array(align4(rows * nG * 2) / 2) : new Float32Array(rows * nG);
+    const inv = Math.fround(1 / 255);
     for (let r = 0; r < rows; r++) {
-      const fac = srArr[first + r] * (1.0 / 255.0);
-      const off = r * nG;
-      for (let g = 0; g < nG; g++) expanded[off + g] = fac * sq[off + g];
+      const off = r * nG, scale = srArr[first + r];
+      for (let g = 0; g < nG; g++) {
+        const q = sq[off + g];
+        expanded[off + g] = zipf ? f32ToF16Bits(scale * Math.fround(q / 255)) : scale * Math.fround(q * inv);
+      }
     }
-    const buf = expanded.length ? this._uploadWeights([expanded]) : this._webgpu.uploadBuffer(expanded);
+    const buf = this._uploadWeights([expanded]);
     this._gpuWeightF32Bufs.set(cacheKey, buf);
     return buf;
   }
@@ -6061,19 +5992,26 @@ export class WebGpuGraphSession extends KiriWebSession {
 
   // The arena planner keeps both tensors live for this dispatch. Bind only
   // the disjoint ranges, using storage access for both (see kernels.wgsl).
-  _kernelArenaSlice(alloc) {
-    return { buffer: this._gpuArenaBuf, offset: alloc.offset, size: align4(alloc.size) };
+  _kernelArenaSlice(alloc, size = alloc.size) {
+    return { buffer: this._gpuArenaBuf, offset: alloc.offset, size: align4(size) };
   }
 
-  // Matrix bindings address disjoint ranges. A row that straddles a
-  // physical buffer boundary is assembled in a reusable GPU scratch slice.
+  _projectionOutput(alloc, size) {
+    return alloc.dtype === "F16"
+      ? { buffer: this._gpuScratchOutBuf, offset: 0, size: alloc.size * 2 }
+      : this._kernelArenaSlice(alloc, size);
+  }
+
+  // Assemble a boundary row or a tile with an unaligned binding offset in
+  // reusable GPU scratch. Copies need only word alignment.
   _directSlice(slice, edges, output = false) {
-    if (slice.buffer !== this._gpuArenaBuf || this._arenaBuffers.length === 1) return slice;
+    if (slice.buffer !== this._gpuArenaBuf) return slice;
     const { offset, size } = slice, span = this._bufferBytes;
-    if (offset % span + size <= span) {
+    if (offset % WEBGPU_ALIGN === 0 && offset % span + size <= span) {
+      if (this._arenaBuffers.length === 1) return slice;
       return { buffer: this._arenaBuffers[Math.floor(offset / span)], offset: offset % span, size };
     }
-    if (!edges || size > this._bindingLimit) throw new RangeError("WebGPU kernel spans multiple storage buffers");
+    if (!edges || size > this._bindingLimit || offset % 4) throw new RangeError("Invalid WebGPU storage slice");
     const index = output ? 1 : 0;
     const slots = this._edges ??= [];
     let buffer = slots[index];
@@ -6090,7 +6028,7 @@ export class WebGpuGraphSession extends KiriWebSession {
 
   _makeKernelBindGroup(uBuf, inSlice, b2, b3, b4, b5, outSlice) {
     const rt = this._webgpu;
-    const edges = this._arenaBuffers.length > 1 ? [] : null;
+    const edges = [];
     const group = rt.device.createBindGroup({
       layout: rt._bindGroupLayout,
       entries: [
@@ -6103,32 +6041,40 @@ export class WebGpuGraphSession extends KiriWebSession {
         { binding: 6, resource: this._directSlice(outSlice, edges, true) },
       ],
     });
-    if (edges?.length) (this._edgeCopies ??= new Map()).set(group, edges);
+    if (edges.length) (this._edgeCopies ??= new Map()).set(group, edges);
     return group;
+  }
+
+  // Only the last step producing a complete tensor can cast it back to F16.
+  _appendStep(step, output) {
+    step.update();
+    this._gpuCompiledOps.push(step);
+    if (output?.dtype === "F16") this._appendF16PostCast(output, output.name);
   }
 
   /**
    * Append a pre-bound `cast_op` mode=4 step (F32 in `_gpuScratchOutBuf` -> F16 in `_gpuArenaBuf[out0.offset]`)
    * whenever a compute op has an F16 arena output tensor.
    */
-  _appendF16PostCast(outAlloc, opOutName) {
+  _appendF16PostCast(outAlloc, opOutName, tile = null) {
+    const first = tile ? tile.first * (outAlloc.numel / tile.rows) : 0;
+    const count = tile ? tile.count * (outAlloc.numel / tile.rows) : outAlloc.numel;
     const uRec = this._allocGraphUniform();
     const bg = this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, this._gpuScratchOutBuf, null, null);
     const step = {
       kind: "graph",
       pipeline: this._graphPipeline("cast_op"),
       bindGroup: bg,
-      gx: ceilDiv(ceilDiv(outAlloc.numel, 2), 64),
+      gx: ceilDiv(count, 128),
       gy: 1,
       gz: 1,
       update: () => {
-        const activeN = numelOf(this._activeShapes.get(opOutName));
-        this._writeGraphUniform(uRec, [activeN, 0, outAlloc.offset >>> 2, 4]);
-        step.gx = Math.max(1, ceilDiv(ceilDiv(activeN, 2), 64));
+        const activeN = Math.max(0, Math.min(count, numelOf(this._activeShapes.get(opOutName)) - first));
+        this._writeGraphUniform(uRec, [activeN, 0, (outAlloc.offset + first * 2) >>> 2, 4]);
+        step.gx = Math.max(1, ceilDiv(activeN, 128));
       },
     };
-    step.update();
-    this._gpuCompiledOps.push(step);
+    this._appendStep(step);
   }
 
   // Explicit IR epilogues apply after the complete projection, including
@@ -6155,8 +6101,7 @@ export class WebGpuGraphSession extends KiriWebSession {
         step.gx = Math.max(1, ceilDiv(n, 64 << half));
       },
     };
-    step.update();
-    this._gpuCompiledOps.push(step);
+    this._appendStep(step);
   }
 
   _licmComparison(name) {
@@ -6246,33 +6191,40 @@ export class WebGpuGraphSession extends KiriWebSession {
         step.gy = g.gy;
       },
     };
-    step.update();
-    this._gpuCompiledOps.push(step);
+    this._appendStep(step);
   }
 
   // A projection has independent activation rows. Split their maximum
   // extent once, preserving storage alignment and skipping inactive tiles
-  // when the caller uses a shorter sequence. Only a boundary tile can
-  // need a device-to-device copy between two physical buffers.
+  // when the caller uses a shorter sequence.
   _splitProjection(op, src, out) {
+    const embedding = op.op === "embedding" || op.op === "e8_embedding";
     if (op.gpuHorizontal || this._plan.retained.has(out.name) ||
-        !["linear", "licm_linear", "w4_linear", "w8_linear", "e8_linear", "shared_fwht", "fwht_block"].includes(op.op)) return false;
+        (!embedding && !["linear", "licm_linear", "w4_linear", "w8_linear", "e8_linear", "trellis_linear", "shared_fwht", "fwht_block"].includes(op.op))) return false;
     const dst = this._plan.allocations.get(op.gpuAccum?.residual) ?? out;
-    const rows = src.numel / src.shape.at(-1);
+    const rowWidth = embedding ? 1 : src.shape.at(-1);
+    const rows = src.numel / rowWidth;
     const rotation = this._plan.rotations.get(op);
     const spans = [src, dst];
     if (rotation) spans.push(rotation);
     const span = this._bufferBytes, limit = this._bindingLimit;
     const fits = x => x.size <= limit && x.offset % span + x.size <= span;
-    if (spans.every(fits) && (op.op !== "e8_linear" || src.numel * 4 <= limit)) return false;
+    const rotated = (op.op === "e8_linear" || op.op === "trellis_linear") &&
+      (op.weights.fwht_signs || op.weights.signs) && !op.attrs.pre_rotated;
+    const half = out.dtype === "F16";
+    if (spans.every(fits) && (!rotated || src.numel * 4 <= limit) && (!half || out.numel * 4 <= limit)) return false;
     const strides = spans.map(a => a.size / rows);
-    if (op.op === "e8_linear") strides.push(src.shape.at(-1) * 4);
-    if (typeof src.symShape?.at(-1) === "string" || !strides.every(n => Number.isSafeInteger(n) && n > 0)) {
+    if (rotated) strides.push(src.shape.at(-1) * 4);
+    if ((!embedding && typeof src.symShape?.at(-1) === "string") || !strides.every(n => Number.isSafeInteger(n) && n > 0)) {
       throw new RangeError("WebGPU row splitting requires fixed projection widths");
     }
     let align = 1;
-    while (strides.some(n => n * align % WEBGPU_ALIGN)) align *= 2;
-    const capacity = Math.floor(limit / Math.max(...strides) / align) * align;
+    // The graph cast writes whole pairs of F16 values via the arena binding.
+    // A tile therefore needs word alignment only at that destination.
+    while (strides.some((n, i) => (!embedding || i) && n * align % (half && i === 1 ? 4 : WEBGPU_ALIGN))) align *= 2;
+    const widest = Math.max(...strides, half ? strides[1] * 2 : 0);
+    if (widest * align > limit) align = strides.some(n => n % 4) ? 2 : 1;
+    const capacity = Math.floor(limit / widest / align) * align;
     if (!capacity) throw new RangeError("One aligned activation tile exceeds the WebGPU storage binding limit");
     for (let first = 0; first < rows;) {
       let count = Math.min(rows - first, capacity);
@@ -6288,15 +6240,15 @@ export class WebGpuGraphSession extends KiriWebSession {
         active: n => Math.max(1, Math.min(count, n - tile.first)),
       };
       this._compileWebGpuOp(op, null, tile);
+      if (half) this._appendF16PostCast(out, out.name, tile);
       if (first) for (let i = begin; i < this._gpuCompiledOps.length; i++) {
         this._gpuCompiledOps[i].skip = () => {
           const shape = this._activeShapes.get(src.name);
-          return numelOf(shape) / shape.at(-1) <= tile.first;
+          return numelOf(shape) / rowWidth <= tile.first;
         };
       }
       first += count;
     }
-    if (out.dtype === "F16") this._appendF16PostCast(out, out.name);
     return true;
   }
 
@@ -6329,9 +6281,7 @@ export class WebGpuGraphSession extends KiriWebSession {
     }
     const tmp = this._gpuProjectionTmpBuf;
     const x = fromRank ? { buffer: tmp } : this._kernelArenaSlice(src);
-    const out = toRank ? { buffer: tmp } : dst.dtype === "F16"
-      ? rowSlice({ buffer: this._gpuScratchOutBuf, offset: 0, size: align4(dst.numel * 4) }, tile)
-      : this._kernelArenaSlice(dst);
+    const out = toRank ? { buffer: tmp } : this._projectionOutput(dst);
     const w = this._denseWeight(weight, part);
     const b = bias ? this._denseWeight(bias, part) : { buffer: null, dtype: KIRI_DT.F32 };
     const xDt = !fromRank && src.dtype === "F16" ? KIRI_DT.F16 : KIRI_DT.F32;
@@ -6366,8 +6316,97 @@ export class WebGpuGraphSession extends KiriWebSession {
         step.gy = ceilDiv(M, plan.mr);
       },
     };
-    step.update();
-    this._gpuCompiledOps.push(step);
+    this._appendStep(step);
+  }
+
+  // The rotations of E8 and Trellis matrices use the same arena storage.
+  // Multiple output pages consume the first page's rotated input.
+  _projectionInput(op, in0, tile, part) {
+    const rt = this._webgpu, w = op.weights, a = op.attrs, in0Name = op.inputs[0];
+    const xDt = in0.dtype === "F16" ? KIRI_DT.F16 : KIRI_DT.F32;
+    const signsKey = w.fwht_signs || w.signs;
+    const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !signsKey;
+    const inputSlice = this._kernelArenaSlice(in0);
+    const signs = !preRotated && signsKey ? this._getGpuWeightRaw(signsKey) : null;
+    const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
+    const inKStatic = in0.shape[in0.shape.length - 1];
+    const rotation = this._plan.rotations.get(op);
+    const split = signs && (rotation || this._gpuProjectionTmpBuf) &&
+      blockSize > 0 && blockSize <= 4096 && (blockSize & (blockSize - 1)) === 0 &&
+      inKStatic % blockSize === 0;
+    let matrixInput = inputSlice;
+    if (split) {
+      matrixInput = rotation ? this._kernelArenaSlice(rowSlice(rotation, tile))
+        : { buffer: this._gpuProjectionTmpBuf, offset: 0, size: align4((tile ? tile.count * inKStatic : in0.numel) * 4) };
+    }
+    if (split && !part?.first) {
+      const uFwht = this._allocKernelUniform();
+      const rotate = {
+        kind: "kernel",
+        pipeline: rt._fwhtPipeline(blockSize, xDt),
+        bindGroup: this._makeKernelBindGroup(uFwht.uBuf, inputSlice, signs, null, null, null, matrixInput),
+        gx: 1, gy: 1, gz: 1,
+        update: () => {
+          const inS = this._activeShapes.get(in0Name);
+          const K = inS[inS.length - 1];
+          const rows = numelOf(inS) / K;
+          const M = tile ? tile.active(rows) : rows;
+          this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
+          rotate.gx = rt._fwhtGroups(K, blockSize);
+          rotate.gy = M;
+        },
+      };
+      this._appendStep(rotate);
+    }
+
+    const fused = signs && !split;
+    const matrixDt = split ? KIRI_DT.F32 : xDt;
+    return { inputSlice, signs, blockSize, matrixInput, matrixDt, fused };
+  }
+
+  // CSR outliers multiply the original activations, never the FWHT result.
+  _trellisOutliers(op, input, output, tile, N, K, outIsF16) {
+    const { sp_row_ptr: rows, sp_col_idx: cols, sp_vals: vals } = op.weights;
+    const tensors = this._safetensors.tensors, rt = this._webgpu;
+    const rp = tensors.get(rows), ci = tensors.get(cols), v = tensors.get(vals);
+    if (rp?.dtype !== "I32" || rp.byteLength !== (N + 1) * 4 ||
+        !["U16", "I32"].includes(ci?.dtype) || !v || v.kiriDtype > KIRI_DT.BF16 ||
+        numelOf(v.shape) !== numelOf(ci.shape)) throw new Error("Invalid Trellis CSR weights");
+    const nnz = numelOf(v.shape), col16 = ci.dtype === "U16";
+    const row = i => rp.dataView.getUint32(4 * i, true);
+    if (row(0) !== 0 || row(N) !== nnz) throw new Error("Invalid Trellis CSR length");
+    if (!tile?.first) {
+      for (let i = 0; i < N; i++) if (row(i) > row(i + 1)) throw new Error("Invalid Trellis row offsets");
+      for (let i = 0; i < nnz; i++) {
+        if ((col16 ? ci.dataView.getUint16(2 * i, true) : ci.dataView.getUint32(4 * i, true)) >= K) {
+          throw new Error("Invalid Trellis column index");
+        }
+      }
+    }
+    const flags = (input.dtype === "F16") | (col16 << 1) | (outIsF16 << 2) | (v.kiriDtype << 3);
+    const maxRows = Math.floor(this._bindingLimit / 4) - 1;
+    const maxEntries = Math.floor(this._bindingLimit / Math.max(col16 ? 2 : 4, SAFETENSORS_DTYPE_BYTES[v.dtype]));
+    for (let r = 0; r < N; r += maxRows) {
+      const n = Math.min(maxRows, N - r), end = row(r + n);
+      const rpBuf = this._getGpuWeightRaw(rows, { first: r, count: n + 1, rows: N + 1 });
+      for (let first = row(r); first < end; first += maxEntries) {
+        const part = { first, count: Math.min(end - first, maxEntries), rows: nnz };
+        const u = this._allocKernelUniform();
+        const step = {
+          kind: "kernel", pipeline: rt._pipeline("trellis_csr"),
+          bindGroup: this._makeKernelBindGroup(u.uBuf, this._kernelArenaSlice(input), rpBuf,
+            this._getGpuWeightRaw(cols, part), this._getGpuWeightRaw(vals, part), null, output),
+          gx: 1, gy: 1, gz: 1,
+          update: () => {
+            const m = numelOf(this._activeShapes.get(input.name)) / K;
+            const M = tile ? tile.active(m) : m;
+            this._writeKernelUniform(u, [M, N, K, flags, r, n, first, part.count]);
+            step.gx = Math.max(1, ceilDiv(M * n, 64));
+          },
+        };
+        this._appendStep(step);
+      }
+    }
   }
 
   _compileWebGpuOp(op, part = null, tile = null) {
@@ -6411,8 +6450,7 @@ export class WebGpuGraphSession extends KiriWebSession {
           step.gx = Math.max(1, ceilDiv(n, 128));
         },
       };
-      step.update();
-      this._gpuCompiledOps.push(step);
+      this._appendStep(step);
       return;
     }
 
@@ -6452,9 +6490,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = g.gy;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "rms_norm": {
@@ -6500,9 +6536,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = g.gy;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "batch_norm": {
@@ -6544,9 +6578,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "group_norm": {
@@ -6582,9 +6614,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = g.gy;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "silu":
@@ -6629,9 +6659,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(N, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "pow":
@@ -6684,9 +6712,7 @@ export class WebGpuGraphSession extends KiriWebSession {
         };
         if (op.gpuResidual) step.skip = () => op.gpuResidual.enabled;
         if (op.gpuScoreInput) step.skip = () => op.gpuScoreInput.enabled;
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "where": {
@@ -6741,9 +6767,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(N, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "glu": {
@@ -6769,9 +6793,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "softmax":
@@ -6834,9 +6856,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = g.gy;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "rel_shift": {
@@ -6862,9 +6882,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "concat": {
@@ -6883,8 +6901,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               step.gx = Math.max(1, ceilDiv(n, 64));
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          this._appendStep(step);
           break;
         }
         if (op.gpuJoin) {
@@ -6923,8 +6940,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               step.gx = Math.max(1, ceilDiv(params[0], 64));
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          this._appendStep(step);
           if (outIsF16) this._appendF16PostCast(out0, output);
           break;
         }
@@ -6965,8 +6981,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               step.gx = Math.max(1, ceilDiv(totalIn, 64));
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          this._appendStep(step);
         }
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
@@ -6995,9 +7010,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(totalOut, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "gather": {
@@ -7075,8 +7088,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               step.gx = Math.max(1, ceilDiv(total, 64));
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          this._appendStep(step);
         } else {
           const step = {
             kind: "graph",
@@ -7098,8 +7110,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               step.gx = Math.max(1, ceilDiv(total, 64));
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          this._appendStep(step);
         }
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
@@ -7125,9 +7136,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "snake1d": {
@@ -7151,9 +7160,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "pad": {
@@ -7199,15 +7206,14 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "embedding":
       case "e8_embedding": {
+        if (op.gpuZipf) this._compileWebGpuOp(op.gpuZipf, null, tile);
         const e8 = op.op === "e8_embedding";
-        const key = e8 ? w.codes || w.weight_codes || w.qweight : w.weight || w.qweight_packed || w.qweight;
+        const key = e8 ? w.codes || w.weight_codes || w.weight || w.qweight : w.weight || w.qweight_packed || w.qweight;
         const entry = this._safetensors.tensors.get(key);
         const rows = entry.shape[0];
         const scaleKey = (e8 || entry.dtype === "I8" || entry.dtype === "U8") && (w.scales || w.weight_scales);
@@ -7219,61 +7225,88 @@ export class WebGpuGraphSession extends KiriWebSession {
         const blocks = ceilDiv(D, 8);
         const g = Number(e8 ? a.group_blocks : a.group_size);
         const nG = e8 ? ceilDiv(blocks, g > 0 ? g : blocks) : scales?.shape[1] ?? 1;
-        const stride = e8 ? ceilDiv(blocks * mode, 2) : (D + 1) >> 1;
         const group = e8 ? (g > 0 ? Math.min(g, blocks) : blocks) : (g > 0 ? g : Math.max(1, ceilDiv(D, nG)));
         const fwhtKey = e8 && (w.fwht_signs || w.signs);
         const hasFwht = Boolean(fwhtKey);
-        const lut = e8 ? rt.ensureE8Lut(mode) : null;
-        const parts = this._weightParts(rows, [key, scaleKey], mode ? 2 : 3);
-        for (const part of parts ?? [null]) {
+        const map = this._safetensors.tensors.get(w.row_map);
+        const zipf = a.zipf_part === "hot" ? 1 : a.zipf_part === "cold" ? 2 : 0;
+        if (w.row_map != null || a.zipf_part != null) {
+          if (!zipf || map?.dtype !== "I32" || map.shape.length !== 1 || !map.shape[0]) {
+            throw new Error("Zipf embedding requires an I32 row_map and hot/cold zipf_part");
+          }
+          if (!map.zipfRows) {
+            let hot = -1, cold = -1;
+            for (let i = 0; i < map.byteLength; i += 4) {
+              const r = map.dataView.getInt32(i, true);
+              hot = Math.max(hot, r);
+              cold = Math.max(cold, ~r);
+            }
+            map.zipfRows = [hot + 1, cold + 1];
+          }
+          if (map.zipfRows[zipf - 1] > rows) throw new RangeError("Zipf embedding row out of bounds");
+        }
+        if (e8 && (!Number.isInteger(mode) || mode < 2 || mode > 6 || !scales ||
+            (scales.dtype === "U8" && !w.scale_row))) throw new Error("Invalid E8 embedding level or scales");
+        const lut = e8 && mode <= 4 && 8 * 2 ** (4 * mode) <= this._bindingLimit ? rt.ensureE8Lut(mode) : null;
+        const halfScale = scales?.dtype === "F16" || (e8 && !!zipf && scales.dtype === "U8");
+        const parts = this._weightParts(rows, [key, scaleKey], (mode ? 0 : 1) | (halfScale ? 0 : 2), halfScale ? nG * 2 : 0);
+        const maps = map && this._weightParts(map.shape[0], [w.row_map]);
+        const input = this._kernelArenaSlice(in0);
+        let prefix = input.offset % WEBGPU_ALIGN;
+        if (input.size + prefix > this._bindingLimit) prefix = 0;
+        input.offset -= prefix;
+        input.size += prefix;
+        const format = mode | (e8 ? 8 : 0) | (dtypeCode(in0.dtype) << 4) | (zipf << 6) |
+          (lut ? 256 : 0) | (halfScale ? 512 : 0) | (op.gpuZipf && !hasFwht ? 1024 : 0) | ((prefix / in0.elemBytes) << 16);
+        const dstSlice = this._projectionOutput(out0);
+        const decoded = hasFwht
+          ? { buffer: this._gpuProjectionTmpBuf, offset: 0, size: (tile?.count ?? in0.numel) * D * 4 }
+          : dstSlice;
+        const active = () => {
+          const count = numelOf(this._activeShapes.get(in0Name));
+          return tile ? tile.active(count) : count;
+        };
+        for (const part of parts ?? [null]) for (const page of maps ?? [null]) {
           const cBuf = this._getGpuWeightRaw(key, part, !mode);
-          const sBuf = e8 && scales.dtype === "U8" && w.scale_row
-            ? this._getGpuExpandedE8Scales(scaleKey, w.scale_row, nG, part)
-            : this._getGpuWeightF32(scaleKey, part);
-          const uRec = this._allocGraphUniform();
+          const sBuf = e8 && scales.dtype === "U8"
+            ? this._getGpuExpandedE8Scales(scaleKey, w.scale_row, nG, part, !!zipf)
+            : this._getGpuWeightRaw(scaleKey, part, !halfScale);
+          const uRec = this._allocKernelUniform();
           const step = {
-            kind: "graph",
-            pipeline: this._graphPipeline(e8 ? "e8_embedding_op" : "embedding_op"),
-            bindGroup: this._makeGraphBindGroup(uRec.uBuf, this._gpuArenaBuf, cBuf, sBuf, lut,
-              hasFwht ? this._gpuProjectionTmpBuf : outScratchBuf),
+            kind: "kernel",
+            pipeline: rt._pipeline("embedding"),
+            bindGroup: this._makeKernelBindGroup(uRec.uBuf, input, cBuf, sBuf, lut,
+              this._getGpuWeightRaw(w.row_map, page), decoded),
             gx: 1, gy: 1, gz: 1,
             update: () => {
-              const total = numelOf(this._activeShapes.get(in0Name)) * D;
-              this._writeGraphUniform(uRec, [
-                total, D, in0W, hasFwht ? 0 : dstW, dtypeCode(in0.dtype), mode, nG, group, stride,
-                part?.first ?? 0, part?.count ?? rows, rows,
-              ], 0, 0, hasFwht ? 1 : outScratch);
-              step.gx = Math.max(1, ceilDiv(total, 64));
+              const M = active();
+              this._writeKernelUniform(uRec, [M, D, group, format,
+                part?.first ?? 0, part?.count ?? rows, map?.shape[0] ?? rows, page?.first ?? 0]);
+              step.gx = Math.max(1, ceilDiv(M * blocks, 64));
             },
           };
-          step.update();
-          this._gpuCompiledOps.push(step);
+          this._appendStep(step);
         }
         if (hasFwht) {
           const signsBuf = this._getGpuWeightRaw(fwhtKey);
           const blk = Number(a.fwht_block_size ?? a.block_size ?? D);
-          const tmpSlice = { buffer: this._gpuProjectionTmpBuf, offset: 0, size: align4(out0.numel * 4) };
-          const dstSlice = outIsF16
-            ? { buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }
-            : this._kernelArenaSlice(out0);
           const uFwht = this._allocKernelUniform();
           const fStep = {
             kind: "kernel",
             pipeline: rt._fwhtPipeline(blk, KIRI_DT.F32),
-            bindGroup: this._makeKernelBindGroup(uFwht.uBuf, tmpSlice, signsBuf, null, null, null, dstSlice),
+            bindGroup: this._makeKernelBindGroup(uFwht.uBuf, decoded, signsBuf, null, null, null, dstSlice),
             gx: rt._fwhtGroups(D, blk),
             gy: 1,
             gz: 1,
             update: () => {
-              const M = numelOf(this._activeShapes.get(in0Name));
-              this._writeKernelUniform(uFwht, [M, D, blk, D, D, 1, KIRI_DT.F32, 0]);
+              const M = active();
+              this._writeKernelUniform(uFwht, [M, D, blk, D, D, op.gpuZipf ? 2 : 1, KIRI_DT.F32, 0]);
               fStep.gy = Math.max(1, M);
             },
           };
-          fStep.update();
-          this._gpuCompiledOps.push(fStep);
+          this._appendStep(fStep);
         }
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        if (!tile && outIsF16 && !op.gpuZipfFirst) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "reduce_sum":
@@ -7303,9 +7336,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = g.gy;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "argmax": {
@@ -7335,8 +7366,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = g.gy;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
         break;
       }
       case "kv_cache_update": {
@@ -7460,8 +7490,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(work, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
         break;
       }
       case "reshape": {
@@ -7483,8 +7512,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(work, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
         break;
       }
       case "transpose":
@@ -7529,9 +7557,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gx = Math.max(1, ceilDiv(total, 64));
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "matmul": {
@@ -7583,9 +7609,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, B0 * B1);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "sdpa": {
@@ -7830,11 +7854,9 @@ export class WebGpuGraphSession extends KiriWebSession {
             uRec.dv.setUint32(12 * 4, shards, true);
           }
         });
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
         if (op.gpuPage || (!outIsF16 && this._gpuAttentionBuf)) {
-          merge.update();
-          this._gpuCompiledOps.push(merge);
+          this._appendStep(merge);
         }
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
@@ -7883,9 +7905,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, N);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "conv_transpose1d": {
@@ -7928,9 +7948,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, B);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "avg_pool1d":
@@ -7964,9 +7982,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, B);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "avg_pool2d":
@@ -8007,9 +8023,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, B * C);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "conv2d": {
@@ -8059,9 +8073,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, N * Cout);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "rope": {
@@ -8100,9 +8112,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = Math.max(1, B * H);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "linear":
@@ -8152,9 +8162,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             }
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
-        if (outIsF16) this._appendF16PostCast(out0, out0Name);
+        this._appendStep(step, out0);
         break;
       }
       case "shared_basis_linear": {
@@ -8212,8 +8220,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               sFill.gx = Math.max(1, ceilDiv(total, 64));
             },
           };
-          sFill.update();
-          this._gpuCompiledOps.push(sFill);
+          this._appendStep(sFill);
         }
 
         // Compute up first. A gate can apply its activation and multiply
@@ -8252,8 +8259,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               sRes.gx = Math.max(1, ceilDiv(total, 64));
             },
           };
-          sRes.update();
-          this._gpuCompiledOps.push(sRes);
+          this._appendStep(sRes);
         }
 
         if (outIsF16) this._appendF16PostCast(out0, out0Name);
@@ -8267,9 +8273,7 @@ export class WebGpuGraphSession extends KiriWebSession {
         const signsBuf = this._getGpuWeightRaw(signsKey);
         const xDt = in0F16 ? KIRI_DT.F16 : KIRI_DT.F32;
         const uRec = this._allocKernelUniform();
-        const outSlice = outIsF16
-          ? rowSlice({ buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }, tile)
-          : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(out0.size) };
+        const outSlice = this._projectionOutput(out0);
         const bg = this._makeKernelBindGroup(uRec.uBuf, this._kernelArenaSlice(in0), signsBuf, null, null, null, outSlice);
         const step = {
           kind: "kernel",
@@ -8289,79 +8293,73 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = Math.max(1, M);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
         if (!tile && outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
       case "trellis_linear": {
-        const L = Number(a.L ?? 12);
-        const kBits = Number(a.k_bits ?? 3);
-        const tileN = Number(a.tile_n ?? 256);
-        const groupSize = Number(a.group_size ?? 64);
-        const cbMode = String(a.codebook_mode ?? "ih4");
-        if (cbMode !== "ih4") throw new Error(`WebGPU trellis_linear supports codebook_mode='ih4' (got '${cbMode}')`);
-        const seed = Number(a.trellis_seed ?? 0x5452454C) >>> 0;
-        const signsKey = w.fwht_signs || w.signs;
-        const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !signsKey;
-        const codesBuf = this._getWeightBuf(w.codes || w.weight_codes);
-        const scalesKey = w.scales || w.weight_scales;
-        const scalesEntry = this._safetensors.tensors.get(scalesKey);
-        const scalesBuf = this._getWeightBuf(scalesKey);
-        const hasScaleRow = scalesEntry.dtype === "U8" && Boolean(w.scale_row);
-        const scaleRowBuf = hasScaleRow ? this._getWeightBuf(w.scale_row) : null;
-        const srDt = hasScaleRow ? dtypeCode(this._safetensors.tensors.get(w.scale_row).dtype) : 0;
-        const biasKey = w.bias;
-        const biasBuf = biasKey ? this._getWeightBuf(biasKey) : null;
-        const bDt = biasKey ? dtypeCode(this._safetensors.tensors.get(biasKey).dtype) : 0;
-        const sDt = dtypeCode(scalesEntry.dtype);
-        const signs = !preRotated && signsKey ? this._getWeightBuf(signsKey) : null;
-        const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
-        let matrixInput = inputSlice;
-        let matrixDt = xDt;
-        if (signs) {
-          const rotation = this._plan.rotations.get(op);
-          matrixInput = rotation ? this._kernelArenaSlice(rotation) : { buffer: this._gpuProjectionTmpBuf, offset: 0, size: align4(in0.numel * 4) };
-          const uFwht = this._allocKernelUniform();
-          const rotate = {
-            kind: "kernel",
-            pipeline: rt._fwhtPipeline(blockSize, xDt),
-            bindGroup: this._makeKernelBindGroup(uFwht.uBuf, inputSlice, signs, null, null, null, matrixInput),
-            gx: 1, gy: 1, gz: 1,
+        const L = a.L ?? 12, bits = a.k_bits ?? 3;
+        const tileN = a.tile_n ?? 256, groupSize = a.group_size ?? 64;
+        const N = out0.shape.at(-1), K = in0.shape.at(-1);
+        const seed = a.trellis_seed ?? 0x5452454C;
+        const codes = w.codes || w.weight_codes, scales = w.scales || w.weight_scales;
+        const tensors = this._safetensors.tensors;
+        const bytes = rows => K * ceilDiv(L - bits + ceilDiv(rows, 2) * bits, 8);
+        const tiles = ceilDiv(N, tileN), full = bytes(Math.min(tileN, N));
+        const total = (tiles - 1) * full + bytes(N - (tiles - 1) * tileN);
+        const rowScale = tensors.get(scales)?.dtype === "U8";
+        // The serialized stream includes four padding bytes for native
+        // wide loads. The shader reads only words touched by a window.
+        if (![10, 11, 12, 14].includes(L) || (a.V ?? 2) !== 2 || bits < 2 || bits > 6 ||
+            (seed >>> 0) !== seed || !Number.isInteger(bits) || (tileN | 0) !== tileN || tileN <= 0 ||
+            (groupSize | 0) !== groupSize || groupSize <= 0 || tensors.get(codes)?.dtype !== "U8" ||
+            tensors.get(codes).byteLength !== total + 4 || !tensors.has(scales) ||
+            (rowScale && (!w.scale_row || tensors.get(scales).byteLength !== N * ceilDiv(K, groupSize)))) {
+          throw new Error("Invalid Trellis codes or quantization parameters");
+        }
+        const dtype = (key, count) => {
+          if (!key) return 0;
+          const t = tensors.get(key);
+          if (!t || t.kiriDtype > KIRI_DT.BF16 || numelOf(t.shape) !== count) {
+            throw new Error(`Invalid Trellis weight '${key}'`);
+          }
+          return t.kiriDtype;
+        };
+        const sDt = rowScale ? 0 : dtype(scales, N * ceilDiv(K, groupSize));
+        const srDt = dtype(w.scale_row, N), bDt = dtype(w.bias, N);
+        const { matrixInput, matrixDt, fused } = this._projectionInput(op, in0, tile);
+        if (fused) throw new Error("Unsupported Trellis FWHT layout");
+        const output = this._projectionOutput(out0);
+        // Keep full output-axis tiles together. The final tile has its own
+        // bit stride, so packed byte ranges cannot be split at arbitrary rows.
+        const widest = Math.max(full, ...[scales, w.scale_row, w.bias].filter(Boolean)
+          .map(name => tensors.get(name).byteLength / N * Math.min(tileN, N)));
+        const perPage = Math.min(rt._dispatchLimit, Math.floor(this._bindingLimit / widest));
+        if (!perPage) throw new RangeError("One Trellis tile exceeds the WebGPU storage binding limit");
+        const flags = L | (bits << 4) | (matrixDt << 8) | (sDt << 10) | (srDt << 12) |
+          (bDt << 14) | (rowScale << 16) | (Boolean(w.bias) << 17);
+        for (let start = 0; start < tiles; start += perPage) {
+          const count = Math.min(tiles - start, perPage);
+          const first = start * tileN;
+          const rows = count === tiles ? null : { first, count: Math.min(count * tileN, N - first), rows: N };
+          const range = { first: start * full, count: Math.min(count * full, total - start * full), rows: total + 4 };
+          const u = this._allocKernelUniform();
+          const step = {
+            kind: "kernel", pipeline: rt._pipeline("trellis_linear"),
+            bindGroup: this._makeKernelBindGroup(u.uBuf, matrixInput,
+              this._getGpuWeightRaw(codes, range), this._getGpuWeightRaw(scales, rows),
+              this._getGpuWeightRaw(w.scale_row, rows), this._getGpuWeightRaw(w.bias, rows), output),
+            gx: count, gy: 1, gz: 1,
             update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const K = inS[inS.length - 1];
-              const M = numelOf(inS) / K;
-              this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
-              rotate.gx = rt._fwhtGroups(K, blockSize);
-              rotate.gy = M;
+              const n = numelOf(this._activeShapes.get(in0Name)) / K;
+              const M = tile ? tile.active(n) : n;
+              this._writeKernelUniform(u, [M, N, K, flags, tileN, groupSize, start, seed]);
+              step.gy = Math.max(1, ceilDiv(M, 4) * ceilDiv(Math.min(tileN, N), 8));
             },
           };
-          rotate.update();
-          this._gpuCompiledOps.push(rotate);
-          matrixDt = KIRI_DT.F32;
+          this._appendStep(step);
         }
-        const uRec = this._allocKernelUniform();
-        const p0 = (L & 0xFF) | ((kBits & 0xFF) << 8) | (1 << 16) | ((hasScaleRow ? 1 : 0) << 17) | ((biasBuf ? 1 : 0) << 18);
-        const p3 = (matrixDt & 0xF) | ((sDt & 0xF) << 4) | ((srDt & 0xF) << 8) | ((bDt & 0xF) << 12);
-        const step = {
-          kind: "kernel",
-          pipeline: rt._pipelines.get("trellis_linear"),
-          bindGroup: this._makeKernelBindGroup(uRec.uBuf, matrixInput, codesBuf, scalesBuf, scaleRowBuf, biasBuf, outputSlice),
-          gx: 1, gy: 1, gz: 1,
-          update: () => {
-            const inS = this._activeShapes.get(in0Name);
-            const outS = this._activeShapes.get(out0Name);
-            const K = inS[inS.length - 1];
-            const N = outS[outS.length - 1];
-            const M = numelOf(inS) / K;
-            this._writeKernelUniform(uRec, [M, N, K, p0, tileN, groupSize, p3, seed]);
-            step.gx = ceilDiv(N, tileN);
-            step.gy = Math.max(1, M);
-          },
-        };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        if (w.sp_vals || w.sp_row_ptr || w.sp_col_idx) this._trellisOutliers(op, in0, output, tile, N, K, outIsF16);
         if (!tile && outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
@@ -8369,8 +8367,6 @@ export class WebGpuGraphSession extends KiriWebSession {
         const horizontal = op.gpuHorizontal;
         const kLevel = Number(a.k ?? a.k_level ?? 4);
         const groupBlocks = Number(a.group_blocks ?? 0);
-        const signsKey = w.fwht_signs || w.signs;
-        const preRotated = a.pre_rotated !== undefined ? Boolean(a.pre_rotated) : !signsKey;
         const codesKey = w.codes || w.weight_codes || w.qweight;
         const scalesKey = w.scales || w.weight_scales;
         const scalesEntry = this._safetensors.tensors.get(scalesKey);
@@ -8382,8 +8378,8 @@ export class WebGpuGraphSession extends KiriWebSession {
         const columns = out0.shape.at(-1);
         const repack = (kLevel === 5 || kLevel === 6) && rt._packCodes && in0.numel >= 8 * inKForScales;
         if (!part && !horizontal) {
-          const pages = this._weightParts(columns, [codesKey, scalesKey, w.bias],
-            hasU8Row ? 2 : 0, repack ? (kLevel - 2) * bBlk : 0);
+          const pages = this._weightParts(columns, [codesKey, scalesKey, w.bias], hasU8Row ? 2 : 0,
+            repack ? (kLevel - 2) * bBlk : 0);
           if (pages) {
             for (const page of pages) this._compileWebGpuOp(op, page, tile);
             if (!part && !tile && outIsF16) this._appendF16PostCast(out0, out0Name);
@@ -8405,49 +8401,14 @@ export class WebGpuGraphSession extends KiriWebSession {
           ((sDtype & 0xf) << 4) |
           ((bDtype & 0xf) << 12) |
           (biasBuf ? 1 << 16 : 0);
-        const outSlice = outIsF16
-          ? rowSlice({ buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }, tile)
-          : { buffer: this._gpuArenaBuf, offset: out0.offset, size: align4(horizontal?.byteLength ?? out0.size) };
+        const outSlice = this._projectionOutput(out0, horizontal?.byteLength);
 
         // Rotate once per input, preserving the original arena slice for LRQ.
-        const inputSlice = this._kernelArenaSlice(in0);
-        const signs = !preRotated && signsKey ? this._getGpuWeightRaw(signsKey) : null;
-        const blockSize = Number(a.fwht_block_size ?? a.block_size ?? 128);
-        const inKStatic = in0.shape[in0.shape.length - 1];
-        const rotation = this._plan.rotations.get(op);
-        const split = signs && (rotation || this._gpuProjectionTmpBuf) &&
-          blockSize > 0 && blockSize <= 4096 && (blockSize & (blockSize - 1)) === 0 &&
-          inKStatic % blockSize === 0;
-        let matrixInput = inputSlice;
-        if (split) {
-          matrixInput = rotation ? this._kernelArenaSlice(rowSlice(rotation, tile))
-            : { buffer: this._gpuProjectionTmpBuf, offset: 0, size: align4((tile ? tile.count * inKStatic : in0.numel) * 4) };
-        }
-        if (split && !part?.first) {
-          const uFwht = this._allocKernelUniform();
-          const rotate = {
-            kind: "kernel",
-            pipeline: rt._fwhtPipeline(blockSize, xDt),
-            bindGroup: this._makeKernelBindGroup(uFwht.uBuf, inputSlice, signs, null, null, null, matrixInput),
-            gx: 1, gy: 1, gz: 1,
-            update: () => {
-              const inS = this._activeShapes.get(in0Name);
-              const K = inS[inS.length - 1];
-              const rows = numelOf(inS) / K;
-              const M = tile ? tile.active(rows) : rows;
-              this._writeKernelUniform(uFwht, [M, K, blockSize, K, K, 0, xDt, 0]);
-              rotate.gx = rt._fwhtGroups(K, blockSize);
-              rotate.gy = M;
-            },
-          };
-          rotate.update();
-          this._gpuCompiledOps.push(rotate);
-        }
-
-        const fused = signs && !split;
-        const matrixDt = split ? KIRI_DT.F32 : xDt;
+        const { inputSlice, signs, blockSize, matrixInput, matrixDt, fused } =
+          this._projectionInput(op, in0, tile, part);
+        const inKStatic = inKForScales;
         const matrixFlags = (flags & ~15) | matrixDt;
-        const useGpuLut = !fused && (kLevel === 2 || kLevel === 3 || kLevel === 4);
+        const useGpuLut = !fused && kLevel >= 2 && kLevel <= 4 && 8 * 2 ** (4 * kLevel) <= this._bindingLimit;
         const fixedK = typeof this._graph.tensorMeta.get(in0Name).symShape?.at(-1) !== "string";
         let decoder = !fused && fixedK ? rt._e8Decoder(kLevel, inKStatic, matrixDt, useGpuLut) : 0;
         let codesBuf = horizontal?.qweightBuf;
@@ -8505,8 +8466,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gy = ceilDiv(M, plan.mr);
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
 
         // Optional LRQ low-rank residual branch: out += (x @ V^T) @ U^T
         if (w.lrq_u && w.lrq_v && (!part || part.first + part.count === part.rows)) {
@@ -8553,8 +8513,7 @@ export class WebGpuGraphSession extends KiriWebSession {
                 stepV.gz = 1;
               },
             };
-            stepV.update();
-            this._gpuCompiledOps.push(stepV);
+            this._appendStep(stepV);
           } else {
             this._appendDenseProjection(op, w.lrq_v, null, { toRank: R }, null, tile);
           }
@@ -8606,8 +8565,7 @@ export class WebGpuGraphSession extends KiriWebSession {
               stepU.gy = ceilDiv(M, plan.mr);
             },
           };
-          stepU.update();
-          this._gpuCompiledOps.push(stepU);
+          this._appendStep(stepU);
         }
 
         if (!part && !tile && outIsF16) this._appendF16PostCast(out0, out0Name);
@@ -8654,9 +8612,7 @@ export class WebGpuGraphSession extends KiriWebSession {
           horizontal: horizontal?.flat ? null : horizontal, accumulate: accum, activation: op.gpuLinearAct, groupSize: Number(a.group_size ?? 0),
         });
         const uRec = this._allocKernelUniform();
-        const outSlice = outIsF16
-          ? rowSlice({ buffer: this._gpuScratchOutBuf, offset: 0, size: align4(out0.numel * 4) }, tile)
-          : { buffer: this._gpuArenaBuf, offset: destination.offset, size: align4(horizontal?.byteLength ?? destination.size) };
+        const outSlice = this._projectionOutput(destination, horizontal?.byteLength);
         const inputSlice = parts || horizontal?.batched ? {
           buffer: this._gpuArenaBuf,
           offset: this._plan.allocations.get(horizontal.input).offset,
@@ -8723,8 +8679,7 @@ export class WebGpuGraphSession extends KiriWebSession {
             step.gz = 1;
           },
         };
-        step.update();
-        this._gpuCompiledOps.push(step);
+        this._appendStep(step);
         if (!part && !tile && outIsF16) this._appendF16PostCast(out0, out0Name);
         break;
       }
@@ -8807,6 +8762,11 @@ export class WebGpuGraphSession extends KiriWebSession {
       const outAlloc = allocs.get(outName);
       let activeOut;
 
+      // Packed code strides and scale groups are fixed by the weight's K.
+      if ((op.op === "trellis_linear" || op.op === "e8_linear") &&
+          inShapes[0].at(-1) !== allocs.get(op.inputs[0]).shape.at(-1)) {
+        throw new RangeError(`${op.op} requires a fixed input width`);
+      }
       if (op.op === "kv_cache_update") {
         const slot = this._gpuKvSlotByOp.get(op.index);
         const inS = inShapes[0];

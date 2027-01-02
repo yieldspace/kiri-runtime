@@ -65,23 +65,26 @@ struct E8Params {
     uint32_t sr_dt, has_scale_row;
 };
 
+struct FwhtParams {
+    uint32_t M, K, blk, x_dt, y_dt, has_signs, inverse;
+};
+
 struct TrellisParams {
     uint32_t M, N, K;
     uint32_t L, k_bits, tile_n, group_size, n_groups;
     uint32_t n_full, tb_full, tb_last;
-    uint64_t full_region;
     uint32_t codebook_mode, seed;
     uint32_t x_dt, s_dt, sr_dt, b_dt, out_dt, res_dt;
     uint32_t has_scale_row, has_bias, fused_act, fused_res;
     float res_alpha;
-    uint32_t _pad;
+    uint32_t has_sparse, col_u16, sp_dt, raw_dt;
 };
 
 struct E8EmbedParams {
     uint32_t M, V, D, B_blk;
     uint32_t k_level, g_blk, n_g, row_bytes;
     uint32_t idx_dt, s_dt, sr_dt, out_dt;
-    uint32_t has_scale_row;
+    uint32_t has_scale_row, fwht_block, map_size, zipf_cold, zipf_scatter;
 };
 
 struct Snake1dParams {
@@ -111,7 +114,7 @@ struct PadParams {
 struct EmbedParams {
     uint32_t M, V, D;
     uint32_t idx_dt, w_dt, s_dt, out_dt;
-    uint32_t group_size, n_g, has_scales;
+    uint32_t group_size, n_g, has_scales, map_size, zipf_cold, zipf_scatter;
 };
 
 struct NormParams {
@@ -229,14 +232,42 @@ struct MetalContext {
     id<MTLComputePipelineState> pso_dense_gemm_tiled = nil;
     id<MTLComputePipelineState> pso_e8_gemv_m1 = nil;
     id<MTLComputePipelineState> pso_e8_gemm_tiled = nil;
-    id<MTLComputePipelineState> pso_trellis_gemv_kpar = nil;
     id<MTLComputePipelineState> pso_trellis_gemm_kpar = nil;
-    id<MTLComputePipelineState> pso_trellis_gemm_mma = nil;
-    std::mutex trellis_lut_mu;
+    struct TrellisPipelines {
+        id<MTLComputePipelineState> gemv = nil;
+        id<MTLComputePipelineState> tiled = nil;
+        bool initialized = false;
+    };
+    TrellisPipelines trellis[2][5]; // codebook mode, k_bits - 2
+    std::mutex trellis_mu;
+
+    // Only specialize formats actually used by a session. The generic K-parallel
+    // kernel also covers devices without 32-lane simdgroups or matrix support.
+    void ensure_trellis_pipelines(int mode, int bits) {
+        std::lock_guard<std::mutex> lk(trellis_mu);
+        auto& psos = trellis[mode][bits - 2];
+        if (psos.initialized) return;
+        MTLFunctionConstantValues* values = [[MTLFunctionConstantValues alloc] init];
+        uint32_t width = static_cast<uint32_t>(bits);
+        bool ih4 = mode == kiri::trellis::kCodebookIh4;
+        [values setConstantValue:&width type:MTLDataTypeUInt atIndex:0];
+        [values setConstantValue:&ih4 type:MTLDataTypeBool atIndex:1];
+        auto specialize = [&](NSString* name, NSUInteger threads) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:nullptr];
+            if (!fn) return nil;
+            id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:nullptr];
+            if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < threads) return nil;
+            return pso;
+        };
+        psos.gemv = specialize(@"kiri_trellis_gemv_kpar", 256);
+        psos.tiled = specialize(@"kiri_trellis_gemm_tiled", 128);
+        psos.initialized = true;
+    }
+
     std::vector<std::tuple<int, int, uint32_t, id<MTLBuffer>>> trellis_luts;
 
     id<MTLBuffer> ensure_trellis_lut(int L, int mode, uint32_t seed) {
-        std::lock_guard<std::mutex> lk(trellis_lut_mu);
+        std::lock_guard<std::mutex> lk(trellis_mu);
         for (const auto& e : trellis_luts) {
             if (std::get<0>(e) == L && std::get<1>(e) == mode && std::get<2>(e) == seed) {
                 return std::get<3>(e);
@@ -346,9 +377,7 @@ struct MetalContext {
                 pso_dense_gemm_tiled  = make_pso("kiri_dense_gemm_tiled");
                 pso_e8_gemv_m1        = make_pso("kiri_e8_gemv_m1");
                 pso_e8_gemm_tiled     = make_pso("kiri_e8_gemm_tiled");
-                pso_trellis_gemv_kpar = make_pso("kiri_trellis_gemv_kpar");
                 pso_trellis_gemm_kpar = make_pso("kiri_trellis_gemm_kpar");
-                pso_trellis_gemm_mma  = make_pso("kiri_trellis_gemm_mma");
                 pso_shared_fwht       = make_pso("kiri_shared_fwht");
                 pso_embedding         = make_pso("kiri_embedding");
                 pso_rms_norm          = make_pso("kiri_rms_norm");
@@ -432,6 +461,7 @@ struct MetalOpBinding {
     BufRef w[8];
     BufRef w_scale_row;
     BufRef rope_inv_freq;
+    __unsafe_unretained id<MTLBuffer> lut = nil; // retained by MetalContext
     bool gpu_supported = false;
 };
 
@@ -595,9 +625,11 @@ public:
             b.w[1] = resolve_group(op, true);
             b.w[2] = resolve_weight(op.w2);
             b.w[3] = resolve_weight(op.w3);
-            b.w[4] = resolve_weight(op.w4);
-            b.w[5] = resolve_weight(op.w5);
-            b.w[6] = resolve_weight(op.w6);
+            // Reuse unused slots for Zipf and for the Trellis CSR residual.
+            // LRQ weights and CSR never compete here: LRQ runs on the CPU.
+            b.w[4] = resolve_weight(op.w_row_map ? op.w_row_map : (op.w_sp_row_ptr ? op.w_sp_row_ptr : op.w4));
+            b.w[5] = resolve_weight(op.w_sp_col_idx ? op.w_sp_col_idx : op.w5);
+            b.w[6] = resolve_weight(op.w_sp_vals ? op.w_sp_vals : op.w6);
             b.w[7] = resolve_weight(op.w7);
             b.w_scale_row = resolve_weight(op.w_scale_row);
             if (op.rope_table_idx >= 0 && static_cast<size_t>(op.rope_table_idx) < rope_extra_off.size()) {
@@ -611,7 +643,8 @@ public:
                 b.gpu_supported = b.gpu_supported && q.back() <= 256 && v.back() <= 256;
             }
             if ((op.kind == OpKind::E8Linear || op.kind == OpKind::E8Embedding) && b.gpu_supported) {
-                if (op.k_level <= 4 && !ctx.ensure_e8_lut(op.k_level)) {
+                b.lut = (op.k_level <= 4) ? ctx.ensure_e8_lut(op.k_level) : ctx.dummy_buf;
+                if (!b.lut) {
                     b.gpu_supported = false;
                 } else if (op.kind == OpKind::E8Linear && op.w2 != nullptr && !op.flag0) {
                     const size_t need = size_t(sess.graph.tensors[op.in_tensor_idx[0]].numel()) *
@@ -620,12 +653,14 @@ public:
                 }
             }
             if (op.kind == OpKind::TrellisLinear && b.gpu_supported) {
-                if (op.trellis_codebook == kiri::trellis::kCodebookGaussInv &&
-                    !ctx.ensure_trellis_lut(op.trellis_L, op.trellis_codebook, op.trellis_seed)) {
+                ctx.ensure_trellis_pipelines(op.trellis_codebook, op.trellis_k_bits);
+                b.lut = op.trellis_codebook == kiri::trellis::kCodebookGaussInv
+                    ? ctx.ensure_trellis_lut(op.trellis_L, op.trellis_codebook, op.trellis_seed)
+                    : ctx.dummy_buf;
+                if (!b.lut) {
                     b.gpu_supported = false;
                 } else if (op.w2 != nullptr && !op.flag0) {
-                    const size_t need = size_t(sess.graph.tensors[op.in_tensor_idx[0]].numel()) *
-                                        dtype_nbytes(op.in_dtypes[0]);
+                    const size_t need = size_t(sess.graph.tensors[op.in_tensor_idx[0]].numel()) * sizeof(float);
                     if (need > max_fwht_scratch) max_fwht_scratch = need;
                 }
             }
@@ -773,7 +808,9 @@ private:
                        (op.w2 == nullptr || op.flag0 || op.block_size <= 1024) &&
                        is_gpu_float(op.in_dtypes[0]) && is_gpu_float(op.out_dtype);
             case OpKind::TrellisLinear:
-                return op.w0 && op.w1 && op.w3 == nullptr && op.w_sp_row_ptr == nullptr &&
+                return op.w0 && op.w1 && op.w3 == nullptr &&
+                       (op.trellis_codebook == kiri::trellis::kCodebookIh4 ||
+                        op.trellis_codebook == kiri::trellis::kCodebookGaussInv) &&
                        kiri::trellis::is_supported_L(op.trellis_L) &&
                        (op.trellis_k_bits >= 2 && op.trellis_k_bits <= 6 && op.trellis_k_bits < op.trellis_L) &&
                        (op.w1->dtype != KIRI_DTYPE_U8 || op.w_scale_row != nullptr) &&
@@ -869,6 +906,34 @@ private:
         const NSUInteger groups = static_cast<NSUInteger>((total + tg - 1) / tg);
         [enc setComputePipelineState:pso];
         [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
+    }
+
+    // A standalone SharedFwht writes its graph output. E8/Trellis either
+    // consume that pre-rotated input directly or rotate into compile-time scratch.
+    BufRef encode_fwht(const KiriSession& sess, id<MTLComputeCommandEncoder> enc,
+                       const CompiledOp& op, const MetalOpBinding& b) const {
+        const BufRef x{arena_buf_, arena_off(sess, op.in_tensor_idx[0])};
+        const bool shared = op.kind == OpKind::SharedFwht;
+        if (!shared && (!op.w2 || op.flag0)) return x;
+
+        const BufRef y = shared ? BufRef{arena_buf_, arena_off(sess, op.out_tensor_idx)}
+                                : BufRef{scratch_buf_, 0};
+        const BufRef signs = b.w[shared ? 0 : 2];
+        const auto rotated_dt = op.kind == OpKind::TrellisLinear ? KIRI_DTYPE_F32 : op.in_dtypes[0];
+        const FwhtParams p{
+            static_cast<uint32_t>(op.M), static_cast<uint32_t>(op.K), static_cast<uint32_t>(op.block_size),
+            static_cast<uint32_t>(op.in_dtypes[0]), static_cast<uint32_t>(shared ? op.out_dtype : rotated_dt),
+            (shared ? op.w0 : op.w2) ? 1u : 0u, shared && op.flag0 ? 1u : 0u
+        };
+        [enc setComputePipelineState:ctx_->pso_shared_fwht];
+        [enc setBuffer:x.buf offset:x.offset atIndex:0];
+        [enc setBuffer:signs.buf offset:signs.offset atIndex:1];
+        [enc setBuffer:y.buf offset:y.offset atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        const NSUInteger groups = static_cast<NSUInteger>(p.M) * (p.K / p.blk);
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(p.blk < 256u ? p.blk : 256u, 1, 1)];
+        return y;
     }
 
     int encode_op(
@@ -1003,58 +1068,12 @@ private:
                 return KIRI_OK;
             }
 
-            case OpKind::SharedFwht: {
-                uint32_t M = static_cast<uint32_t>(op.M);
-                uint32_t K = static_cast<uint32_t>(op.K);
-                uint32_t blk = static_cast<uint32_t>(op.block_size);
-                uint32_t x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
-                uint32_t y_dt = static_cast<uint32_t>(op.out_dtype);
-                uint32_t has_s = op.w0 ? 1u : 0u;
-                uint32_t inv = op.flag0 ? 1u : 0u;
-                [enc setComputePipelineState:ctx.pso_shared_fwht];
-                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[0]) atIndex:0];
-                [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
-                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:2];
-                [enc setBytes:&M length:4 atIndex:3];
-                [enc setBytes:&K length:4 atIndex:4];
-                [enc setBytes:&blk length:4 atIndex:5];
-                [enc setBytes:&x_dt length:4 atIndex:6];
-                [enc setBytes:&y_dt length:4 atIndex:7];
-                [enc setBytes:&has_s length:4 atIndex:8];
-                [enc setBytes:&inv length:4 atIndex:9];
-                const NSUInteger n_tg = static_cast<NSUInteger>(M * (K / blk));
-                const NSUInteger tg_sz = (blk < 256u) ? blk : 256u;
-                [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_sz, 1, 1)];
+            case OpKind::SharedFwht:
+                encode_fwht(sess, enc, op, b);
                 return KIRI_OK;
-            }
 
             case OpKind::E8Linear: {
-                id<MTLBuffer> x_buf = arena_buf_;
-                size_t x_off = arena_off(sess, op.in_tensor_idx[0]);
-                if (op.w2 != nullptr && !op.flag0) {
-                    uint32_t M = static_cast<uint32_t>(op.M);
-                    uint32_t K = static_cast<uint32_t>(op.K);
-                    uint32_t blk = static_cast<uint32_t>(op.block_size);
-                    uint32_t x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
-                    uint32_t has_s = 1u, inv = 0u;
-                    [enc setComputePipelineState:ctx.pso_shared_fwht];
-                    [enc setBuffer:arena_buf_ offset:x_off atIndex:0];
-                    [enc setBuffer:b.w[2].buf offset:b.w[2].offset atIndex:1];
-                    [enc setBuffer:scratch_buf_ offset:0 atIndex:2];
-                    [enc setBytes:&M length:4 atIndex:3];
-                    [enc setBytes:&K length:4 atIndex:4];
-                    [enc setBytes:&blk length:4 atIndex:5];
-                    [enc setBytes:&x_dt length:4 atIndex:6];
-                    [enc setBytes:&x_dt length:4 atIndex:7];
-                    [enc setBytes:&has_s length:4 atIndex:8];
-                    [enc setBytes:&inv length:4 atIndex:9];
-                    const NSUInteger n_tg = static_cast<NSUInteger>(M * (K / blk));
-                    const NSUInteger tg_sz = (blk < 256u) ? blk : 256u;
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_sz, 1, 1)];
-                    x_buf = scratch_buf_;
-                    x_off = 0;
-                }
-                id<MTLBuffer> lut = (op.k_level <= 4) ? ctx.ensure_e8_lut(op.k_level) : ctx.dummy_buf;
+                const BufRef x = encode_fwht(sess, enc, op, b);
                 E8Params p{};
                 p.M = static_cast<uint32_t>(op.M);
                 p.N = static_cast<uint32_t>(op.N);
@@ -1076,11 +1095,11 @@ private:
                 p.sr_dt = op.w_scale_row ? static_cast<uint32_t>(op.w_scale_row->dtype) : 0u;
                 p.has_scale_row = (op.w1->dtype == KIRI_DTYPE_U8 && op.w_scale_row) ? 1u : 0u;
 
-                [enc setBuffer:x_buf offset:x_off atIndex:0];
+                [enc setBuffer:x.buf offset:x.offset atIndex:0];
                 [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
                 [enc setBuffer:b.w[1].buf offset:b.w[1].offset atIndex:2];
                 [enc setBuffer:b.w[7].buf offset:b.w[7].offset atIndex:3];
-                [enc setBuffer:lut offset:0 atIndex:4];
+                [enc setBuffer:b.lut offset:0 atIndex:4];
                 [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:5];
                 [enc setBuffer:arena_buf_ offset:(op.fused_residual ? arena_off(sess, op.in_tensor_idx[1]) : 0) atIndex:6];
                 [enc setBuffer:b.w_scale_row.buf offset:b.w_scale_row.offset atIndex:7];
@@ -1100,37 +1119,9 @@ private:
             }
 
             case OpKind::TrellisLinear: {
-                id<MTLBuffer> x_buf = arena_buf_;
-                size_t x_off = arena_off(sess, op.in_tensor_idx[0]);
-                if (op.w2 != nullptr && !op.flag0) {
-                    uint32_t M = static_cast<uint32_t>(op.M);
-                    uint32_t K = static_cast<uint32_t>(op.K);
-                    uint32_t blk = static_cast<uint32_t>(op.block_size);
-                    uint32_t x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
-                    uint32_t has_s = 1u, inv = 0u;
-                    [enc setComputePipelineState:ctx.pso_shared_fwht];
-                    [enc setBuffer:arena_buf_ offset:x_off atIndex:0];
-                    [enc setBuffer:b.w[2].buf offset:b.w[2].offset atIndex:1];
-                    [enc setBuffer:scratch_buf_ offset:0 atIndex:2];
-                    [enc setBytes:&M length:4 atIndex:3];
-                    [enc setBytes:&K length:4 atIndex:4];
-                    [enc setBytes:&blk length:4 atIndex:5];
-                    [enc setBytes:&x_dt length:4 atIndex:6];
-                    [enc setBytes:&x_dt length:4 atIndex:7];
-                    [enc setBytes:&has_s length:4 atIndex:8];
-                    [enc setBytes:&inv length:4 atIndex:9];
-                    const NSUInteger n_tg = static_cast<NSUInteger>(M * (K / blk));
-                    const NSUInteger tg_sz = (blk < 256u) ? blk : 256u;
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_sz, 1, 1)];
-                    x_buf = scratch_buf_;
-                    x_off = 0;
-                }
-                id<MTLBuffer> lut = (op.trellis_codebook == kiri::trellis::kCodebookGaussInv)
-                    ? ctx.ensure_trellis_lut(op.trellis_L, op.trellis_codebook, op.trellis_seed)
-                    : ctx.dummy_buf;
+                const BufRef x = encode_fwht(sess, enc, op, b);
                 const uint32_t n_full = static_cast<uint32_t>(op.N / op.trellis_tile_n);
                 const uint32_t rem = static_cast<uint32_t>(op.N % op.trellis_tile_n);
-                const uint32_t n_tiles = n_full + (rem > 0u ? 1u : 0u);
                 TrellisParams p{};
                 p.M = static_cast<uint32_t>(op.M);
                 p.N = static_cast<uint32_t>(op.N);
@@ -1143,10 +1134,10 @@ private:
                 p.n_full = n_full;
                 p.tb_full = static_cast<uint32_t>(kiri::trellis::tile_bytes(op.trellis_tile_n, op.trellis_L, op.trellis_k_bits));
                 p.tb_last = (rem > 0u) ? static_cast<uint32_t>(kiri::trellis::tile_bytes(static_cast<int>(rem), op.trellis_L, op.trellis_k_bits)) : 0u;
-                p.full_region = uint64_t(p.n_full) * uint64_t(p.K) * uint64_t(p.tb_full);
                 p.codebook_mode = static_cast<uint32_t>(op.trellis_codebook);
                 p.seed = op.trellis_seed;
-                p.x_dt = static_cast<uint32_t>(op.in_dtypes[0]);
+                p.raw_dt = static_cast<uint32_t>(op.in_dtypes[0]);
+                p.x_dt = op.w2 && !op.flag0 ? uint32_t(KIRI_DTYPE_F32) : p.raw_dt;
                 p.s_dt = static_cast<uint32_t>(op.w1->dtype);
                 p.sr_dt = op.w_scale_row ? static_cast<uint32_t>(op.w_scale_row->dtype) : 0u;
                 p.b_dt = op.w7 ? static_cast<uint32_t>(op.w7->dtype) : 0u;
@@ -1158,30 +1149,33 @@ private:
                 p.fused_res = op.fused_residual ? 1u : 0u;
                 p.res_alpha = op.fused_residual_alpha;
 
-                const uint32_t sub_per_tile = (p.tile_n + 63u) / 64u;
-                const bool use_mma = (p.M >= 16u) && ((p.tile_n & 31u) == 0u) && (ctx.pso_trellis_gemm_mma != nil);
-                id<MTLComputePipelineState> t_pso = use_mma
-                    ? ctx.pso_trellis_gemm_mma
-                    : ((p.M <= 4u) ? ctx.pso_trellis_gemv_kpar : ctx.pso_trellis_gemm_kpar);
-                [enc setComputePipelineState:t_pso];
-                [enc setBuffer:x_buf offset:x_off atIndex:0];
-                [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
-                [enc setBuffer:b.w[1].buf offset:b.w[1].offset atIndex:2];
-                [enc setBuffer:(b.w_scale_row.buf ?: ctx.dummy_buf) offset:b.w_scale_row.offset atIndex:3];
-                [enc setBuffer:(b.w[7].buf ?: ctx.dummy_buf) offset:b.w[7].offset atIndex:4];
-                [enc setBuffer:lut offset:0 atIndex:5];
-                [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:6];
-                [enc setBuffer:arena_buf_ offset:(op.fused_residual ? arena_off(sess, op.in_tensor_idx[1]) : 0) atIndex:7];
-                [enc setBytes:&p length:sizeof(p) atIndex:8];
-                if (use_mma) {
-                    const NSUInteger gx = static_cast<NSUInteger>((p.N + 31u) / 32u);
-                    const NSUInteger gy = static_cast<NSUInteger>((p.M + 15u) / 16u);
-                    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else if (p.M <= 4u) {
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tiles * sub_per_tile, p.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-                } else {
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tiles * sub_per_tile, (p.M + 7u) / 8u, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-                }
+                p.has_sparse = op.w_sp_vals && op.w_sp_vals->nbytes > 0;
+                p.col_u16 = op.w_sp_col_idx && op.w_sp_col_idx->dtype == KIRI_DTYPE_U16;
+                p.sp_dt = op.w_sp_vals ? static_cast<uint32_t>(op.w_sp_vals->dtype) : 0u;
+
+                const auto& psos = ctx.trellis[p.codebook_mode][p.k_bits - 2u];
+                const bool gemv = p.M <= 4u && psos.gemv;
+                const bool tiled = p.M >= 16u && psos.tiled;
+                const uint32_t bn = tiled ? 32u : 64u;
+                const uint32_t bm = tiled ? 32u : (gemv ? 1u : 8u);
+                const uint32_t sub_per_tile = (p.tile_n + bn - 1u) / bn;
+                const uint32_t gx = n_full * sub_per_tile + (rem + bn - 1u) / bn;
+                [enc setComputePipelineState:(tiled ? psos.tiled : (gemv ? psos.gemv : ctx.pso_trellis_gemm_kpar))];
+                // Bind the original input separately: CSR columns are in the
+                // unrotated basis. Batch all bindings in one encoder call.
+                __unsafe_unretained id<MTLBuffer> buffers[] = {
+                    x.buf, b.w[0].buf, b.w[1].buf, b.w_scale_row.buf, b.w[7].buf, b.lut,
+                    arena_buf_, arena_buf_, arena_buf_, b.w[4].buf, b.w[5].buf, b.w[6].buf
+                };
+                const NSUInteger offsets[] = {
+                    x.offset, b.w[0].offset, b.w[1].offset, b.w_scale_row.offset, b.w[7].offset, 0,
+                    arena_off(sess, op.out_tensor_idx), op.fused_residual ? arena_off(sess, op.in_tensor_idx[1]) : 0,
+                    arena_off(sess, op.in_tensor_idx[0]), b.w[4].offset, b.w[5].offset, b.w[6].offset
+                };
+                [enc setBuffers:buffers offsets:offsets withRange:NSMakeRange(0, 12)];
+                [enc setBytes:&p length:sizeof(p) atIndex:12];
+                [enc dispatchThreadgroups:MTLSizeMake(gx, (p.M + bm - 1u) / bm, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, gemv ? 8 : 4, 1)];
                 return KIRI_OK;
             }
 
@@ -1198,12 +1192,16 @@ private:
                 p.n_g = (op.w1 && op.w1->shape.size() >= 2) ? static_cast<uint32_t>(op.w1->shape[1]) : 1u;
                 p.group_size = (op.group_size > 0) ? static_cast<uint32_t>(op.group_size)
                                                    : ((p.D + p.n_g - 1u) / (p.n_g ? p.n_g : 1u));
+                p.map_size = op.w_row_map ? static_cast<uint32_t>(op.w_row_map->numel()) : 0u;
+                p.zipf_cold = op.zipf_cold;
+                p.zipf_scatter = op.zipf_scatter;
                 [enc setComputePipelineState:ctx.pso_embedding];
                 [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[0]) atIndex:0];
                 [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
                 [enc setBuffer:b.w[1].buf offset:b.w[1].offset atIndex:2];
                 [enc setBuffer:arena_buf_ offset:arena_off(sess, op.out_tensor_idx) atIndex:3];
                 [enc setBytes:&p length:sizeof(p) atIndex:4];
+                [enc setBuffer:b.w[4].buf offset:b.w[4].offset atIndex:5];
                 const NSUInteger gx = (p.D + 127u) / 128u;
                 [enc dispatchThreadgroups:MTLSizeMake(gx, p.M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 return KIRI_OK;
@@ -1661,7 +1659,6 @@ private:
             }
 
             case OpKind::E8Embedding: {
-                id<MTLBuffer> lut = (op.k_level <= 4) ? ctx.ensure_e8_lut(op.k_level) : ctx.dummy_buf;
                 E8EmbedParams p{};
                 p.M = static_cast<uint32_t>(op.M);
                 p.V = static_cast<uint32_t>(op.N);
@@ -1676,36 +1673,26 @@ private:
                 p.sr_dt = op.w3 ? static_cast<uint32_t>(op.w3->dtype) : 0u;
                 p.out_dt = static_cast<uint32_t>(op.out_dtype);
                 p.has_scale_row = (op.w1->dtype == KIRI_DTYPE_U8 && op.w3) ? 1u : 0u;
+                p.map_size = op.w_row_map ? static_cast<uint32_t>(op.w_row_map->numel()) : 0u;
+                p.zipf_cold = op.zipf_cold;
+                p.zipf_scatter = op.zipf_scatter;
+                p.fwht_block = op.w2 ? static_cast<uint32_t>(op.block_size) : 0u;
                 const size_t out_off = arena_off(sess, op.out_tensor_idx);
                 [enc setComputePipelineState:ctx.pso_e8_embedding];
                 [enc setBuffer:arena_buf_ offset:arena_off(sess, op.in_tensor_idx[0]) atIndex:0];
                 [enc setBuffer:b.w[0].buf offset:b.w[0].offset atIndex:1];
                 [enc setBuffer:b.w[1].buf offset:b.w[1].offset atIndex:2];
                 [enc setBuffer:b.w[3].buf offset:b.w[3].offset atIndex:3];
-                [enc setBuffer:lut offset:0 atIndex:4];
+                [enc setBuffer:b.lut offset:0 atIndex:4];
                 [enc setBuffer:arena_buf_ offset:out_off atIndex:5];
                 [enc setBytes:&p length:sizeof(p) atIndex:6];
-                const NSUInteger gx = (p.B_blk + 31u) / 32u;
-                [enc dispatchThreadgroups:MTLSizeMake(gx, p.M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                if (op.w2 != nullptr) {
-                    uint32_t M = p.M, K = p.D;
-                    uint32_t blk = static_cast<uint32_t>(op.block_size > 0 ? op.block_size : op.K);
-                    uint32_t dt = p.out_dt, has_s = 1u, inv = 1u;
-                    [enc setComputePipelineState:ctx.pso_shared_fwht];
-                    [enc setBuffer:arena_buf_ offset:out_off atIndex:0];
-                    [enc setBuffer:b.w[2].buf offset:b.w[2].offset atIndex:1];
-                    [enc setBuffer:arena_buf_ offset:out_off atIndex:2];
-                    [enc setBytes:&M length:4 atIndex:3];
-                    [enc setBytes:&K length:4 atIndex:4];
-                    [enc setBytes:&blk length:4 atIndex:5];
-                    [enc setBytes:&dt length:4 atIndex:6];
-                    [enc setBytes:&dt length:4 atIndex:7];
-                    [enc setBytes:&has_s length:4 atIndex:8];
-                    [enc setBytes:&inv length:4 atIndex:9];
-                    const NSUInteger n_tg = static_cast<NSUInteger>(M * (K / blk));
-                    const NSUInteger tg_sz = (blk < 256u) ? blk : 256u;
-                    [enc dispatchThreadgroups:MTLSizeMake(n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg_sz, 1, 1)];
-                }
+                [enc setBuffer:b.w[4].buf offset:b.w[4].offset atIndex:7];
+                [enc setBuffer:b.w[2].buf offset:b.w[2].offset atIndex:8];
+                // Each thread decodes eight scalars. Keep a complete inverse FWHT
+                // in one group, in FP32, before the only output conversion.
+                const uint32_t tg = p.fwht_block ? p.fwht_block / 8u : 32u;
+                const NSUInteger gx = (p.B_blk + tg - 1u) / tg;
+                [enc dispatchThreadgroups:MTLSizeMake(gx, p.M, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
                 return KIRI_OK;
             }
 

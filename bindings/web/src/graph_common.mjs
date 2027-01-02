@@ -10,6 +10,7 @@ const SAFETENSORS_DTYPE_TO_KIRI = Object.freeze({
   U8: 4,
   I32: 5,
   I64: 6,
+  U16: 9,
 });
 
 const SAFETENSORS_DTYPE_BYTES = Object.freeze({
@@ -20,6 +21,7 @@ const SAFETENSORS_DTYPE_BYTES = Object.freeze({
   U8: 1,
   I32: 4,
   I64: 8,
+  U16: 2,
 });
 
 function alignUp(n, align) {

@@ -145,6 +145,28 @@ elseif(KIRI_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64
     message(STATUS "kiri-runtime: AVX2/FMA/F16C required")
 endif()
 
+# Clang ships the SME headers even with toolchains whose runtime lacks
+# the streaming-mode helpers. Keep NEON and dotprod available in that case.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" AND
+   CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19)
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles([[
+        #include <arm_sme.h>
+        __arm_locally_streaming __arm_new("za") __attribute__((target("sme")))
+        int probe(char* dst, const char* src, int n) {
+            __builtin_memcpy(dst, src, n);
+            return int(svcntw());
+        }
+        int main(int argc, char**) {
+            char a[256] = {}, b[256] = {};
+            return probe(a, b, argc & 255) + a[0];
+        }
+    ]] KIRI_ARM_SME_LINKS)
+    if(NOT KIRI_ARM_SME_LINKS)
+        list(APPEND KIRI_CPU_DEFS KIRI_DISABLE_ARM_SME=1)
+    endif()
+endif()
+
 function(kiri_configure_core_target target_name link_vis)
     target_include_directories(${target_name}
         PUBLIC

@@ -274,7 +274,7 @@ __device__ __forceinline__ void write_linear_out_d(
 // ============================================================================
 
 __global__ void kiri_cuda_copy_bytes(const uint8_t* src, uint8_t* dst, uint64_t n_bytes) {
-    uint64_t off4 = uint64_t(blockIdx.x * blockDim.x + threadIdx.x) * 4ul;
+    uint64_t off4 = (uint64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 4ul;
     if (off4 + 4ul <= n_bytes) {
         *reinterpret_cast<uint32_t*>(dst + off4) = *reinterpret_cast<const uint32_t*>(src + off4);
     } else {
@@ -1901,6 +1901,19 @@ __global__ void kiri_cuda_warp_fwht(const uint8_t* x, const int8_t* signs, uint8
     }
 }
 
+__device__ __forceinline__ void fwht_butterflies(float* buf, unsigned blk) {
+    __syncthreads();
+    for (unsigned h = 1; h < blk; h <<= 1) {
+        for (unsigned p = threadIdx.x; p < blk / 2; p += blockDim.x) {
+            const unsigned j = 2 * p - (p & (h - 1));
+            const float a = buf[j], b = buf[j + h];
+            buf[j] = a + b;
+            buf[j + h] = a - b;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void kiri_cuda_shared_fwht(
     const uint8_t* __restrict__ x,
     const int8_t* __restrict__ signs,
@@ -1921,16 +1934,7 @@ __global__ void kiri_cuda_shared_fwht(
         if (has_signs != 0u && inverse == 0u) v *= float(__ldg(signs + b_col + i));
         buf[i] = v;
     }
-    __syncthreads();
-    for (uint32_t h = 1u; h < blk; h <<= 1u) {
-        for (uint32_t p = threadIdx.x; p < (blk >> 1u); p += blockDim.x) {
-            uint32_t j = ((p / h) * (h << 1u)) + (p % h);
-            float a = buf[j], b = buf[j + h];
-            buf[j] = a + b;
-            buf[j + h] = a - b;
-        }
-        __syncthreads();
-    }
+    fwht_butterflies(buf, blk);
     for (uint32_t i = threadIdx.x; i < blk; i += blockDim.x) {
         float v = buf[i] * inv_sqrt;
         if (has_signs != 0u && inverse != 0u) v *= float(__ldg(signs + b_col + i));
@@ -1942,26 +1946,67 @@ __global__ void kiri_cuda_shared_fwht(
 // 6. Embedding, Norms, Elementwise, Transpose, Slice, GLU, Softmax
 // ============================================================================
 
+struct EmbeddingRows {
+    const int32_t* map;
+    unsigned size;
+    bool cold, scatter;
+
+    __device__ __forceinline__ int64_t lookup(const uint8_t* ids, size_t m, unsigned dt) const {
+        const int64_t id = dt == 6 ? reinterpret_cast<const int64_t*>(ids)[m]
+                                   : reinterpret_cast<const int32_t*>(ids)[m];
+        if (!map) return id;
+        const int32_t row = map[id < 0 ? 0 : (id >= size ? size - 1 : unsigned(id))];
+        return cold ? ~row : row;
+    }
+};
+
 // One thread per eight-coordinate code. When inverse FWHT is requested
 // keep the temporary row in FP32 even for a low precision output.
 __global__ void kiri_cuda_e8_embedding(
     const uint8_t* ids, const uint8_t* codes, const uint8_t* scales, const uint8_t* row_scale,
-    const uint32_t* lut, uint8_t* out, E8Params p, unsigned row_dt
+    const uint32_t* lut, uint8_t* out, E8Params p, unsigned row_dt, EmbeddingRows rows,
+    const int8_t* signs
 ) {
     const unsigned block = blockIdx.x * blockDim.x + threadIdx.x;
     if (block >= p.B_blk) return;
     const size_t m = blockIdx.y + blockIdx.z * gridDim.y;
     if (m >= p.M) return;
-    const int64_t row = p.x_dt == 6 ? reinterpret_cast<const int64_t*>(ids)[m]
-                                    : reinterpret_cast<const int32_t*>(ids)[m];
-    if (row < 0 || row >= p.N) return;
+    const int64_t row = rows.lookup(ids, m, p.x_dt);
+    if (row < 0 || row >= p.N) {
+        if (rows.scatter) return;
+        for (unsigned j = 0; j < 8 && block * 8 + j < p.K; ++j)
+            store_f32_d(out, m * p.K + block * 8 + j, p.out_dt, 0.f);
+        return;
+    }
     const unsigned code = unpack_e8_code_d(codes + size_t(row) * p.row_bytes, block, p.k_level);
     float4 lo, hi;
     load_e8_code(lut, code, p.k_level, lo, hi);
     const size_t gi = size_t(row) * p.n_g + block / p.g_blk;
-    const float scale = p.s_dt == 4 ? load_f32_d(row_scale, row, row_dt) * (scales[gi] * (1.f / 255.f))
-                                    : load_f32_d(scales, gi, p.s_dt);
+    float scale;
+    if (p.s_dt == 4) {
+        const float r = load_f32_d(row_scale, row, row_dt);
+        scale = rows.map ? __half2float(__float2half_rn(r * (scales[gi] / 255.f)))
+                         : r * (scales[gi] * (1.f / 255.f));
+    } else {
+        scale = load_f32_d(scales, gi, p.s_dt);
+    }
     const size_t dst = m * p.K + block * 8;
+    if (signs) {
+        // One complete transform per CTA. All lanes saw the same mapped
+        // token, so a skipped row exits before the first barrier.
+        extern __shared__ float rotated[];
+        const unsigned width = blockDim.x * 8;
+        reinterpret_cast<float4*>(rotated)[2 * threadIdx.x] =
+            make_float4(lo.x * scale, lo.y * scale, lo.z * scale, lo.w * scale);
+        reinterpret_cast<float4*>(rotated)[2 * threadIdx.x + 1] =
+            make_float4(hi.x * scale, hi.y * scale, hi.z * scale, hi.w * scale);
+        fwht_butterflies(rotated, width);
+        const unsigned base = blockIdx.x * width;
+        const float norm = __fdiv_rn(1.f, __fsqrt_rn(float(width)));
+        for (unsigned j = threadIdx.x; j < width; j += blockDim.x)
+            store_f32_d(out, m * p.K + base + j, p.out_dt, rotated[j] * norm * float(signs[base + j]));
+        return;
+    }
     #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
         if (block * 8 + j < p.K) store_f32_d(out, dst + j, p.out_dt, reinterpret_cast<float*>(&lo)[j] * scale);
@@ -1977,14 +2022,14 @@ __global__ void kiri_cuda_embedding(
     const uint8_t* __restrict__ weight,
     const uint8_t* __restrict__ scales,
     uint8_t* out,
-    EmbedParams p
+    EmbedParams p, EmbeddingRows rows
 ) {
     const unsigned d = (blockIdx.x * blockDim.x + threadIdx.x) * Width;
     if (d >= p.D) return;
     for (unsigned m = blockIdx.y; m < p.M; m += gridDim.y) {
-        int64_t idx = (p.idx_dt == 6u) ? reinterpret_cast<const int64_t*>(indices)[m]
-                                       : static_cast<int64_t>(reinterpret_cast<const int32_t*>(indices)[m]);
+        const int64_t idx = rows.lookup(indices, m, p.idx_dt);
         if (idx < 0 || uint64_t(idx) >= uint64_t(p.V)) {
+            if (rows.scatter) continue;
             #pragma unroll
             for (int j = 0; j < Width; ++j)
                 store_f32_d(out, uint64_t(m) * p.D + d + j, p.out_dt, 0.0f);

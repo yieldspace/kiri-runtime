@@ -414,6 +414,10 @@ struct CompiledOp {
     const TensorView* w6 = nullptr;
     const TensorView* w7 = nullptr;
     const TensorView* w_scale_row = nullptr;
+    // Zipf partitions share a signed vocabulary map. The cold index is ~entry.
+    const TensorView* w_row_map = nullptr;
+    bool zipf_cold = false;
+    bool zipf_scatter = false; // complementary partitions write disjoint rows of one output
     const TensorView* w_sp_row_ptr = nullptr;
     const TensorView* w_sp_col_idx = nullptr;
     const TensorView* w_sp_vals = nullptr;
@@ -435,6 +439,7 @@ struct CompiledOp {
     int group_blocks = 0;
     int group_size = 0;
     int group_size_2 = 0;
+    int lrq_u_group_size = 0;
     int block_size = 128;
     int n_head = 0;
     bool flag0 = false;

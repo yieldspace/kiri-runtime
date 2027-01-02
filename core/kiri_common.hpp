@@ -54,6 +54,7 @@ namespace kiri_cpu {
 struct ScratchPlan {
     uint64_t input = 0, rotated = 0, split = 0, sums = 0, output = 0;
     uint64_t scales = 0, zeros = 0, bias = 0, e8_chunk = 0;
+    uint64_t trellis_lut = 0;
     bool uses_e8 = false;
 };
 
@@ -108,6 +109,20 @@ int wasm_prefill_linear(bool w4, int m, int n, int k, const void* x, int x_dtype
                         const WasmPrefillE8* e8 = nullptr);
 #endif
 #endif
+
+struct TrellisWeights {
+    const uint8_t* codes;
+    const void* scales;
+    const void* scale_row;
+    int sr_dtype;
+    const void* bias;
+    int b_dtype;
+};
+
+int horizontal_trellis(int M, int K, const void* x, int x_dtype, int out_dtype, int s_dtype,
+                       int L, int k_bits, int tile_n, int group_size, int codebook_mode,
+                       uint32_t seed, int count, const int* widths, const TrellisWeights* weights,
+                       uint8_t* const* outputs, const int8_t* signs, int block_size);
 
 // Non-owning slices of a horizontally fused linear. Their backing store is
 // the session's safetensors file, including when shared by bundle functions.

@@ -134,7 +134,7 @@ pip install ./bindings/python
 ```python
 import kiri_runtime as kr
 
-# 単一関数 Graph IR v1 セッション
+# 関数が 1 つのバンドル
 with kr.Session.load("model/kiri_graph.json", "model/model.safetensors") as sess:
     outputs = sess.run({"x": input_np})
     print(sess.arena_stats())
@@ -146,7 +146,7 @@ with kr.Session.load("bundle/kiri_graph.json") as bundle:
 
 `Session.run` には全入力を渡してください。直前の成功時の入力を一部再利用する場合は `reuse_inputs=True` を指定します。並行処理には別セッションを使い、KV 更新後に失敗した場合は `reset_state()` で履歴を初期化してください。
 
-PyTorch チェックポイント読み込み、GPU カーネル（CUDA / Metal）、Graph IR エクスポートを利用する場合は `[torch]` オプション付きでインストールします：
+PyTorch モデルを書き出すには、`[torch]` オプションを付けてインストールします。
 
 ```bash
 pip install "./bindings/python[torch]"
@@ -155,8 +155,10 @@ pip install "./bindings/python[torch]"
 ```python
 import kiri_runtime as kr
 
-model = kr.load("path/to/checkpoint", device="cpu", model_fn=build_model)
-kr.export_kiri_graph(model, (example_input,), out_dir="exported")
+kr.export_kiri_bundle(
+    {"main": {"model": model.eval(), "example_inputs": (example_input,)}},
+    out_dir="exported",
+)
 ```
 
 ### Web（ブラウザ WebGPU & WASM32+SIMD128）
@@ -178,8 +180,9 @@ await bundle.runPipeline(
 );
 bundle.destroy();
 
-// 単一関数 Graph IR v1 セッション
-const graphJson = await (await fetch("model/kiri_graph.json")).json();
+// バンドルの既定の関数だけを実行
+const manifest = await (await fetch("model/kiri_graph.json")).json();
+const graphJson = manifest.functions[manifest.default_function];
 const weightsBuf = await (await fetch("model/model.safetensors")).arrayBuffer();
 const session = await KiriWebSession.load(graphJson, weightsBuf, { backend: "auto" });
 session.setInput("x", inputFloat32Array, [1, 16, 1024]);
@@ -239,6 +242,17 @@ cargo run --manifest-path bindings/rust/kiri-runtime/Cargo.toml --example run_ti
 
 - **`model.safetensors`**: KIRI ファミリーモデルの標準 `safetensors` 重みファイル
 - **`kiri_graph.json`**: KIRI Graph IR マニフェスト（`functions`, `default_function`, `pipeline`, `metadata`）による入出力・パイプライン設定・実行グラフ記述
+
+### Trellis の射影と Zipf 埋め込み
+
+[KIRI](https://github.com/yieldspace/kiri) の `TrellisVQLinear` と `ZipfMixedEmbedding` は `export_kiri_bundle` で書き出せます。Zipf のグラフには `zipf_embedding` 対応のランタイムが必要です。未対応のランタイムでは読み込み時にエラーになります。
+
+- 入力と回転が共通の射影は、FP32 の高速 Walsh–Hadamard 変換を共有できます。CPU、WASM、CUDA では互換性のある射影をまとめて実行します。疎な外れ値と内蔵の低ランク補正には回転前の入力を使います。
+- Zipf は圧縮された 2 つのテーブルと `int32[V]` の行マップを保持します。マップの値が非負なら高頻度側の行、負なら低頻度側の `~entry` 行を参照します。和だけを使う場合は両方のテーブルから出力の各行に直接書き込み、語彙全体を展開しません。
+- WebGPU は疎な外れ値を含む `ih4` 射影を実行できます。`backend: "auto"` では `gauss_inv` または `trellis_linear` 内に低ランク補正の重みを持つグラフに WASM を使います。補正を独立した線形演算として書き出した場合は WebGPU でも実行できます。
+- ネイティブ CPU は既定で浮動小数点の活性値を使います。Arm の内積命令または x86 の AVX-VNNI を使える場合、初回実行前に `KIRI_TRELLIS_INT8=1` を設定すると、条件を満たす 1 行の ih4 射影でグループごとの **近似 INT8 量子化** を有効にできます。生成トークンが変わる場合があるため、使用するモデルで精度を確認してください。対象外の形状では浮動小数点で計算します。
+
+PyTorch と KIRI 0.10 をインストール後、`python tools/bench_trellis_backends.py --devices cpu,cuda --ms 1,64` で参照出力や速度を比較できます。Apple Silicon では `--devices cpu,metal` を指定します。測定時間にはホストとの入出力コピーを含みます。
 
 ## テストの実行
 

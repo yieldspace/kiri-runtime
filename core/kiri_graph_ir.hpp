@@ -9,6 +9,14 @@
 
 #include "kiri_wasm_compat.hpp"
 
+// Graph construction only runs at load time. Limit inlining and unrolling
+// there without disabling SIMD optimizations on the WASM inference path.
+#if defined(__wasm__) && defined(__clang__)
+#define KIRI_LOAD_ONLY [[clang::minsize]]
+#else
+#define KIRI_LOAD_ONLY
+#endif
+
 namespace kiri {
 
 // =========================================================================
@@ -187,7 +195,7 @@ private:
         }
     }
 
-    static bool append_utf8(Str& dst, uint32_t cp) {
+    KIRI_LOAD_ONLY static bool append_utf8(Str& dst, uint32_t cp) {
         if (cp <= 0x7Fu) {
             dst.push_back(static_cast<char>(cp));
         } else if (cp <= 0x7FFu) {
@@ -223,7 +231,7 @@ private:
         return true;
     }
 
-    bool parse_string(Str& out, Str& err) {
+    KIRI_LOAD_ONLY bool parse_string(Str& out, Str& err) {
         if (pos_ >= src_.size() || src_[pos_] != '"') {
             err = "Expected '\"' at byte " + to_str(pos_);
             return false;
@@ -291,7 +299,7 @@ private:
         return false;
     }
 
-    bool parse_number(Value& out, Str& err) {
+    KIRI_LOAD_ONLY bool parse_number(Value& out, Str& err) {
         size_t start = pos_;
         if (pos_ < src_.size() && src_[pos_] == '-') ++pos_;
         if (pos_ >= src_.size()) {
@@ -349,7 +357,7 @@ private:
         return true;
     }
 
-    bool parse_array(Value& out, int depth, Str& err) {
+    KIRI_LOAD_ONLY bool parse_array(Value& out, int depth, Str& err) {
         ++pos_; // '['
         out.type = Value::Type::Array;
         out.arr_val.clear();
@@ -380,7 +388,7 @@ private:
         }
     }
 
-    bool parse_object(Value& out, int depth, Str& err) {
+    KIRI_LOAD_ONLY bool parse_object(Value& out, int depth, Str& err) {
         ++pos_; // '{'
         out.type = Value::Type::Object;
         out.obj_val.clear();
@@ -555,7 +563,7 @@ class IntervalIndex {
 
 public:
     template<class Start>
-    IntervalIndex(size_t count, const Start& start) : order(count), rank(count) {
+    KIRI_LOAD_ONLY IntervalIndex(size_t count, const Start& start) : order(count), rank(count) {
         while (base < count) base *= 2;
         first.resize(2 * base, max_int64());
         last.resize(2 * base, -1);
@@ -584,6 +592,7 @@ public:
     }
 };
 
+KIRI_LOAD_ONLY
 inline bool plan_static_arena(GraphIR& graph, bool force = false, Str* err = nullptr) {
     const size_t nt = graph.tensors.size();
     const int64_t num_ops = static_cast<int64_t>(graph.ops.size());
@@ -805,6 +814,7 @@ inline bool valid_tensor_id(const json::Value& v) {
     return v.is_int() && v.as_int() >= 0 && v.as_int() <= max_index;
 }
 
+KIRI_LOAD_ONLY
 inline bool parse_tensor_desc(
     const json::Value& obj,
     const Map<Str, int64_t>& max_dims,
@@ -893,7 +903,7 @@ inline bool parse_tensor_desc(
 
 // All attributes narrowed by a kernel must round-trip before compilation.
 // Slice endpoints are int64 and can be clipped against the actual input.
-inline bool valid_op_attrs(const Str& name, const json::Value& attrs) {
+KIRI_LOAD_ONLY inline bool valid_op_attrs(const Str& name, const json::Value& attrs) {
     if (!attrs.is_object()) return false;
     auto valid_int = [](const json::Value& v) {
         return v.is_int() && v.as_int() >= -max_index - 1 && v.as_int() <= max_index;
@@ -913,7 +923,12 @@ inline bool valid_op_attrs(const Str& name, const json::Value& attrs) {
             } else if (!valid_int(value)) return false;
         } else if (key == "start" || key == "end") {
             if (!value.is_int() && !value.is_null()) return false;
+        } else if (key == "trellis_seed") {
+            if (!value.is_int() || value.as_int() < 0 || value.as_int() > 0xffffffffLL) return false;
+        } else if (key == "codebook_mode" || key == "zipf_part") {
+            if (!value.is_string()) return false;
         } else if (key == "axis" || key == "dim" || key == "block_size" || key == "fwht_block_size" ||
+                   key == "L" || key == "V" || key == "k_bits" || key == "tile_n" || key == "embedding_dim" ||
                    key == "group_blocks" || key == "group_size" || key == "groups" || key == "num_groups" ||
                    key == "lrq_group_size" || key == "lrq_u_group_size" || key == "lrq_v_group_size" ||
                    key == "part_index" || key == "part_count" || key == "chunks" || key == "split_size" ||
@@ -929,6 +944,7 @@ inline bool valid_op_attrs(const Str& name, const json::Value& attrs) {
     return true;
 }
 
+KIRI_LOAD_ONLY
 inline bool parse_graph_ir(StrView json_src, GraphIR& graph, Str& err) {
     json::Value root;
     if (!json::parse(json_src, root, err)) {

@@ -134,7 +134,7 @@ pip install ./bindings/python
 ```python
 import kiri_runtime as kr
 
-# Single-function Graph IR v1 session
+# Single-function bundle
 with kr.Session.load("model/kiri_graph.json", "model/model.safetensors") as sess:
     outputs = sess.run({"x": input_np})
     print(sess.arena_stats())
@@ -146,7 +146,7 @@ with kr.Session.load("bundle/kiri_graph.json") as bundle:
 
 Pass all inputs to `Session.run`. To reuse inputs from the last successful run, pass `reuse_inputs=True`. Use separate sessions for concurrent requests. Call `reset_state()` after a failure that modified the KV cache.
 
-Or install with optional PyTorch support for checkpoint loading, GPU kernels (CUDA / Metal), and graph export:
+To export a PyTorch model, install the optional PyTorch dependencies.
 
 ```bash
 pip install "./bindings/python[torch]"
@@ -155,8 +155,10 @@ pip install "./bindings/python[torch]"
 ```python
 import kiri_runtime as kr
 
-model = kr.load("path/to/checkpoint", device="cpu", model_fn=build_model)
-kr.export_kiri_graph(model, (example_input,), out_dir="exported")
+kr.export_kiri_bundle(
+    {"main": {"model": model.eval(), "example_inputs": (example_input,)}},
+    out_dir="exported",
+)
 ```
 
 ### Web (Browser WebGPU & WASM32+SIMD128)
@@ -178,8 +180,9 @@ await bundle.runPipeline(
 );
 bundle.destroy();
 
-// Or single-function Graph IR v1 session
-const graphJson = await (await fetch("model/kiri_graph.json")).json();
+// Run just the default function of a bundle
+const manifest = await (await fetch("model/kiri_graph.json")).json();
+const graphJson = manifest.functions[manifest.default_function];
 const weightsBuf = await (await fetch("model/model.safetensors")).arrayBuffer();
 const session = await KiriWebSession.load(graphJson, weightsBuf, { backend: "auto" });
 session.setInput("x", inputFloat32Array, [1, 16, 1024]);
@@ -239,6 +242,17 @@ Sessions accept two files:
 
 - **`model.safetensors`**: Standard `safetensors` weight file for a KIRI-family model.
 - **`kiri_graph.json`**: KIRI Graph IR manifest (`functions`, `default_function`, `pipeline`, `metadata`) describing model inputs, outputs, and execution graphs.
+
+### Trellis projections and Zipf embeddings
+
+Use `export_kiri_bundle` with a `TrellisVQLinear` or `ZipfMixedEmbedding` from [KIRI](https://github.com/yieldspace/kiri). Zipf graphs require a runtime with `zipf_embedding` support. Older runtimes reject the new operator at load time.
+
+- Projections with the same input and rotation can share one FP32 Walsh–Hadamard transform. CPU, WASM and CUDA can also group compatible projections into a single dispatch. Sparse outliers and embedded low-rank corrections use the original input.
+- Zipf stores the two compressed tables and one `int32[V]` row map. A nonnegative entry selects a hot row, and a negative entry selects cold row `~entry`. When only the sum is needed, the two lookups write to disjoint rows of the result. No dense vocabulary matrix is needed.
+- WebGPU runs `ih4` projections, including sparse outliers. With `backend: "auto"`, graphs that use `gauss_inv` or embed low-rank weights directly in `trellis_linear` use WASM. Exported low-rank branches can run as separate linear operations on WebGPU.
+- Native CPU inference uses floating-point activations by default. Set `KIRI_TRELLIS_INT8=1` before the first run to opt into **approximate** per-group activation quantization for eligible single-row ih4 projections on Arm dot-product or x86 AVX-VNNI CPUs. This can change tokens. Check quality with your own inputs. Unsupported shapes keep the floating-point path.
+
+With PyTorch and KIRI 0.10 installed, run `python tools/bench_trellis_backends.py --devices cpu,cuda --ms 1,64` to compare single-row and batched inference with reference outputs. Use `--devices cpu,metal` on Apple Silicon. Timings include the host input and output copies.
 
 ## Running All Tests
 
